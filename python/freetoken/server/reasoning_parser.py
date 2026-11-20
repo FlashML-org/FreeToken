@@ -316,6 +316,12 @@ class GptOssHarmonyReasoningParser(BaseReasoningParser):
         return result
 
     def flush(self) -> ReasoningParseResult:
+        if HARMONY_CHANNEL not in self._buffer:
+            # no channel header at all (a json_schema reply, masked from its first token): all content, as in
+            # detect_and_parse
+            result = ReasoningParseResult(normal_text=self._buffer[self._emitted_content :])
+            self._emitted_content = len(self._buffer)
+            return result
         reasoning, content = self._scan(self._buffer, hold_partial=False)
         result = ReasoningParseResult(
             reasoning_text=reasoning[self._emitted_reasoning :],
@@ -1166,6 +1172,19 @@ def build_reasoning_parser(config, force_reasoning: bool) -> Optional[ReasoningP
         # <think> block and the model only emits the closing </think> marker.
         force_reasoning = True
     return ReasoningParser(name, force_reasoning=force_reasoning)
+
+
+def think_tags(reasoning_parser: str | None) -> Tuple[str, str] | None:
+    """The named parser's (open tag, close tag), None when there is no parser or it has no tag pair (the Harmony
+    and ATEM channel formats): a json_schema request is unconstrained until the close tag of a thinking span its
+    prompt leaves open."""
+    parser_class = ReasoningParser.ReasoningParserEnum.get(reasoning_parser or "")
+    if parser_class is None:
+        return None
+    detector = parser_class()
+    if not (detector.think_start_token and detector.think_end_token):
+        return None
+    return detector.think_start_token, detector.think_end_token
 
 
 SUPPORTED_REASONING_PARSERS = list(ReasoningParser.ReasoningParserEnum.keys())
