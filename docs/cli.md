@@ -320,8 +320,10 @@ Metrics:
 - Prefill tok/s depends on the prompt length: `aime` / `gsm8k` prompts are a few hundred tokens,
   so their prefill is mostly fixed cost. Measure prefill with `random --input-len 8192` (or
   16k / 32k), and always report the input length with the number. A prompt longer than the
-  server's `--max-extend-tokens` (default 8192) prefills in more than one step, so 8192 tokens
-  plus the chat template (`openai-chat`) is slower per token than 8192 raw tokens.
+  server's `--max-prefill-length` (default 8192) prefills in more than one step, unless the rest
+  is short enough to join the last chunk (up to min(63, chunk / 128) tokens, not on
+  sliding-window models), so 8192 tokens plus a longer chat template (`openai-chat`) is slower
+  per token than 8192 raw tokens.
 - With speculative decoding: acceptance rate and acceptance length (tokens per verify step).
 
 Latencies are measured at the client and follow `vllm bench serve`: TTFT, TPOT, ITL in ms,
