@@ -149,6 +149,7 @@ def _dsv4_adjust_cfg(**over):
         moe_cache_size = 0
         moe_cache_rate = None
         moe_strategy = "offload"
+        moe_expert_activation_scales = False
         max_running_req = 1
         cuda_graph_max_bs = 1
         cuda_graph_bs = [1]
