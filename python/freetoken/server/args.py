@@ -899,7 +899,7 @@ def parse_args(
         default=ServerArgs.moe_cpu_threads,
         help=(
             "Number of CPU worker threads for --moe-strategy cpu decode experts. "
-            "0 = auto (physical cores)."
+            "0 = auto (physical cores, fewer under a cgroup CPU quota)."
         ),
     )
 
