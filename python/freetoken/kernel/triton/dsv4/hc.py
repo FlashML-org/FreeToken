@@ -125,7 +125,7 @@ def _hc_mix_reduce_kernel(
 def hc_mix(x: torch.Tensor, fn: torch.Tensor, eps: float) -> torch.Tensor:
     """``(x @ fn.T) * rsqrt(mean(x**2, -1) + eps)`` in fp32 for the few-row (decode) case.
 
-    ``x``: [M,K], ``fn``: [N,K] fp32. The BLAS fp32 GEMM for this shape (N=24, K=16384, M<=8) is a skinny-N
+    ``x``: [M,K], ``fn``: [N,K] fp32. The BLAS fp32 GEMM for this shape (N=24, K=16384, few rows) is a skinny-N
     kernel that runs ~0.2-0.9 ms on gfx1201 for 1.5 MB of weights; a split-K GEMV reads it at bandwidth. The
     partials are summed in a fixed order, so the result is deterministic."""
     M, K = x.shape
@@ -146,3 +146,6 @@ def hc_mix(x: torch.Tensor, fn: torch.Tensor, eps: float) -> torch.Tensor:
 
 
 HC_MIX_MAX_ROWS = 64 if torch.version.hip else 32  # above this the BLAS GEMM wins (hipBLAS only later than cuBLAS); hc_mix's partials grow with M
+
+
+__all__ = ["hc_pre_combine", "hc_post_combine", "hc_mix", "HC_MIX_MAX_ROWS"]

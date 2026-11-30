@@ -64,7 +64,8 @@ def bf16_linear_fp32(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         x2 = x2.contiguous()
     out = torch.empty(M, N, dtype=torch.float32, device=x.device)
     # BN=2 -> N/2 CTAs spreads the (tiny) GEMV across SMs (occupancy-bound, not BW);
-    # BLOCK_K covering all of K avoids a K-loop. Tuned on H100 (~2 TB/s at N=1024).
+    # BLOCK_K covering all of K avoids a K-loop. This tiling was tuned on H100 for M=1 (~2 TB/s at N=1024);
+    # the multi-row path reuses it unchanged.
     BLOCK_N = 2
     BLOCK_K = min(triton.next_power_of_2(K), 4096)
     _bf16_gemv_fp32_kernel[(triton.cdiv(N, BLOCK_N),)](
