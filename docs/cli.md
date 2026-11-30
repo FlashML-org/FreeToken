@@ -125,8 +125,9 @@ Speculative decoding needs `--tp 1` and runs without overlap scheduling; a targe
 | `--enable-timings-report` | off | Attach a llama.cpp-shaped per-request `timings` object to responses |
 | `--anthropic-inline-system` | auto | Placement of late Anthropic system instructions: `auto`, `preserve`, or `fold` |
 
-With `--enable-timings-report` every chat completion, completion and Responses response
-also carries a llama.cpp-shaped `timings` object next to `usage` (`cache_n`, `prompt_n`,
+With `--enable-timings-report` every chat completion, completion, Responses and Anthropic
+`/v1/messages` response also carries a llama.cpp-shaped `timings` object next to `usage`
+(`cache_n`, `prompt_n`,
 `prompt_ms`, `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`,
 `predicted_per_token_ms`, `predicted_per_second`, plus `queue_ms` as a FreeToken
 extension and `draft_n` / `draft_n_accepted` under speculative decoding), so frontends
@@ -135,10 +136,11 @@ measured in the scheduler: `queue_ms` covers admission to the first prefill chun
 `prompt_ms` the first chunk to the first sampled token (chunk gaps included),
 `predicted_ms` the first to the last committed token; `prompt_n` counts only the
 evaluated tokens and the decode rates divide by `predicted_n - 1`, as in llama.cpp. On
-streams the object rides the final chunk; a multi-prompt `/v1/completions` request
-reports the first prompt's spans, as llama.cpp does. `/v1/messages` never carries it
-(llama.cpp emits no timings there either). A streaming chat completion, completion or
-Responses request may set the llama.cpp top-level body field `"timings_per_token": true`
+streams the object rides the final chunk; on `/v1/messages` it rides the terminal
+`message_delta` event, as llama.cpp does since its PR #30244. A multi-prompt
+`/v1/completions` request reports the first prompt's spans, as llama.cpp does. A streaming
+chat completion, completion or Responses request may set the llama.cpp top-level body field
+`"timings_per_token": true`
 to carry the block with growing values on every chunk that follows an ack: text and
 reasoning deltas, tool-argument fragments, and the finish chunk (or the usage chunk
 with `include_usage`). Without the server flag the field is ignored.
