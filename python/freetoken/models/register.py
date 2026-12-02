@@ -38,9 +38,8 @@ class ModelSpec:
     encoders: tuple[EncoderSpec, ...] = ()
     # speculative method -> "module:Class" of the family's draft for it
     spec_drafts: tuple[tuple[str, str], ...] = ()
-    # builder in the family's ``multi.py`` of the plan its layers split by under --tp > 1 (distributed/plan.py); None: the
-    # family's layers read the TP group on their own
-    parallel_plan: str | None = None
+    # validator exported by ``module`` (checked before GPU allocation under --tp > 1); None: the family uses legacy TP
+    validate_parallel: str | None = None
 
 
 # Multimodal wrappers store the text tower under model.language_model.
@@ -279,7 +278,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         ),
         mm_processor=_DSV4_PROCESSOR,
         encoders=_DSV4_ENCODERS,
-        parallel_plan="build_parallel_plan",
+        validate_parallel="validate_parallel",
     ),
     # llama.cpp deepseek4 GGUF (unsloth DeepSeek-V4-Flash-0731-GGUF and the Vision-Exp
     # release + its deepseek4v mmproj): the same model classes with every tensor in its
@@ -548,14 +547,14 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_GLM5_NEXT_PACKED,
         mm_processor=_GLM5_NEXT_PROCESSOR,
         encoders=_GLM5_NEXT_ENCODERS,
-        parallel_plan="build_parallel_plan",
+        validate_parallel="validate_parallel",
     ),
     # Text-only sibling (the text_config's own architectures entry).
     "Glm5NextForCausalLM": ModelSpec(
         "freetoken.models.glm5_next",
         "Glm5NextForCausalLM",
         packed_modules_mapping=_GLM5_NEXT_PACKED,
-        parallel_plan="build_parallel_plan",
+        validate_parallel="validate_parallel",
     ),
     "Inkling2LoopForConditionalGeneration": ModelSpec(
         "freetoken.models.inkling2",
@@ -578,7 +577,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         # the MLA kv_b ships as two per-head tensors (attn_k_b transposed + attn_v_b), quantized in
         # dynamic quants (unsloth UD); the reader dequantizes and fuses them into the dense module
         unquantized_modules=("*.self_attn.kv_b_proj",),
-        parallel_plan="build_gguf_parallel_plan",
+        validate_parallel="validate_gguf_parallel",
     ),
 }
 
@@ -615,12 +614,18 @@ def checkpoint_quant_config(
     return quant.with_online(QuantKind(online), online_modules) if online else quant
 
 
-def build_parallel_plan(model_config: ModelConfig, args: "ParallelArgs") -> "ParallelPlan | None":
-    """The family's plan for ``args``; None for a family that registers none."""
+def build_parallel_plan(
+    model_config: ModelConfig, args: "ParallelArgs", *, model_path: str | None = None
+) -> "ParallelPlan | None":
+    """Build and validate the concrete ParallelPlan for ``args``; None for a family that registers no validator."""
     spec = get_model_spec(model_config.architectures[0])
-    if spec.parallel_plan is None:
+    if spec.validate_parallel is None:
         return None
-    return _load_attr(f"{spec.module}.multi", spec.parallel_plan)(model_config, args)
+    from freetoken.distributed.plan import ParallelPlan
+
+    plan = ParallelPlan.for_config(model_config, args)
+    _load_attr(spec.module, spec.validate_parallel)(plan, model_config, model_path)
+    return plan
 
 
 def get_model_class(model_architecture: str, model_config: ModelConfig):

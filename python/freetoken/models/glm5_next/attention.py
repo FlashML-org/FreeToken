@@ -33,13 +33,11 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.layers.quantization import QuantKind, without_online
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedCommunicator
-from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
+from freetoken.distributed.plan import ParallelPlan
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 # Shared with GLM-5.2 (weight.py imports privately from the same package).
 from freetoken.models.glm_moe_dsa.attention import _IdxLayerNorm
 from freetoken.utils import nvtx_annotate
-
-from .multi import dense_tp
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -97,12 +95,11 @@ class Glm5NextIndexer(BaseOP):
 class Glm5NextAttention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
+        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
         self.layer_id = layer_id
         self.indexer = Glm5NextIndexer(config, layer_id, prefix=f"{prefix}.indexer")
-        # under --tp N each rank attends N-th of the heads over the whole latent and the outputs sum (multi.py)
-        self.tp = dense_tp(config)
-        self.num_heads = args.num_heads // self.tp
-        self._comm = DistributedCommunicator()
+        # under --tp N each rank attends N-th of the heads over the whole latent and the outputs sum
+        self.num_heads = args.num_heads // plan.dense.size
         self.qk_nope_head_dim = args.qk_nope_head_dim
         self.qk_rope_head_dim = args.qk_rope_head_dim  # 0 (NoPE)
         self.qk_head_dim = args.qk_head_dim
@@ -118,9 +115,9 @@ class Glm5NextAttention(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.q_a_proj",
         )
         self.q_a_layernorm = RMSNorm(args.q_lora_rank, eps=args.norm_eps)
-        self.q_b_proj = LinearReplicated(
-            args.q_lora_rank, self.num_heads * self.qk_head_dim, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.q_b_proj",
+        self.q_b_proj = LinearColParallel(
+            args.q_lora_rank, args.num_heads * self.qk_head_dim, has_bias=False,
+            quant_config=config.quant, prefix=f"{prefix}.q_b_proj", tp_info=plan.dense,
         )
         # NoPE: kv_a projects to bare ckv (no +qk_rope_head_dim rows).
         self.kv_a_proj_with_mqa = LinearReplicated(
@@ -129,16 +126,16 @@ class Glm5NextAttention(BaseOP):
         )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=args.norm_eps)
         # the MLA absorption reads kv_b_proj.weight as bmm operands, so only an unquantized scheme is served
-        self.kv_b_proj = LinearReplicated(
+        self.kv_b_proj = LinearColParallel(
             self.kv_lora_rank,
-            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            args.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             has_bias=False,
-            quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj",
+            quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj", tp_info=plan.dense,
         )
         assert self.kv_b_proj.quant_method.kind is QuantKind.NONE, f"{prefix}.kv_b_proj: a quantized kv_b_proj needs a dequantized copy for the MLA absorption"
-        self.o_proj = LinearReplicated(
-            self.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.o_proj",
+        self.o_proj = LinearRowParallel(
+            args.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
+            quant_config=config.quant, prefix=f"{prefix}.o_proj", tp_info=plan.dense, comm=plan.dense_comm,
         )
         self._w_uk: torch.Tensor | None = None
         self._w_uv: torch.Tensor | None = None
@@ -197,8 +194,7 @@ class Glm5NextAttention(BaseOP):
         # Absorb kv_b's v-part onto the output: o_latent[H,T,lora] @ W_uv_t[H,lora,v].
         o = torch.bmm(o_latent.transpose(0, 1), w_uv)
         del o_latent
-        out = self.o_proj.forward(o.transpose(0, 1).reshape(t, self.num_heads * self.v_head_dim))
-        return self._comm.all_reduce(out) if self.tp > 1 else out
+        return self.o_proj.forward(o.transpose(0, 1).reshape(t, self.num_heads * self.v_head_dim))
 
 
 __all__ = ["Glm5NextAttention", "Glm5NextIndexer"]

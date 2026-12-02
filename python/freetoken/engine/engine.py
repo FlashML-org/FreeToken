@@ -13,7 +13,7 @@ import torch
 from freetoken.attention import AttnType, attention_backend_info, create_attention_backend
 from freetoken.attention.linear import LinearAttnBackend, gdn_slot
 from freetoken.core import Batch, Context, Req, set_global_ctx
-from freetoken.distributed import destroy_distributed, enable_pynccl_distributed, set_tp_info
+from freetoken.distributed import TorchDistComm, destroy_distributed, enable_pynccl_distributed, set_tp_info
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
 from freetoken.layers import OffloadMoELayer, ParallelLMHead, VocabParallelEmbedding, iter_moe_layers, iter_ops, set_rope_device
@@ -730,7 +730,7 @@ class Engine:
             max_bytes = (
                 config.max_forward_len * config.model_config.hidden_size * self.dtype.itemsize
             )
-            enable_pynccl_distributed(config.tp_info, tp_cpu_group, max_bytes)
+            comm = enable_pynccl_distributed(config.tp_info, tp_cpu_group, max_bytes)
         else:
             torch.distributed.init_process_group(
                 backend="nccl",
@@ -741,6 +741,12 @@ class Engine:
             )
             tp_cpu_group = torch.distributed.new_group(backend="gloo")
             assert tp_cpu_group is not None
+            comm = TorchDistComm(group=None, rank=config.tp_info.rank, size=config.tp_info.size)
+        if self.parallel_plan is not None:
+            self.parallel_plan.attach_comms(
+                dense=comm,
+                experts=comm if self.parallel_plan.experts is not None else None,
+            )
         return tp_cpu_group
 
     def _load_weights(self, config: EngineConfig) -> None:
@@ -781,7 +787,7 @@ class Engine:
             include_vision=bool(config.active_encoders),
         )
         if (plan := self.parallel_plan) is not None:
-            weights = ((name, plan.shard(name, tensor)) for name, tensor in weights)
+            weights = plan.shard_weights(self.model, weights)
         return _materialize_loaded_weight_state_dict(
             model_state, weights, device=self.device, host_keys=host_keys, staged_keys=staged_keys
         )
@@ -2041,13 +2047,15 @@ def _build_parallel_plan(config: EngineConfig):
     from freetoken.models.register import build_parallel_plan
 
     args = ParallelArgs(config.tp_info.rank, config.tp_info.size)
-    plan = build_parallel_plan(config.model_config, args)
+    plan = build_parallel_plan(
+        config.model_config,
+        args,
+        model_path=None if config.use_dummy_weight else config.model_path,
+    )
     if plan is None:
         return None
     if plan.dense != config.tp_info:
         raise ValueError(f"the plan splits the dense layers over {plan.dense}, not the TP group {config.tp_info}")
-    if not config.use_dummy_weight:
-        plan.validate_checkpoint(config.model_path)
     object.__setattr__(config.model_config, "parallel_plan", plan)
     return plan
 

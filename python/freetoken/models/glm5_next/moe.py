@@ -15,12 +15,11 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
-from freetoken.distributed import DistributedCommunicator
+from freetoken.distributed.plan import ParallelPlan
 from freetoken.kernel.triton.moe_router import fused_topk_sigmoid
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
 
 from .mlp import Glm5NextGatedMLP
-from .multi import dense_tp, routed_expert_group
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -30,6 +29,8 @@ TopK = Tuple[torch.Tensor, torch.Tensor]
 
 class Glm5NextSparseBlock(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
+        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
+        self._plan = plan
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_experts
         self.norm_topk_prob = config.norm_topk_prob
@@ -49,20 +50,17 @@ class Glm5NextSparseBlock(BaseOP):
             limit=config.swiglu_limit,
             quant_config=config.quant,
             prefix=f"{prefix}.experts",
-            expert_group=routed_expert_group(config),
+            expert_group=plan.experts,
+            comm=plan.expert_comm,
         )
-        tp = dense_tp(config)
         self.shared_experts = Glm5NextGatedMLP(
             config.hidden_size,
             config.moe_intermediate_size * max(1, config.n_shared_experts),
             swiglu_limit=config.swiglu_limit,
-            tp=tp,
+            plan=plan,
             quant_config=config.quant,
             prefix=f"{prefix}.shared_experts",
         )
-        # under --tp N the shared expert's partial sum joins the routed experts' all-reduce: one per layer
-        self.fold_shared = tp > 1
-        self._comm = DistributedCommunicator()
 
     def _route(self, hidden_states: torch.Tensor) -> TopK:
         logits = torch.mm(hidden_states, self.gate.weight.t(), out_dtype=torch.float32)
@@ -81,13 +79,9 @@ class Glm5NextSparseBlock(BaseOP):
         hidden_states = hidden_states.view(-1, hidden_dim)
         topk_weights, topk_ids = self._route(hidden_states)
         # Routed kernels may overwrite hidden_states; shared experts need the original input.
-        reduce = not self.fold_shared
-        shared = self.shared_experts.forward(hidden_states, reduce=reduce)
-        out = self.experts.routed_forward(hidden_states, topk_weights, topk_ids, reduce=reduce)
-        out = out + shared
-        if self.fold_shared:
-            out = self._comm.all_reduce(out)
-        return out.view(num_tokens, hidden_dim)
+        shared = self.shared_experts.forward(hidden_states, reduce=False)
+        routed = self.experts.routed_forward(hidden_states, topk_weights, topk_ids, reduce=False)
+        return self._plan.finish_moe(routed, shared).view(num_tokens, hidden_dim)
 
 
 __all__ = ["Glm5NextSparseBlock"]

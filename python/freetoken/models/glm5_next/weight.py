@@ -4,7 +4,7 @@ Supported checkpoints, all in the multimodal-wrapper layout (``model.language_mo
 NVFP4 exports (ModelOpt tensor kinds from LibertAIDAI, compressed-tensors kinds from
 RedHatAI, selected by ``quantization_config``) and the zai-org block-fp8 release. Not
 supported: text-only key layouts, resident routed experts. Every rank reads whole tensors;
-under --tp > 1 the parallel plan (multi.py) cuts its part of each, and serves bf16 dense
+under --tp > 1 the engine cuts each sharded dense tensor from the model's ShardSpecs, and serves bf16 dense
 weights only.
 
 Routed experts go to the offload cache from their NVFP4 or block-fp8 pieces; every
@@ -42,7 +42,7 @@ from tqdm import tqdm
 
 from .args import Glm5NextArgs
 from .config import parse_config
-from .multi import KDA_CONV, KDA_IN_PROJ
+from .kda import KDA_CONV, KDA_IN_PROJ
 
 # Checkpoint prefix (multimodal wrapper) -> model prefix.
 _CKPT = "model.language_model"
@@ -118,7 +118,7 @@ def nvfp4_expert_spec(model_path: str, config) -> Nvfp4ExpertSourceSpec:
 def _iter_kda_layer(reader, layer: int) -> Iterator[tuple[str, torch.Tensor]]:
     src = f"{_CKPT}.layers.{layer}.self_attn"
     dst = f"{_MODEL}.layers.{layer}.self_attn"
-    # One fused input GEMM: q|k|v|b|f_a|g_a (output-axis concat, in multi.KDA_IN_PROJ's order).
+    # One fused input GEMM: q|k|v|b|f_a|g_a (output-axis concat, in kda.KDA_IN_PROJ's order).
     parts = [reader.get(f"{src}.{p}.weight") for p, _, _ in KDA_IN_PROJ]
     if any(p.dtype == torch.float8_e4m3fn for p in parts):
         raise NotImplementedError("fp8 KDA input projections are not fused by this reader")

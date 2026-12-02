@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.distributed.plan import ParallelPlan
 from freetoken.layers import (
     BaseOP,
     OPList,
@@ -36,7 +37,6 @@ from .attention import Glm5NextAttention
 from .kda import Glm5NextKDA
 from .mlp import Glm5NextGatedMLP
 from .moe import Glm5NextSparseBlock
-from .multi import dense_tp
 from .vision import Glm5NextVisionModel
 
 if TYPE_CHECKING:
@@ -65,7 +65,7 @@ class Glm5NextDecoderLayer(BaseOP):
         else:
             self.mlp = Glm5NextGatedMLP(
                 config.hidden_size, config.intermediate_size, swiglu_limit=config.swiglu_limit,
-                tp=dense_tp(config), quant_config=config.quant, prefix=f"{prefix}.mlp",
+                plan=getattr(config, "parallel_plan", None), quant_config=config.quant, prefix=f"{prefix}.mlp",
             )
         self.input_layernorm = RMSNorm(size=config.hidden_size, eps=args.norm_eps)
         self.post_attention_layernorm = RMSNorm(size=config.hidden_size, eps=args.norm_eps)
@@ -140,11 +140,14 @@ class Glm5NextDecoderLayer(BaseOP):
 
 class Glm5NextModel(BaseOP):
     def __init__(self, config: ModelConfig, *, prefix: str = "model"):
+        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
         self.embed_tokens = VocabParallelEmbedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
             quant_config=config.quant,
             prefix=f"{prefix}.embed_tokens",
+            tp_info=plan.dense,
+            comm=plan.dense_comm,
         )
         self.layers = OPList(
             [Glm5NextDecoderLayer(config, i, prefix=f"{prefix}.layers.{i}") for i in range(config.num_layers)]
@@ -161,6 +164,7 @@ class Glm5NextModel(BaseOP):
 
 class Glm5NextForCausalLM(BaseLLMModel):
     def __init__(self, config: ModelConfig):
+        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
         self._config = config
         self.model = Glm5NextModel(config)
         self.lm_head = ParallelLMHead(
@@ -170,6 +174,8 @@ class Glm5NextForCausalLM(BaseLLMModel):
             tied_embedding=self.model.embed_tokens if config.tie_word_embeddings else None,
             quant_config=config.quant,
             prefix="lm_head",
+            tp_info=plan.dense,
+            comm=plan.dense_comm,
         )
 
     def prepare_for_runtime(self) -> None:

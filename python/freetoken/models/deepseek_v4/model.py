@@ -51,11 +51,10 @@ class Block(BaseOP):
         self.layer_id = layer_id
         self.norm_eps = args.norm_eps
         self.dim = args.dim
-        tp = plan.dense.size if plan is not None else 1
-        self.attn = Attention(layer_id, args, tp=tp, quant_config=quant_config, prefix=f"{prefix}.attn")
+        self.attn = Attention(layer_id, args, plan=plan, quant_config=quant_config, prefix=f"{prefix}.attn")
         self.ffn = MoE(
-            layer_id, args, strategy=strategy, decode_target=decode_target, expert_group=plan.experts if plan is not None else None,
-            tp=tp, quant_config=quant_config, prefix=f"{prefix}.ffn",
+            layer_id, args, strategy=strategy, decode_target=decode_target,
+            plan=plan, quant_config=quant_config, prefix=f"{prefix}.ffn",
         )
         self.attn_norm = RMSNorm(args.dim, self.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, self.norm_eps)
@@ -131,14 +130,21 @@ class Block(BaseOP):
 
 class Transformer(BaseOP):
     def __init__(self, args: DeepseekV4Args, quant_config=None, *, strategy: str = "offload", decode_target: str = "gpu", plan: ParallelPlan | None = None, prefix: str = ""):
+        plan = plan or ParallelPlan.single()
         self.args = args
         self.norm_eps = args.norm_eps
         self.hc_eps = args.hc_eps
         self.hc_mult = hc_mult = args.hc_mult
-        self.embed = VocabParallelEmbedding(args.vocab_size, args.dim, quant_config=quant_config, prefix=f"{prefix}.embed")
+        self.embed = VocabParallelEmbedding(
+            args.vocab_size, args.dim, quant_config=quant_config, prefix=f"{prefix}.embed",
+            tp_info=plan.dense, comm=plan.dense_comm,
+        )
         self.layers = OPList([Block(i, args, strategy=strategy, decode_target=decode_target, plan=plan, quant_config=quant_config, prefix=f"{prefix}.layers.{i}") for i in range(args.n_layers)])
         self.norm = RMSNorm(args.dim, self.norm_eps)
-        self.head = ParallelLMHead(args.vocab_size, args.dim, quant_config=quant_config, prefix=f"{prefix}.head")
+        self.head = ParallelLMHead(
+            args.vocab_size, args.dim, quant_config=quant_config, prefix=f"{prefix}.head",
+            tp_info=plan.dense, comm=plan.dense_comm,
+        )
         hc_dim = hc_mult * args.dim
         self.hc_head_fn = torch.empty(hc_mult, hc_dim, dtype=torch.float32)
         self.hc_head_base = torch.empty(hc_mult, dtype=torch.float32)

@@ -7,9 +7,9 @@ import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedCommunicator
+from freetoken.distributed.plan import AxisShard, ParallelPlan
 from freetoken.kernel.triton.dsv4.norm import rms_norm
-from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 
 from .args import DeepseekV4Args
 from .compress import Compressor, Indexer
@@ -26,11 +26,13 @@ class Attention(BaseOP):
     ``window_pool[L]`` / ``cmp_pool[L]`` inside the kernel -- no per-forward staging slab. Both
     prefill and decode use the same paged kernel."""
 
-    def __init__(self, layer_id: int, args: DeepseekV4Args, *, tp: int = 1, quant_config=None, prefix: str = ""):
+    def __init__(self, layer_id: int, args: DeepseekV4Args, *, plan: ParallelPlan | None = None, quant_config=None, prefix: str = ""):
+        plan = plan or ParallelPlan.single()
+        tp = plan.dense.size
+        self._tp_info = plan.dense
         self.layer_id = layer_id
         self.dim = args.dim
-        # under TP this rank owns a contiguous run of whole output groups and their heads (models/deepseek_v4/multi.py)
-        self.tp = tp
+        # under TP this rank owns a contiguous run of whole output groups and their heads
         self.n_local_heads = args.n_heads // tp
         self.n_local_groups = args.o_groups // tp
         self.q_lora_rank = args.q_lora_rank
@@ -46,14 +48,22 @@ class Attention(BaseOP):
         # the latent projections are replicated; wq_b holds this rank's heads, wo_b its output groups' inputs
         self.wq_a = LinearReplicated(self.dim, self.q_lora_rank, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_a")
         self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
-        self.wq_b = LinearReplicated(self.q_lora_rank, self.n_local_heads * self.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wq_b")
+        self.wq_b = LinearColParallel(
+            self.q_lora_rank, args.n_heads * self.head_dim, has_bias=False,
+            quant_config=quant_config, prefix=f"{prefix}.wq_b", tp_info=plan.dense,
+        )
         self.wkv = LinearReplicated(self.dim, self.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wkv")
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
         # wo_a is one [o_lora_rank, K] matrix per output group, stacked on N and applied as a bmm; the reference dequantizes it to bf16 and so does the reader. Under TP it shards on N by group like wo_b shards on K.
         wo_a_k = args.n_heads * self.head_dim // args.o_groups
         self.wo_a = torch.empty(self.n_local_groups * args.o_lora_rank, wo_a_k, dtype=torch.bfloat16)
-        self.wo_b = LinearReplicated(self.n_local_groups * args.o_lora_rank, self.dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wo_b")
-        self._comm = DistributedCommunicator()
+        self.wo_b = LinearRowParallel(
+            args.o_groups * args.o_lora_rank, self.dim, has_bias=False,
+            quant_config=quant_config, prefix=f"{prefix}.wo_b", tp_info=plan.dense, comm=plan.dense_comm,
+        )
+        if tp > 1:
+            self.register_shard("attn_sink", AxisShard(0))
+            self.register_shard("wo_a", AxisShard(0))
         self.softmax_scale = self.head_dim ** -0.5
 
         if self.compress_ratio:
@@ -105,8 +115,7 @@ class Attention(BaseOP):
         o = o.reshape(bsz, seqlen, self.n_local_groups, -1)
         wo_a = self.wo_a.view(self.n_local_groups, self.o_lora_rank, -1)
         o = torch.einsum("bsgd,grd->bsgr", o, wo_a).flatten(2)
-        out = self.wo_b.forward(o)
-        return self._comm.all_reduce(out) if self.tp > 1 else out
+        return self.wo_b.forward(o)
 
     @staticmethod
     def visible_window_cols(
