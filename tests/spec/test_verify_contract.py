@@ -285,10 +285,21 @@ def verify_rows(batch, width):
     return [(r.uid, r.cached_len + j + 1 - r.prompt_len) for r in batch.reqs for j in range(width)]
 
 
+def penalized(logits, args):
+    # the logits the sampler ranks: a penalized request's pick need not be in its raw top-3
+    logits = logits.float().clone()
+    for row, counts, presence, frequency in args.penalties:
+        logits[row] -= frequency * counts + presence * (counts > 0)
+    return logits
+
+
 sample, sample_verify = S.Sampler.sample, S.Sampler.sample_verify
-S.Sampler.sample = lambda self, logits, args: (record(decode_rows(current["batch"]), logits), sample(self, logits, args))[1]
+S.Sampler.sample = lambda self, logits, args: (
+    record(decode_rows(current["batch"]), penalized(logits, args)), sample(self, logits, args))[1]
 S.Sampler.sample_verify = lambda self, logits, args, drafts: (
-    record(verify_rows(current["batch"], drafts.shape[1] + 1), logits), sample_verify(self, logits, args, drafts))[1]
+    record(verify_rows(current["batch"], drafts.shape[1] + 1),
+           self._penalize_rows(logits, args, drafts) if args.penalties else logits),
+    sample_verify(self, logits, args, drafts))[1]
 
 
 class OracleProposer(Proposer):
