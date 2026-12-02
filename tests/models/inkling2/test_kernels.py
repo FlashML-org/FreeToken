@@ -263,8 +263,9 @@ def test_short_conv_carries_its_inputs_across_chunks_and_decode(dynamic):
 
 @pytest.mark.parametrize("dynamic", [False, True])
 def test_short_conv_verify_rows_match_decode_steps(dynamic):
-    """A verify step runs each request's k + 1 rows as one chunk: bit for bit what k + 1 decode steps give, also for the
-    step after a rollback, whose rows read the rows the accepted tokens of the step before wrote."""
+    """A verify step runs each request's k + 1 rows as one chunk: bit for bit what k + 1 decode steps give. After a rollback
+    the next step reads inputs from the middle of the step before (its accepted tokens), where a prefill's next chunk only
+    reads the tail of the chunk before it."""
     torch.manual_seed(5)
     C, K, R, n = 1024, 4, 8, 3  # rows per request, accepted rows of the first step
     scale = 1 / math.sqrt((2 * K if dynamic else K) + 1)
