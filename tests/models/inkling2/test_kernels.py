@@ -155,25 +155,50 @@ def _two_round_pairs():
 @pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "int8_per_token_head"])
 @pytest.mark.parametrize("window", [None, 300])
 @pytest.mark.parametrize("wide", [False, True])
-def test_decode_attention_splits_match_the_reference(window, kv_format, wide):
+# query rows per request, as a verify step's k + 1; the one-key request keeps one
+@pytest.mark.parametrize("rows", [1, 2, 8])
+def test_decode_attention_splits_match_the_reference(window, kv_format, wide, rows):
     torch.manual_seed(1)
     lens = [1, 290, 1500, 4000]
     if wide:
         lens += [33, 600] * _two_round_pairs()
-    B = len(lens)
+    q_lens = [min(rows, n) for n in lens]
+    B, T = len(lens), sum(q_lens)
     slots, k_cache, v_cache, quant, k_rows, v_rows, _, _ = _paged(sum(lens), kv_format)
-    indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], dtype=torch.int32, device=DEV)
-    q = torch.randn(B, HQ, D, device=DEV).bfloat16()
-    gate = torch.randn(B, HQ * D, device=DEV).bfloat16()
-    bias = torch.randn(B, HQ, E, device=DEV).bfloat16()
-    sinks = torch.randn(B, HQ, device=DEV) + 6
-    out = torch.empty(B, HQ * D, device=DEV, dtype=torch.bfloat16)
-    decode_attention(q, k_cache, v_cache, gate, bias, sinks, indptr, slots, D**-0.5, window, E, out, **quant)
-    for b, n in enumerate(lens):
-        rows = slots[indptr[b] : indptr[b + 1]].long()
-        want = _ref_attention(q[b : b + 1], k_rows[rows], v_rows[rows], gate[b : b + 1], bias[b : b + 1], sinks[b : b + 1],
-                              torch.tensor([n - 1], device=DEV), window)
-        torch.testing.assert_close(out[b : b + 1].float(), want.float(), atol=2e-2, rtol=2e-2)
+    i32 = dict(dtype=torch.int32, device=DEV)
+    indptr = torch.tensor([0, *torch.tensor(lens).cumsum(0).tolist()], **i32)
+    qo_indptr = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], **i32)
+    q = torch.randn(T, HQ, D, device=DEV).bfloat16()
+    gate = torch.randn(T, HQ * D, device=DEV).bfloat16()
+    bias = torch.randn(T, HQ, E, device=DEV).bfloat16()
+    sinks = torch.randn(T, HQ, device=DEV) + 6
+    out = torch.empty(T, HQ * D, device=DEV, dtype=torch.bfloat16)
+    multi = dict(qo_indptr=qo_indptr, max_q_len=rows) if rows > 1 else {}
+    decode_attention(q, k_cache, v_cache, gate, bias, sinks, indptr, slots, D**-0.5, window, E, out, **quant, **multi)
+    # a request's rows are its newest keys
+    pos = torch.cat([torch.arange(n - t, n, device=DEV) for n, t in zip(lens, q_lens)])
+    for b in range(B):
+        keys = slots[indptr[b] : indptr[b + 1]].long()
+        lo, hi = int(qo_indptr[b]), int(qo_indptr[b + 1])
+        want = _ref_attention(q[lo:hi], k_rows[keys], v_rows[keys], gate[lo:hi], bias[lo:hi], sinks[lo:hi], pos[lo:hi], window)
+        torch.testing.assert_close(out[lo:hi].float(), want.float(), atol=2e-2, rtol=2e-2)
+    if rows == 1:
+        return
+    # one-row decodes of the same cache, each seeing the keys up to its own row
+    req = torch.repeat_interleave(torch.arange(B), torch.tensor(q_lens)).tolist()
+    seen = torch.cat([slots[int(indptr[b]) : int(indptr[b]) + p + 1] for b, p in zip(req, pos.tolist())])
+    single = torch.empty_like(out)
+    decode_attention(q, k_cache, v_cache, gate, bias, sinks, torch.cat([pos.new_zeros(1), (pos + 1).cumsum(0)]).int(), seen,
+                     D**-0.5, window, E, single, **quant)
+    torch.testing.assert_close(out.float(), single.float(), atol=2e-2, rtol=2e-2)
+    if kv_format == "none":
+        # the prefill path over the same keys, the rows' own taken from the cache
+        own = torch.cat([slots[indptr[b + 1] - t : indptr[b + 1]] for b, t in enumerate(q_lens)]).long()
+        ext = torch.empty_like(out)
+        extend_attention(q, k_cache, v_cache, gate, bias, sinks, qo_indptr, indptr, slots,
+                         torch.tensor([n - t for n, t in zip(lens, q_lens)], **i32), rows, D**-0.5, window, E, ext,
+                         k_extend=k_cache[own], v_extend=v_cache[own])
+        torch.testing.assert_close(out.float(), ext.float(), atol=2e-2, rtol=2e-2)
 
 
 def _ref_conv(x, weight, scale, dyn=None, head_dim=128):
