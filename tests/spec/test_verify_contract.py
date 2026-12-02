@@ -2,7 +2,8 @@
 
 Tiny hybrid models with dummy weights, served end to end through the scheduler: qwen3_5 (GatedDeltaNet + attention) and qwen4_exp (GatedDeltaNet + QSA, PLE, hyper-connections). The drafts come from a stub proposer, so this pins the target side alone; a second run drafts with a DFlash 2 draft of random weights, whose wrong drafts must leave the target's output alone through its ring, window and graphs; a third drafts with the target's own MTP layer of random weights, which needs the tiny target materialized as a real checkpoint since MTP rejects dummy weights.
 A gemma4 target runs the same contract on a windowed KV pool: its oracle case asserts the out-of-window frees and the verify rollback fired, and its mtp case drafts from a tiny gemma4-assistant GGUF, which keeps no KV and reads the target's through the read-only view; a random-weight variant of that assistant then checks every replayed draft against the eager draft computed on the same inputs, since the identity ignores them.
-A verify row and a decode step run different GEMM and attention shapes, so their logits can differ by an ulp: the runs may part at a near tie, and the test checks they part only there. fp16 keeps such ties rare (bf16 has 3 fewer mantissa bits), and fan-in scaled dummy weights keep the activations O(1), so ulp noise does not grow through the layers.
+An inkling2 target runs the oracle contract on a windowed KV pool whose per-token short-convolution rows a verify step widens and rolls back, in bf16, the dtype its attention kernels take.
+A verify row and a decode step run different GEMM and attention shapes, so their logits can differ by an ulp: the runs may part at a near tie, and the test checks they part only there, in ulps of the run's own dtype. Each family runs in fp16, which keeps such ties rarer than bf16 (3 fewer mantissa bits), except inkling2, whose kernels take bf16; fan-in scaled dummy weights keep the activations O(1), so ulp noise does not grow through the layers.
 """
 
 import importlib.util
@@ -57,6 +58,7 @@ model, out, reference, kwargs = sys.argv[1], sys.argv[2], sys.argv[3], json.load
 dump_weights, use_dummy_weight = kwargs.pop("dump_weights", None), kwargs.pop("use_dummy_weight", True)
 dump_prefix, norm_ones = kwargs.pop("dump_prefix", ""), kwargs.pop("norm_ones", False)
 family = kwargs.pop("family", "")
+dtype = getattr(torch, kwargs.pop("dtype", "float16"))
 draft_graphs = kwargs.pop("draft_graphs", True)
 if not draft_graphs:
     # the eager twin's subprocess: capture is a no-op, so every proposal runs the eager draft
@@ -98,23 +100,31 @@ def watch(cls, name):
 watch(E.Engine, "forward_batch")
 watch(R.SpecRunner, "verify_step")
 
-# SWA window machinery: _free_swa is the only place slots come back, so attribute each call to the
-# entry point that made it. A run that never reaches the decode or rollback paths leaves them at 0.
+# SWA window machinery: _pool_free is the only place slots (tier 1) and window-state rows (tier 2, ...) come
+# back, so attribute what each call returned to the entry point that made it: the pool's free count grows by
+# the live slots or rows only, not by the 0 sentinels a sweep passes over. A run that never reaches the decode
+# or rollback paths leaves them at 0.
 from freetoken.scheduler.cache import CacheManager
 
 evict = {"decode": 0, "extend": 0, "rollback": 0, "other": 0, "slots": 0}
+state_evict = {"decode": 0, "extend": 0, "rollback": 0, "other": 0}
 bucket = ["other"]
-free_swa = CacheManager._free_swa
+pool_free = CacheManager._pool_free
 
 
-def counting_free_swa(self, indices):
-    if len(indices):
-        evict[bucket[0]] += 1
-        evict["slots"] += len(indices)
-    return free_swa(self, indices)
+def counting_pool_free(self, level, indices):
+    before = self._pool_available(level)
+    result = pool_free(self, level, indices)
+    returned = self._pool_available(level) - before
+    if level == 1:
+        evict[bucket[0]] += returned
+        evict["slots"] += returned
+    else:
+        state_evict[bucket[0]] += returned
+    return result
 
 
-CacheManager._free_swa = counting_free_swa
+CacheManager._pool_free = counting_pool_free
 for _name, _key in (("maybe_free_swa_out_of_window", "decode"), ("free_swa_out_of_window_extend", "extend"),
                     ("rollback_tail", "rollback")):
     _original = getattr(CacheManager, _name)
@@ -226,9 +236,18 @@ def tap_next_layer_inputs(model):
     # the reference for layer i's output is what layer i+1 reads: the residual its fused add forms (qwen3_5), or its input streams (qwen4_exp)
     layers = model.model.layers.op_list
     for i in TAPS:
-        taps_got[i] = torch.zeros(4096, 4 * H, dtype=torch.float16, device="cuda")
-        taps_ref[i] = torch.zeros(4096, 4 * H, dtype=torch.float16, device="cuda")
-    if hasattr(layers[0], "input_layernorm"):
+        taps_got[i] = torch.zeros(4096, 4 * H, dtype=dtype, device="cuda")
+        taps_ref[i] = torch.zeros(4096, 4 * H, dtype=dtype, device="cuda")
+    if family == "inkling2":
+        # a layer visit reads the previous visit's output as its x; the taps sit before the first loop pass ends
+        cls = type(layers[0])
+        original = cls.forward
+
+        def wrapped(self, x, blocks, nb, msg, visit, state):
+            if visit - 1 in TAPS:
+                taps_ref[visit - 1][: x.shape[0], : x.shape[1]].copy_(x)
+            return original(self, x, blocks, nb, msg, visit, state)
+    elif hasattr(layers[0], "input_layernorm"):
         cls, by_id = type(layers[0].input_layernorm), {id(layers[i + 1].input_layernorm): i for i in TAPS}
         original = cls.forward
 
@@ -266,10 +285,21 @@ def verify_rows(batch, width):
     return [(r.uid, r.cached_len + j + 1 - r.prompt_len) for r in batch.reqs for j in range(width)]
 
 
+def penalized(logits, args):
+    # the logits the sampler ranks: a penalized request's pick need not be in its raw top-3
+    logits = logits.float().clone()
+    for row, counts, presence, frequency in args.penalties:
+        logits[row] -= frequency * counts + presence * (counts > 0)
+    return logits
+
+
 sample, sample_verify = S.Sampler.sample, S.Sampler.sample_verify
-S.Sampler.sample = lambda self, logits, args: (record(decode_rows(current["batch"]), logits), sample(self, logits, args))[1]
+S.Sampler.sample = lambda self, logits, args: (
+    record(decode_rows(current["batch"]), penalized(logits, args)), sample(self, logits, args))[1]
 S.Sampler.sample_verify = lambda self, logits, args, drafts: (
-    record(verify_rows(current["batch"], drafts.shape[1] + 1), logits), sample_verify(self, logits, args, drafts))[1]
+    record(verify_rows(current["batch"], drafts.shape[1] + 1),
+           self._penalize_rows(logits, args, drafts) if args.penalties else logits),
+    sample_verify(self, logits, args, drafts))[1]
 
 
 class OracleProposer(Proposer):
@@ -368,7 +398,7 @@ def create_model_with_ple_rows(*args, **kwargs):
 E.create_model = create_model_with_ple_rows
 if reference != "-":
     PROPOSERS.register("oracle")("__main__:OracleProposer")
-llm = LLM(model_path=model, dtype=torch.float16, use_dummy_weight=use_dummy_weight, max_running_req=4, **kwargs)
+llm = LLM(model_path=model, dtype=dtype, use_dummy_weight=use_dummy_weight, max_running_req=4, **kwargs)
 prompts = [llm.tokenizer.encode(p) for p in prompt_texts]
 penalties = (0.0, 0.6, 0.0)
 params = [SamplingParams(temperature=0.0, max_tokens=n, ignore_eos=True, presence_penalty=p, frequency_penalty=p)
@@ -383,7 +413,7 @@ json.dump({"outputs": [r["token_ids"] for r in res], "top3": [[u, i, *t] for (u,
            "taps": taps, "num_slots": None if pool is None else pool.num_slots, "window": window,
            "swa_window": cache.sliding_window_size, "swa": cache.swa_paged, "rows": llm.config.decode_rows_per_req,
            "prompt_lens": [len(p) for p in prompts], "penalties": list(penalties),
-           "evict": evict, "proposals": proposals,
+           "evict": evict, "state_evict": state_evict, "proposals": proposals,
            "draft_graphs": sorted(graphs_of.graphs) if graphs_of is not None else [],
            "draft_graph_replays": draft_graph_replays,
            "draft": {"head_calls": draft["head_calls"], "reads": sorted(draft["reads"].items())}}, open(out, "w"))
@@ -391,7 +421,7 @@ json.dump({"outputs": [r["token_ids"] for r in res], "top3": [[u, i, *t] for (u,
 
 
 def _tiny_model(path: str, family: str) -> str:
-    """A tiny target of one family; gemma4 is the dense hybrid sliding-window/full release shape with a 16-position window."""
+    """A tiny target of one family; gemma4 is the dense hybrid sliding-window/full release shape with a 16-position window, inkling2 the looped release shape with one."""
     os.makedirs(path, exist_ok=True)
     for name in ("tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt"):
         if os.path.exists(os.path.join(TOKENIZER_SOURCE, name)):
@@ -428,6 +458,19 @@ def _tiny_model(path: str, family: str) -> str:
                 "full_attention": {"rope_type": "proportional", "partial_rotary_factor": 0.25, "rope_theta": 10000.0},
             },
         }
+    elif family == "inkling2":
+        # the release's prelude / looped core / coda in attention-residual blocks of two instead of six, both
+        # layer kinds inside and outside the loop; head_dim 128 and d_rel 16 are what its kernels take
+        text = {
+            "model_type": "inkling2_loop_text", "hidden_size": 256, "num_hidden_layers": 8, "vocab_size": 248320,
+            "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 128, "d_rel": 16, "rel_extent": 16,
+            "local_layer_ids": [0, 1, 2, 4, 5, 6], "sliding_window_size": 16, "sconv_kernel_size": 4,
+            "n_layers_per_attn_res_block": 2, "n_routed_experts": 8, "num_experts_per_tok": 2, "intermediate_size": 128,
+            "rms_norm_eps": 1e-6, "model_max_length": 4096, "final_logit_softcapping": 30.0,
+            "loop_config": {"core_start": 2, "core_end": 6, "num_passes": 3, "gate_rank": 16},
+        }
+        config = {"architectures": ["Inkling2LoopForConditionalGeneration"], "model_type": "inkling2_loop",
+                  "eos_token_id": 248044, "text_config": text}
     else:
         # the shipping QSA geometry (head_dim 256, index head_dim 128, ratio 4), scaled-down widths
         text.update({
@@ -621,6 +664,8 @@ def plain_runs(tmp_path_factory):
     # a windowed target: the oracle case frees out-of-window slots on every verify step, the mtp case
     # drafts with the read-only gemma4-assistant sidecar
     ("gemma4", "triton", "oracle", True), ("gemma4", "triton", "mtp", True),
+    # windowed too, and its short convolutions keep a row per verify row
+    *[("inkling2", "triton", "oracle", g) for g in (True, False)],
 ])
 def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch, family, backend, algorithm, graphs):
     if backend == "fa":
@@ -629,7 +674,9 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
     kwargs = {"attention_backend": backend, "cuda_graph_max_bs": 4 if graphs else 0, "moe_strategy": "fused", "family": family}
     if family == "gemma4":
         kwargs["norm_ones"] = True
-    if family == "gemma4" and algorithm == "oracle":
+    if family == "inkling2":
+        kwargs["dtype"] = "bfloat16"
+    if family in ("gemma4", "inkling2") and algorithm == "oracle":
         # a window shorter than each prompt, evicted every two tokens: the verify rows, the rollback and the frees all run
         kwargs["prompts"] = WINDOWED_PROMPTS
         monkeypatch.setenv("FREETOKEN_SWA_EVICTION_INTERVAL", "2")
@@ -749,6 +796,7 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
     compared = [(spec, "spec")]
     if algorithm == "mtp" and family == "gemma4":
         compared.append((rand, "random"))
+    mantissa = 7 if kwargs.get("dtype") == "bfloat16" else 10
     for result, label in compared:
         agreed = 0
         for uid, (want, got) in enumerate(zip(reference["outputs"], result["outputs"])):
@@ -756,18 +804,27 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
             split = next((i for i, (a, b) in enumerate(zip(want, got)) if a != b), len(want))
             agreed += split
             if split < len(want):
-                # same prefix, so both runs must hold the two tokens inside one top-3 tie within two fp16
-                # ulps: verify's differently-shaped GEMMs can reorder a third candidate an ulp behind
+                # same prefix, so both runs must hold the two tokens inside one top-3 tie within two ulps of the
+                # run's dtype: verify's differently-shaped GEMMs can reorder a third candidate an ulp behind
                 pair = {want[split], got[split]}
                 for run in (reference, result):
                     a, b, c, va, vb, vc = next(t[2:] for t in run["top3"] if t[:2] == [uid, split])
-                    ulp = 2.0 ** (math.floor(math.log2(abs(va) or 1.0)) - 10)
+                    ulp = 2.0 ** (math.floor(math.log2(abs(va) or 1.0)) - mantissa)
                     by_id = {a: va, b: vb, c: vc}
                     assert pair <= set(by_id) and max(by_id[t] for t in pair) - min(by_id[t] for t in pair) <= 2 * ulp, (
                         f"{label} request {uid} parts at {split}: top-3 {(a, va), (b, vb), (c, vc)}")
         # most of the run must still be compared, or a tie early in every request would hide a bug
         assert agreed >= 0.5 * sum(map(len, reference["outputs"]))
         assert result["verify_steps"] > 0
+    if family in ("gemma4", "inkling2") and algorithm == "oracle":
+        # the window machinery ran: prompt longer than the window, slots freed out of window on verify steps
+        # and the rejected verify rows' slots returned
+        assert spec["swa"] and spec["rows"] == K + 1
+        assert min(spec["prompt_lens"]) > spec["swa_window"]
+        assert spec["evict"]["decode"] > 0 and spec["evict"]["rollback"] > 0 and spec["evict"]["slots"] > 0, spec["evict"]
+        if family == "inkling2":
+            # its short-convolution rows are a window too: decode steps free the old ones, rollbacks the rejected ones
+            assert spec["state_evict"]["decode"] > 0 and spec["state_evict"]["rollback"] > 0, spec["state_evict"]
     if algorithm == "dflash":
         # the draft's context window rides the target's GDN slots: per slot, rows of the draft width covering its 16-position window and a block
         window = spec["window"]
@@ -775,13 +832,7 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
     elif algorithm == "mtp":
         # MTPProposer installs its own prefill and verify sinks, so the recording sink must have seen no target forward
         assert spec["taps"]["prefill"] == 0 and spec["taps"]["verify"] == 0
-    elif family == "gemma4":
-        # the window machinery ran: prompt longer than the window, slots freed out of window on verify steps
-        # and the rejected verify rows' slots returned
-        assert spec["swa"] and spec["rows"] == K + 1
-        assert min(spec["prompt_lens"]) > spec["swa_window"]
-        assert spec["evict"]["decode"] > 0 and spec["evict"]["rollback"] > 0 and spec["evict"]["slots"] > 0, spec["evict"]
-    else:
+    elif family != "gemma4":
         # every prefill and verify forward handed the sink each tapped layer's output, as the next layer read it
         taps = spec["taps"]
         assert taps["prefill"] > 0 and taps["verify"] > 0 and taps["mismatch"] == 0

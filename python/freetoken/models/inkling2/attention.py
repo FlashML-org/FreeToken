@@ -69,7 +69,7 @@ class Inkling2Attention(BaseOP):
         md = batch.attn_metadata
         return short_conv(
             x, weight, *state.rows(visit, name), md.indices, md.indptr, md.prefix_lens, self._conv_scale,
-            decode=not batch.is_prefill, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
+            decode=batch.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
             dynamic=dyn, head_dim=self.head_dim, epilogue=epilogue, epi_arg=epi_arg,
         )
 
@@ -115,9 +115,12 @@ class Inkling2Attention(BaseOP):
                 del bias  # else the next table is built while this one is still live
         else:
             bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
+            # a verify step's k + 1 rows read their own keys back from the cache as decode steps would;
+            # extend_attention would take them unquantized under an fp8 / int8 cache
+            rows = {} if batch.is_decode else dict(qo_indptr=md.cu_seqlens_q_gpu, max_q_len=md.max_q_len)
             decode_attention(
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
-                **quant,
+                **quant, **rows,
             )
         return self.o_proj.forward(out)
 
