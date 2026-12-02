@@ -4,10 +4,11 @@ from typing import Dict
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import Comm, DistributedCommunicator, DistributedInfo, NoOpComm, get_tp_info
 from freetoken.utils import div_ceil, init_logger, nvtx_annotate
 
 from .base import BaseOP
+from .linear import _register_linear_shards
 from .quantization import LayerKind, QuantConfig, quant_method_for
 
 logger = init_logger(__name__)
@@ -26,9 +27,17 @@ class VocabParallelEmbedding(BaseOP):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        tp_info: DistributedInfo | None = None,
+        comm: Comm | None = None,
     ):
         super().__init__()
-        tp_info = get_tp_info()
+        if tp_info is None:
+            tp_info = get_tp_info()
+            if comm is None:
+                comm = DistributedCommunicator() if tp_info.size > 1 else NoOpComm()
+        elif comm is None:
+            comm = NoOpComm()
+        self._tp_info = tp_info
         tp_rank = tp_info.rank
         self.tp_size = tp_info.size
         self.num_embeddings = num_embeddings
@@ -43,19 +52,22 @@ class VocabParallelEmbedding(BaseOP):
         if self.quant_layer_kind is LayerKind.EMBEDDING:
             self.quant_method = quant_method_for(quant_config, self, prefix)
             self.quant_method.create_weights(self)
+            if self.tp_size > 1:
+                from freetoken.distributed.plan import AxisShard
+
+                self.register_shard("weight", AxisShard(0))
         # Gemma scales embeddings by sqrt(hidden_size). The scale is materialized in
         # the weight dtype (bf16) to match HF, which downcasts the scalar. The GPU
         # scalar is built lazily (model __init__ runs on the meta device) and cached
         # so it is not reallocated inside a captured CUDA graph.
         self._embed_scale = embed_scale
         self._embed_scale_t: torch.Tensor | None = None
-        self._comm = DistributedCommunicator()
+        self._comm = comm
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.embed(self, x)
-        if self.tp_size > 1:
-            y = self._comm.all_reduce(y)
+        y = self._comm.all_reduce(y)
         if self._embed_scale is not None:
             if self._embed_scale_t is None:
                 self._embed_scale_t = torch.tensor(
@@ -81,8 +93,10 @@ class ParallelLMHead(VocabParallelEmbedding):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        tp_info: DistributedInfo | None = None,
+        comm: Comm | None = None,
     ):
-        super().__init__(num_embeddings, embedding_dim)
+        super().__init__(num_embeddings, embedding_dim, tp_info=tp_info, comm=comm)
         self.has_bias = bias
         self.prefix = prefix
         self.tied_embedding = tied_embedding
@@ -99,6 +113,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.quant_method = quant_method_for(quant_config, self, prefix)
             self.quant_method.create_weights(self)
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
+        if tied_embedding is None and self.tp_size > 1:
+            _register_linear_shards(self, axis=0)
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
 
@@ -115,7 +131,15 @@ class ParallelLMHead(VocabParallelEmbedding):
         ids = ids[torch.arange(div_ceil(ids.numel(), 128) * 128) % ids.numel()]
         rows = ids.numel()
         with torch.device("meta"):
-            head = ParallelLMHead(rows, self.embedding_dim, self.has_bias, quant_config=quant_config, prefix=self.prefix)
+            head = ParallelLMHead(
+                rows,
+                self.embedding_dim,
+                self.has_bias,
+                quant_config=quant_config,
+                prefix=self.prefix,
+                tp_info=self._tp_info,
+                comm=self._comm,
+            )
         full = self.state_dict()
         ids = ids.to(next(iter(full.values())).device)
         for name, want in head.state_dict().items():
@@ -158,6 +182,16 @@ class ParallelLMHead(VocabParallelEmbedding):
     ) -> Dict[str, torch.Tensor]:
         if not self.tied_embedding:
             return super().state_dict(prefix=prefix, result=result)
+        return {} if result is None else result
+
+    def shard_specs(
+        self,
+        *,
+        prefix: str = "",
+        result: Dict[str, object] | None = None,
+    ) -> Dict[str, object]:
+        if not self.tied_embedding:
+            return super().shard_specs(prefix=prefix, result=result)
         return {} if result is None else result
 
     @nvtx_annotate("LMHead")

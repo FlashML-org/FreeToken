@@ -3,7 +3,7 @@ from typing import TYPE_CHECKING, Iterator, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import Comm, DistributedCommunicator, NoOpComm, get_tp_info
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.fused import fused_topk
 from freetoken.moe import split_check
@@ -57,6 +57,7 @@ class MoELayer(BaseOP):
         strategy: str = "resident",
         decode_target: str = "gpu",
         expert_group: "ExpertGroup | None" = None,
+        comm: "Comm | None" = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
     ):
@@ -66,7 +67,6 @@ class MoELayer(BaseOP):
         self.top_k = top_k
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
-        self._comm = DistributedCommunicator()
 
         # expert tensor parallelism: this rank computes expert_shard of every expert and the group sums them; the shard
         # is the kernels' whole local geometry, so they see a TP 1 layer of that width
@@ -79,10 +79,18 @@ class MoELayer(BaseOP):
                 raise ValueError("the expert group has no shard placed for this rank")
             self.expert_shard = expert_group.shard
             self.tp_rank, self.tp_size = 0, 1
+            need_comm = expert_group.size > 1
+        elif comm is not None:
+            self.tp_rank, self.tp_size = comm.rank, comm.size
+            need_comm = self.tp_size > 1
         else:
             tp_info = get_tp_info()
             self.tp_rank, self.tp_size = tp_info.rank, tp_info.size
-        self._reduce = self.tp_size > 1 or (expert_group is not None and expert_group.size > 1)
+            need_comm = self.tp_size > 1
+        if comm is not None:
+            self._comm: Comm = comm
+        else:
+            self._comm = DistributedCommunicator() if need_comm else NoOpComm()
         self.renormalize = renormalize
         self.activation = activation
         self.apply_router_weight_on_input = apply_router_weight_on_input
@@ -109,9 +117,7 @@ class MoELayer(BaseOP):
             split_check.check_routes(self.layer_id, topk_ids, topk_weights)
 
     def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        if self._reduce:
-            return self._comm.all_reduce(hidden_states)
-        return hidden_states
+        return self._comm.all_reduce(hidden_states)
 
     def _resident_gemm(
         self,
@@ -185,6 +191,7 @@ class OffloadMoELayer(MoELayer):
         strategy: str = "offload",
         decode_target: str = "gpu",
         expert_group: "ExpertGroup | None" = None,
+        comm: "Comm | None" = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
     ):
@@ -206,6 +213,7 @@ class OffloadMoELayer(MoELayer):
             strategy=strategy,
             decode_target=decode_target,
             expert_group=expert_group,
+            comm=comm,
             quant_config=quant_config,
             prefix=prefix,
         )
@@ -502,6 +510,7 @@ def make_moe_layer(
     quant_config: QuantConfig | None = None,
     prefix: str = "",
     expert_group: "ExpertGroup | None" = None,
+    comm: "Comm | None" = None,
 ) -> MoELayer:
     """Build the experts layer for ``config.moe_strategy`` -- the one construction
     seam between a model and the MoE strategy. ``expert_group``: the ranks the model's
@@ -539,4 +548,6 @@ def make_moe_layer(
         kwargs["decode_target"] = config.decode_target
     if expert_group is not None:
         kwargs["expert_group"] = expert_group
+    if comm is not None:
+        kwargs["comm"] = comm
     return layer_cls(**kwargs)
