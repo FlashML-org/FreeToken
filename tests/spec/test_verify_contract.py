@@ -3,7 +3,7 @@
 Tiny hybrid models with dummy weights, served end to end through the scheduler: qwen3_5 (GatedDeltaNet + attention) and qwen4_exp (GatedDeltaNet + QSA, PLE, hyper-connections). The drafts come from a stub proposer, so this pins the target side alone; a second run drafts with a DFlash 2 draft of random weights, whose wrong drafts must leave the target's output alone through its ring, window and graphs; a third drafts with the target's own MTP layer of random weights, which needs the tiny target materialized as a real checkpoint since MTP rejects dummy weights.
 A gemma4 target runs the same contract on a windowed KV pool: its oracle case asserts the out-of-window frees and the verify rollback fired, and its mtp case drafts from a tiny gemma4-assistant GGUF, which keeps no KV and reads the target's through the read-only view; a random-weight variant of that assistant then checks every replayed draft against the eager draft computed on the same inputs, since the identity ignores them.
 An inkling2 target runs the oracle contract on a windowed KV pool whose per-token short-convolution rows a verify step widens and rolls back, in bf16, the dtype its attention kernels take.
-A verify row and a decode step run different GEMM and attention shapes, so their logits can differ by an ulp: the runs may part at a near tie, and the test checks they part only there. fp16 keeps such ties rare (bf16 has 3 fewer mantissa bits), and fan-in scaled dummy weights keep the activations O(1), so ulp noise does not grow through the layers.
+A verify row and a decode step run different GEMM and attention shapes, so their logits can differ by an ulp: the runs may part at a near tie, and the test checks they part only there, in ulps of the run's own dtype. Each family runs in fp16, which keeps such ties rarer than bf16 (3 fewer mantissa bits), except inkling2, whose kernels take bf16; fan-in scaled dummy weights keep the activations O(1), so ulp noise does not grow through the layers.
 """
 
 import importlib.util
@@ -101,8 +101,9 @@ watch(E.Engine, "forward_batch")
 watch(R.SpecRunner, "verify_step")
 
 # SWA window machinery: _pool_free is the only place slots (tier 1) and window-state rows (tier 2, ...) come
-# back, so attribute each call to the entry point that made it. A run that never reaches the decode or
-# rollback paths leaves them at 0.
+# back, so attribute what each call returned to the entry point that made it: the pool's free count grows by
+# the live slots or rows only, not by the 0 sentinels a sweep passes over. A run that never reaches the decode
+# or rollback paths leaves them at 0.
 from freetoken.scheduler.cache import CacheManager
 
 evict = {"decode": 0, "extend": 0, "rollback": 0, "other": 0, "slots": 0}
@@ -112,13 +113,15 @@ pool_free = CacheManager._pool_free
 
 
 def counting_pool_free(self, level, indices):
-    if len(indices):
-        if level == 1:
-            evict[bucket[0]] += 1
-            evict["slots"] += len(indices)
-        else:
-            state_evict[bucket[0]] += 1
-    return pool_free(self, level, indices)
+    before = self._pool_available(level)
+    result = pool_free(self, level, indices)
+    returned = self._pool_available(level) - before
+    if level == 1:
+        evict[bucket[0]] += returned
+        evict["slots"] += returned
+    else:
+        state_evict[bucket[0]] += returned
+    return result
 
 
 CacheManager._pool_free = counting_pool_free
@@ -233,8 +236,8 @@ def tap_next_layer_inputs(model):
     # the reference for layer i's output is what layer i+1 reads: the residual its fused add forms (qwen3_5), or its input streams (qwen4_exp)
     layers = model.model.layers.op_list
     for i in TAPS:
-        taps_got[i] = torch.zeros(4096, 4 * H, dtype=torch.float16, device="cuda")
-        taps_ref[i] = torch.zeros(4096, 4 * H, dtype=torch.float16, device="cuda")
+        taps_got[i] = torch.zeros(4096, 4 * H, dtype=dtype, device="cuda")
+        taps_ref[i] = torch.zeros(4096, 4 * H, dtype=dtype, device="cuda")
     if family == "inkling2":
         # a layer visit reads the previous visit's output as its x; the taps sit before the first loop pass ends
         cls = type(layers[0])
