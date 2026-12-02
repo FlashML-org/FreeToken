@@ -54,7 +54,7 @@ def linear_reference(x: torch.Tensor, w_fp8: torch.Tensor, w_scale: torch.Tensor
 
 
 @pytest.mark.parametrize("block", [32, 128])
-@pytest.mark.parametrize("m", [1, 2, 5, 8, 9, 64])
+@pytest.mark.parametrize("m", [1, 2, 3, 4, 5, 7, 8, 9, 64])  # GEMV (<=4), chunked GEMV (<=8), GEMM
 def test_block_fp8_linear_matches_reference(block: int, m: int):
     from freetoken.kernel.triton.dsv4.fp8_linear import block_fp8_linear
 
@@ -68,6 +68,21 @@ def test_block_fp8_linear_matches_reference(block: int, m: int):
     want = linear_reference(x, w_fp8, w_scale, block)
     # bf16 output; the fp32 reduction order inside the MMA may differ from the slab loop
     torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
+
+
+@pytest.mark.parametrize("b", [3, 8])
+def test_block_fp8_linear_keeps_decode_leading_dims_and_bias(b: int):
+    from freetoken.kernel.triton.dsv4.fp8_linear import block_fp8_linear
+
+    torch.manual_seed(1)
+    block, k, n = 128, 640, 256
+    x = torch.randn(b, 1, k, device="cuda", dtype=torch.bfloat16) * 3
+    w_fp8, w_scale = quantize_weight(torch.randn(n, k, device="cuda", dtype=torch.bfloat16), block)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    got = block_fp8_linear(x, w_fp8, w_scale, bias, block=block).float()
+    want = linear_reference(x.reshape(b, k), w_fp8, w_scale, block) + bias.float()
+    assert got.shape == (b, 1, n)
+    torch.testing.assert_close(got.reshape(b, n), want, rtol=2e-2, atol=2e-2 * want.abs().max().item())
 
 
 def test_block_argument_must_match_the_scale_shape():
