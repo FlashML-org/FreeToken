@@ -113,19 +113,14 @@ class Inkling2Attention(BaseOP):
                     k_extend=k.view(T, Hkv, D), v_extend=v.view(T, Hkv, D),
                 )
                 del bias  # else the next table is built while this one is still live
-        elif batch.is_decode:
+        else:
             bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
+            # a verify step's k + 1 rows read their own keys back from the cache as decode steps would;
+            # extend_attention would take them unquantized under an fp8 / int8 cache
+            rows = {} if batch.is_decode else dict(qo_indptr=md.cu_seqlens_q_gpu, max_q_len=md.max_q_len)
             decode_attention(
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
-                **quant,
-            )
-        else:
-            # verify: each request's k + 1 rows are the newest keys of its cache, attended as a short extend
-            bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
-            extend_attention(
-                q, k_cache, v_cache, gate, bias, sinks, md.cu_seqlens_q_gpu, md.indptr, indices, md.prefix_lens,
-                md.max_q_len, self._sm_scale, self.sliding_window, self.rel_extent, out, **quant,
-                k_extend=k.view(T, Hkv, D), v_extend=v.view(T, Hkv, D),
+                **quant, **rows,
             )
         return self.o_proj.forward(out)
 
