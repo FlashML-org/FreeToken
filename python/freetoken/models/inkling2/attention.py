@@ -69,7 +69,7 @@ class Inkling2Attention(BaseOP):
         md = batch.attn_metadata
         return short_conv(
             x, weight, *state.rows(visit, name), md.indices, md.indptr, md.prefix_lens, self._conv_scale,
-            decode=not batch.is_prefill, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
+            decode=batch.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
             dynamic=dyn, head_dim=self.head_dim, epilogue=epilogue, epi_arg=epi_arg,
         )
 
@@ -113,11 +113,19 @@ class Inkling2Attention(BaseOP):
                     k_extend=k.view(T, Hkv, D), v_extend=v.view(T, Hkv, D),
                 )
                 del bias  # else the next table is built while this one is still live
-        else:
+        elif batch.is_decode:
             bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
             decode_attention(
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
                 **quant,
+            )
+        else:
+            # verify: each request's k + 1 rows are the newest keys of its cache, attended as a short extend
+            bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
+            extend_attention(
+                q, k_cache, v_cache, gate, bias, sinks, md.cu_seqlens_q_gpu, md.indptr, indices, md.prefix_lens,
+                md.max_q_len, self._sm_scale, self.sliding_window, self.rel_extent, out, **quant,
+                k_extend=k.view(T, Hkv, D), v_extend=v.view(T, Hkv, D),
             )
         return self.o_proj.forward(out)
 

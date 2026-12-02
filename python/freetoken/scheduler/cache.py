@@ -790,6 +790,8 @@ class CacheManager:
             # verify rows leak ~k+1 swa slots per step until alloc_swa exhausts the pool.
             if self.swa_paged:
                 self._free_swa(self.page_table[req.table_idx, start:end])
+                for level in range(2, len(self.windows) + 1):
+                    self._set_state_spans(req, level, _spans_and(self._state_spans(req, level), ((0, start),)))
             self._free(self.page_table[req.table_idx, start:end])
 
     def _page_to_token(self, pages: torch.Tensor) -> torch.Tensor:

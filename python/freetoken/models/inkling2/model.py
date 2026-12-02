@@ -148,7 +148,7 @@ class Inkling2DecoderLayer(BaseOP):
         md = batch.attn_metadata
         return short_conv(
             x, weight, *state.rows(visit, name), md.indices, md.indptr, md.prefix_lens, self._conv_scale,
-            decode=not batch.is_prefill, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu, **kw,
+            decode=batch.is_decode, q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu, **kw,
         )
 
     def _attn_inputs(self, x: torch.Tensor, blocks: torch.Tensor, nb: int, msg: Inkling2Message | None):
@@ -207,10 +207,16 @@ class Inkling2Model(BaseOP):
 
     def _run(self, layers: range, x: torch.Tensor, blocks: torch.Tensor, nb: int, pass_idx: int, prev: tuple | None):
         args = self.args
-        split = prev is not None and get_global_ctx().batch.is_prefill and x.shape[0] >= _SPLIT_TOKENS
+        batch = get_global_ctx().batch
+        split = prev is not None and batch.is_prefill and x.shape[0] >= _SPLIT_TOKENS
+        features = batch.features
+        wanted = features.wanted_layers if features is not None else ()
         for layer in layers:
             msg = None if prev is None else Inkling2Message(*prev, self.message_queries[layer - args.loop_start], split)
-            x, nb = self.layers.op_list[layer].forward(x, blocks, nb, msg, args.visit(layer, pass_idx), self._state)
+            visit = args.visit(layer, pass_idx)
+            x, nb = self.layers.op_list[layer].forward(x, blocks, nb, msg, visit, self._state)
+            if visit in wanted:
+                features.layer_output(visit, x)
         return x, nb
 
     def forward(self, input_ids: torch.Tensor) -> torch.Tensor:

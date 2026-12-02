@@ -236,6 +236,78 @@ def test_short_conv_carries_its_inputs_across_chunks_and_decode(dynamic):
     torch.testing.assert_close(torch.cat(got).float(), want.float(), atol=1e-2, rtol=1e-2)
 
 
+@pytest.mark.parametrize("dynamic", [False, True])
+def test_short_conv_verify_rows_match_decode_steps(dynamic):
+    """A verify step runs each request's k + 1 rows as one chunk: bit for bit what k + 1 decode steps give, also for the
+    step after a rollback, whose rows read the rows the accepted tokens of the step before wrote."""
+    torch.manual_seed(5)
+    C, K, R, n = 1024, 4, 8, 3  # rows per request, accepted rows of the first step
+    scale = 1 / math.sqrt((2 * K if dynamic else K) + 1)
+    w = torch.randn(C, K, device=DEV) * 0.4
+    i32 = dict(dtype=torch.int32, device=DEV)
+    prompts = (13, 6)
+    # each request's inputs: its prompt, the n accepted tokens, then the next step's R tokens
+    xs = [torch.randn(p + n + R, C, device=DEV).bfloat16() for p in prompts]
+    dyns = [torch.randn(p + n + R, C // 128, K, device=DEV).bfloat16() if dynamic else None for p in prompts]
+    # the first step's rejected drafts
+    bad_x = torch.randn(2, R - n, C, device=DEV).bfloat16()
+    bad_dyn = torch.randn(2, R - n, C // 128, K, device=DEV).bfloat16()
+    rows = _Rows(C)
+    perm = torch.randperm(128, device=DEV).int()
+    tables = [perm[: prompts[0] + R], perm[prompts[0] + R : sum(prompts) + 2 * R]]
+    fresh = perm[sum(prompts) + 2 * R :]
+
+    def layout(tables, lens):
+        return torch.cat([t[:m] for t, m in zip(tables, lens)]), torch.tensor([0, lens[0], sum(lens)], **i32)
+
+    def verify(tables, starts, x, dyn):
+        kv, indptr = layout(tables, [s + R for s in starts])
+        return short_conv(x, w, rows.rows, rows.row_map, kv, indptr, torch.tensor(starts, **i32), scale, decode=False,
+                          q_to_req=torch.tensor([0] * R + [1] * R, **i32), cu_q=torch.tensor([0, R, 2 * R], **i32), dynamic=dyn)
+
+    def decode_steps(tables, starts, x, dyn, buf):
+        kv, indptr = layout(tables, [s + R for s in starts])
+        out = [short_conv(x[[r, R + r]], w, buf, rows.row_map, kv, indptr, torch.tensor([s + r for s in starts], **i32), scale,
+                          decode=True, dynamic=None if dyn is None else dyn[[r, R + r]]) for r in range(R)]
+        return torch.stack(out, 1).flatten(0, 1)
+
+    # the prompts, with rows for their tails only, as the cache gives them
+    for t, p in zip(tables, prompts):
+        rows.give(t[p - (K - 1) : p])
+    kv, indptr = layout(tables, prompts)
+    y = short_conv(torch.cat([x[:p] for x, p in zip(xs, prompts)]), w, rows.rows, rows.row_map, kv, indptr,
+                   torch.tensor([0, 0], **i32), scale, decode=False, q_to_req=torch.tensor([0] * prompts[0] + [1] * prompts[1], **i32),
+                   cu_q=indptr, dynamic=torch.cat([d[:p] for d, p in zip(dyns, prompts)]) if dynamic else None)
+    got = [[y[: prompts[0]]], [y[prompts[0] :]]]
+    # the decode steps keep their rows apart, so they read only what they wrote themselves
+    step_rows = rows.rows.clone()
+
+    # step 1: every verify row gets a row; n of R accepted
+    for t, p in zip(tables, prompts):
+        rows.give(t[p : p + R])
+    x1 = torch.cat([torch.cat([x[p : p + n], bad_x[b]]) for b, (x, p) in enumerate(zip(xs, prompts))])
+    d1 = torch.cat([torch.cat([d[p : p + n], bad_dyn[b]]) for b, (d, p) in enumerate(zip(dyns, prompts))]) if dynamic else None
+    y1 = verify(tables, prompts, x1, d1)
+    torch.testing.assert_close(y1, decode_steps(tables, prompts, x1, d1, step_rows), atol=0, rtol=0)
+    for b in range(2):
+        got[b].append(y1[b * R : b * R + n])
+
+    # the rollback drops the rejected positions' rows; step 2 starts after the accepted ones, on new slots
+    for t, p in zip(tables, prompts):
+        rows.row_map[t[p + n : p + R].long()] = 0
+    tables = [torch.cat([t[: p + n], fresh[b * R : (b + 1) * R]]) for b, (t, p) in enumerate(zip(tables, prompts))]
+    starts = [p + n for p in prompts]
+    for t, s in zip(tables, starts):
+        rows.give(t[s : s + R])
+    x2 = torch.cat([x[s : s + R] for x, s in zip(xs, starts)])
+    d2 = torch.cat([d[s : s + R] for d, s in zip(dyns, starts)]) if dynamic else None
+    y2 = verify(tables, starts, x2, d2)
+    torch.testing.assert_close(y2, decode_steps(tables, starts, x2, d2, step_rows), atol=0, rtol=0)
+    for b in range(2):
+        got[b].append(y2[b * R : (b + 1) * R])
+        torch.testing.assert_close(torch.cat(got[b]).float(), _ref_conv(xs[b], w, scale, dyns[b]).float(), atol=1e-2, rtol=1e-2)
+
+
 def test_short_conv_epilogues():
     torch.manual_seed(3)
     T, C, K = 24, 1024, 4
