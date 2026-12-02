@@ -7,10 +7,10 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from freetoken.distributed.plan import ParallelArgs
+from freetoken.distributed.plan import ParallelArgs, ParallelPlan
 from freetoken.models.deepseek_v4.args import DeepseekV4Args
 from freetoken.models.deepseek_v4.attention import Attention
-from freetoken.models.deepseek_v4.multi import build_parallel_plan
+from freetoken.models.deepseek_v4.config import validate_parallel
 
 # the smallest shapes whose split edges stay on fp8 block edges at --tp 4
 ARGS = DeepseekV4Args(
@@ -32,9 +32,11 @@ def test_head_split_tensors_keep_each_ranks_heads_together(tp):
     }
     seen = set()
     for rank in range(tp):
-        plan = build_parallel_plan(SimpleNamespace(dsv4_args=a), ParallelArgs(rank, tp))
-        attn = Attention(0, a, tp=plan.dense.size)
-        cut = {name: plan.shard(f"model.layers.0.attn.{name}", t) for name, t in full.items()}
+        cfg = SimpleNamespace(dsv4_args=a)
+        plan = ParallelPlan.for_config(cfg, ParallelArgs(rank, tp))
+        validate_parallel(plan, cfg)
+        attn = Attention(0, a, plan=plan)
+        cut = dict(plan.shard_weights(attn, full.items()))
 
         assert cut["wq_b.weight"].shape == attn.wq_b.weight.shape
         assert cut["attn_sink"].shape == attn.attn_sink.shape
@@ -46,6 +48,6 @@ def test_head_split_tensors_keep_each_ranks_heads_together(tp):
         assert set(cut["attn_sink"].int().tolist()) == heads
         assert {h for g in groups for h in range(g * heads_per_group, (g + 1) * heads_per_group)} == heads
         assert set(cut["wo_b.weight"][0].int().tolist()) == groups
-        assert len(heads) == plan.local_heads == attn.n_local_heads
+        assert len(heads) == a.n_heads // tp == attn.n_local_heads
         seen |= heads
     assert seen == set(range(a.n_heads))

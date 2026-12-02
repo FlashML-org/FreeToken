@@ -353,9 +353,9 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
     from types import SimpleNamespace
 
     import torch
-    from freetoken.distributed.plan import ParallelArgs
-    from freetoken.models.glm5_next.kda import Glm5NextKDA
-    from freetoken.models.glm5_next.multi import KDA_CONV, KDA_IN_PROJ, build_parallel_plan
+    from freetoken.distributed.plan import ParallelArgs, ParallelPlan
+    from freetoken.models.glm5_next.config import validate_parallel
+    from freetoken.models.glm5_next.kda import KDA_CONV, KDA_IN_PROJ, Glm5NextKDA
     from freetoken.models.glm5_next.weight import _CKPT, _iter_kda_layer
 
     heads, head_dim, hidden, kernel = 8, 4, 16, 4
@@ -378,18 +378,22 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
         linear_conv_kernel_dim=kernel, linear_lower_bound=-5.0, norm_eps=1e-5,
     )
     model_config = SimpleNamespace(glm5_args=args, moe_intermediate_size=64, n_shared_experts=1, intermediate_size=64, vocab_size=64)
+    prefix = "model.layers.0.self_attn."
+    assert in_proj_name.startswith(prefix) and conv_name.startswith(prefix)
     for rank in range(tp):
-        plan = build_parallel_plan(model_config, ParallelArgs(rank, tp))
+        plan = ParallelPlan.for_config(model_config, ParallelArgs(rank, tp))
+        validate_parallel(plan, model_config)
 
         def mine(t, split):
             return t.chunk(tp)[rank] if split else t
 
-        cut = plan.shard(in_proj_name, in_proj)
         op = Glm5NextKDA(SimpleNamespace(glm5_args=args, quant=None, parallel_plan=plan), layer_id=0)
+        sharded = dict(plan.shard_weights(op, [(in_proj_name.removeprefix(prefix), in_proj), (conv_name.removeprefix(prefix), conv)]))
+        cut = sharded["in_proj.weight"]
         assert sum(op._in_proj_split) == cut.shape[0]
         for piece, (name, _, split) in zip(cut.split(op._in_proj_split), KDA_IN_PROJ):
             assert torch.equal(piece, mine(parts[name], split).to(piece.dtype)), (rank, name)
-        conv_cut = plan.shard(conv_name, conv)
+        conv_cut = sharded["conv1d.weight"]
         assert op._stream_split[0] == op.conv_dim == conv_cut.shape[0]
         for piece, (name, _, split) in zip(conv_cut.split(op.proj_size), KDA_CONV):
             assert torch.equal(piece, mine(convs[name], split).to(piece.dtype)), (rank, name)
