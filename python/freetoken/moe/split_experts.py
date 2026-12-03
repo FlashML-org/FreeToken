@@ -9,7 +9,7 @@ them, whether its node's ranks share a CPU pool, and whether this rank runs that
 from __future__ import annotations
 
 import os
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Mapping, Sequence
 
 import torch
 
@@ -24,6 +24,15 @@ if TYPE_CHECKING:
     from freetoken.moe.placement import ExpertPlacement
 
 logger = init_logger(__name__)
+
+
+def _merge_node_cores(rank_node_cores: Sequence[Mapping[int | None, Sequence[int]]]) -> dict[int | None, list[int]]:
+    """Union per-node physical cores seen across ranks (handles per-rank NUMA CPU affinity pinning)."""
+    merged: dict[int | None, set[int]] = {}
+    for mapping in rank_node_cores:
+        for node, cores in mapping.items():
+            merged.setdefault(node, set()).update(cores)
+    return {node: sorted(cores) for node, cores in merged.items()}
 
 
 class SplitExperts:
@@ -70,7 +79,8 @@ class SplitExperts:
                 f"{kernels} (by rank); pass --quant-backend moe.{method.kind.value}=<name> with a kernel every GPU runs"
             )
         cpu = model_config.decode_target in ("cpu", "hybrid")
-        nodes, node_cores = [node for _, node, *_ in records], records[0][2]
+        nodes = [node for _, node, *_ in records]
+        node_cores = _merge_node_cores([r[2] for r in records])
         mode = config.moe_host_pool
         if mode == "numa" and slicing.bank_axes is None:
             logger.warning_rank0(

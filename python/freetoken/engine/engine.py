@@ -902,7 +902,7 @@ class Engine:
             requested_residency = [HostResidency.DEFERRED.value] * num_moe_layers
             cpu_layer_ids, decode_target, split_residency = frozenset(), None, False
         else:
-            reserved = self._host_tables_bytes + staging_reserve(config, lambda: _bank_bytes(config, method, layer_methods))
+            reserved = self._host_tables_bytes + staging_reserve(config, lambda: self._pinned_bank_bytes(config, method, layer_methods))
             cpu_layer_ids = _resolve_cpu_layers(config, num_moe_layers, reserved=reserved, method=method)
             _check_pin_budget(
                 config, reserved=reserved, bank_bytes=lambda: self._pinned_bank_bytes(config, method, layer_methods),
@@ -943,7 +943,8 @@ class Engine:
                         layer_methods=layer_methods,
                     )
         except PinFailed as exc:
-            raise RuntimeError(f"{exc}; {_pin_hint(self._host_tables_bytes)}") from exc
+            hint = self.split_experts.pin_hint() if self.split_experts else _pin_hint(self._host_tables_bytes)
+            raise RuntimeError(f"{exc}; {hint}") from exc
         banks, probed, staging = settle_banks(config, banks, probe=probe, has_locked=split_residency)
         if probe:
             cpu_layer_ids = probed

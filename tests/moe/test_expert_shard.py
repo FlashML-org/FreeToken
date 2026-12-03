@@ -339,20 +339,22 @@ def _placed_worker(rank, world, store_path, mode, out):
     import torch.distributed as dist
 
     from freetoken.moe.placement import plan_expert_placement
-    from freetoken.moe.shared_banks import load_placed_expert_banks
+    from freetoken.moe import shared_banks
 
     torch.cuda.set_device(0)
     dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=world)
     method = FORMATS["nvfp4"][0](1024)
     placement = plan_expert_placement(1024, [0] * world, mode=mode, alignment=16)
     read = []
+    live_before = len(shared_banks._LIVE)
 
     def read_pieces(layers):
         read.extend(layers)
         return ((l, 0, E, _nvfp4(torch.Generator().manual_seed(20 + l), 1024)) for l in layers)
 
-    banks = load_placed_expert_banks(placement, rank, method, read_pieces, num_experts=E, num_layers=4, device=torch.device("cuda"))
-    out[rank] = (banks.stored, {r: [t.clone() for t in ts] for r, ts in banks.sources.items()}, read)
+    banks = shared_banks.load_placed_expert_banks(placement, rank, method, read_pieces, num_experts=E, num_layers=4, device=torch.device("cuda"))
+    live_added = len(shared_banks._LIVE) - live_before
+    out[rank] = (banks.stored, {r: [t.clone() for t in ts] for r, ts in banks.sources.items()}, read, live_added)
     dist.barrier()
     dist.destroy_process_group()
 
@@ -366,15 +368,71 @@ def test_placed_banks_read_each_layer_once_into_every_bank(mode, tmp_path):
         out = manager.dict()
         mp.spawn(_placed_worker, args=(2, str(tmp_path / "store"), mode, out), nprocs=2)
         results = [out[0], out[1]]
-    assert sorted(l for _, _, read in results for l in read) == [0, 1, 2, 3]  # the checkpoint is read once in total
+    assert sorted(l for _, _, read, _ in results for l in read) == [0, 1, 2, 3]  # the checkpoint is read once in total
     slicing = FORMATS["nvfp4"][0](1024).expert_slicing()
-    for rank, (stored, banks, _) in enumerate(results):
+    for rank, (stored, banks, _, live_added) in enumerate(results):
+        assert live_added == 1, f"rank {rank} retained {live_added} mmap handles instead of only its own bank"
         want = Interval(0, 1024) if mode == "numa" else Interval(rank * 512, rank * 512 + 512)  # the node's bank, or the rank's
         assert stored == (None if want.width == 1024 else want)
         for layer in range(4):
             ref, _ = _pack(slicing, slicing.slice_pieces(_nvfp4(torch.Generator().manual_seed(20 + layer), 1024), want), want.width)
             for role, per_layer in banks.items():
                 assert torch.equal(per_layer[layer].view(torch.uint8), ref[role].view(torch.uint8)), (rank, layer, role)
+
+
+def _placed_fail_worker(rank, store_path, out):
+    import torch.distributed as dist
+
+    from freetoken.moe import shared_banks
+    from freetoken.moe.placement import plan_expert_placement
+
+    torch.cuda.set_device(0)
+    dist.init_process_group("gloo", init_method=f"file://{store_path}", rank=rank, world_size=2)
+    method = FORMATS["nvfp4"][0](1024)
+    placement = plan_expert_placement(1024, [0, 0], mode="rank", alignment=16)
+    live_before = len(shared_banks._LIVE)
+
+    def read_pieces(layers):
+        if rank == 1:
+            raise RuntimeError("boom on rank 1")
+        return ((l, 0, E, _nvfp4(torch.Generator().manual_seed(20 + l), 1024)) for l in layers)
+
+    err = None
+    try:
+        shared_banks.load_placed_expert_banks(placement, rank, method, read_pieces, num_experts=E, num_layers=4, device=torch.device("cuda"))
+    except RuntimeError as exc:
+        err = str(exc)
+    out[rank] = (err, len(shared_banks._LIVE) - live_before)
+    dist.destroy_process_group()
+
+
+@cuda
+def test_placed_banks_cleanup_on_rank_failure(tmp_path):
+    """If one rank fails mid-fill, both ranks raise cleanly without leaking mmap handles or BufferError."""
+    import torch.multiprocessing as mp
+
+    with mp.get_context("spawn").Manager() as manager:
+        out = manager.dict()
+        mp.spawn(_placed_fail_worker, args=(str(tmp_path / "store"), out), nprocs=2)
+        results = [out[0], out[1]]
+    for rank, (err, live_added) in enumerate(results):
+        assert err is not None and "boom on rank 1" in err, (rank, err)
+        assert live_added == 0, f"rank {rank} leaked {live_added} arena handles on failure"
+
+
+def test_merge_node_cores_unions_affinity_pinned_numa_ranks():
+    """Per-rank NUMA CPU affinity pinning leaves peer nodes empty in rank 0's map; unioning preserves all nodes."""
+    from freetoken.moe.placement import plan_expert_placement
+    from freetoken.moe.split_experts import _merge_node_cores
+
+    per_rank = [
+        {0: [0, 1, 2, 3, 4, 5, 6, 7], 1: []},
+        {0: [], 1: [8, 9, 10, 11, 12, 13, 14, 15]},
+    ]
+    merged = _merge_node_cores(per_rank)
+    assert merged == {0: list(range(8)), 1: list(range(8, 16))}
+    placement = plan_expert_placement(1024, [0, 1], mode="numa", alignment=16, node_cores=merged)
+    assert [(p.node, p.owner, len(p.cores)) for p in placement.pools] == [(0, 0, 7), (1, 1, 7)]
 
 
 # --- the offload cache fetching a GPU shard out of wider host banks (kernel/triton/shard_copy.py) ---
