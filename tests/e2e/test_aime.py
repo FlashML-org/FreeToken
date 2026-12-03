@@ -23,7 +23,7 @@ Env knobs:
   FREETOKEN_TEST_MOE_CACHE_AUTO 1 sizes the MoE cache from free VRAM instead of MOE_CACHE_SIZE
   FREETOKEN_TEST_KV_RESERVE     KV token floor reserved before auto-cache fills experts
   FREETOKEN_TEST_MEM_RATIO      offload memory ratio (default 0.9)
-  FREETOKEN_TEST_SPEC_ALGORITHM speculative decoding method (mtp, dflash); each sample prints its accept len (tokens committed per verify step, the bonus token included)
+  FREETOKEN_TEST_SPEC_ALGORITHM speculative decoding method (mtp, dflash, dspark); each sample prints its accept len (tokens committed per verify step, the bonus token included)
   FREETOKEN_TEST_SPEC_DRAFT_PATH  draft checkpoint (--speculative-draft-model-path)
   FREETOKEN_TEST_SPEC_NUM_STEPS draft tokens per step (0 = the method's default)
   FREETOKEN_TEST_SPEC_MIN_ACCEPT  accept len every sample must reach (default 0, no floor)
