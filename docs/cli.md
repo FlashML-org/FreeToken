@@ -12,6 +12,7 @@ ft <command> [args]
 | `ft launch` | Configure and launch a coding agent against a server |
 | `ft checkpoint` | Convert an HF checkpoint to the FTW fast-load format |
 | `ft bench bw` | Benchmark CPU vs PCIe bandwidth to calibrate hybrid MoE decode |
+| `ft bench serve` | Benchmark prefill / decode speed of a running server through its API |
 
 `ft --version` prints the installed version (torch-free; nightly wheels carry a
 `+g<sha>` build stamp, tagged releases a bare version). Every command supports
@@ -258,3 +259,70 @@ to split each layer's misses.
 
 On NVLink-C2C hosts, see [models.md](models.md#nvlink-c2c-hosts-gh200--gb200)
 for `FREETOKEN_H2D_BLOCKS_PER_BANK` if `PCIe-gather` sits well below the linear H2D ceiling.
+
+## ft bench serve
+
+```bash
+ft serve --model <path> --enable-cache-report --enable-timings-report [options]   # in one terminal
+ft bench serve --workload aime --save main.json                                     # in another
+```
+
+The standard end-to-end speed number for PRs and issues. It only sends requests to a running
+server (`--base-url`, default `http://127.0.0.1:1919`); how the server is launched is part of
+the report. `--backend` picks the endpoint, with the names `vllm bench serve` uses: `openai`
+(default) sends the raw prompt to `/v1/completions`, `openai-chat` sends it as a user message to
+`/v1/chat/completions`, so the chat template applies. Without the template a reasoning model
+may not stop on its own, so `aime` / `gsm8k` outputs tend to run to `--output-len`.
+
+Launch requirements:
+
+- `--enable-cache-report --enable-timings-report`.
+- The default `--cache-type radix`. The bench flushes the prefix cache before each batch, so no
+  batch reuses an earlier one; requests in the same batch can still share the chat-template
+  prefix, which the hit warning reports.
+- A single-GPU server: the prefix-cache flush is not supported under `--tp` > 1.
+- `--moe-strategy hybrid`: run `ft bench bw --model <same checkpoint>` first. Without its row a
+  layer fetches at most 1 expert per step and hybrid looks slow.
+- MoE offload / hybrid: state the expert-cache size (`--moe-cache-size` or `--moe-cache-rate`).
+- One server on an otherwise idle GPU. For an A/B, launch both sides with the same flags.
+
+Workloads (`--workload`):
+
+| Workload | Prompts | Output |
+|---|---|---|
+| `aime` (default) | AIME 2025 problems | natural stop, `--output-len` cap (default 2048) |
+| `gsm8k` | GSM8K test questions | natural stop, `--output-len` cap (default 2048) |
+| `random` | random token ids decoded to text, `--input-len` tokens (default 8192) | exactly `--output-len` tokens (default 128) |
+
+Use `aime` / `gsm8k` for decode on MoE offload / hybrid and with speculative decoding: expert
+routing and draft acceptance depend on real text. `random` suits prefill and fused MoE, and warns
+on a MoE model.
+
+- `--bs` requests are sent at once (default 1; 4 covers multi-request use). `--num-prompts`
+  (default 10 x bs) prompts in dataset order, the same set on every run (AIME has 30 problems,
+  so larger runs repeat them in later batches). One warmup batch runs first.
+- `--ignore-eos` makes `aime` / `gsm8k` generate exactly `--output-len` tokens.
+- Sampling is the checkpoint's recommendation (the server's default); `--save` records it.
+- `--dataset-path` reads a local jsonl instead of the download (`problem` field for aime,
+  `question` for gsm8k).
+- `random` decodes token ids with the model's tokenizer, read from the server's model path
+  (`/v1/models`); pass `--tokenizer` when the bench runs on another machine.
+
+Metrics:
+
+- Prefill and decode tok/s are the server's per-request `timings` (`prompt_per_second`,
+  `predicted_per_second`, the llama.cpp definitions), averaged over requests as llama.cpp's
+  speed-bench does. Prefill counts only tokens not served from the prefix cache.
+- Prefill tok/s depends on the prompt length: `aime` / `gsm8k` prompts are a few hundred tokens,
+  so their prefill is mostly fixed cost. Measure prefill with `random --input-len 8192` (or
+  16k / 32k), and always report the input length with the number. A prompt longer than the
+  server's `--max-extend-tokens` (default 8192) prefills in more than one step, so 8192 tokens
+  plus the chat template (`openai-chat`) is slower per token than 8192 raw tokens.
+- With speculative decoding: acceptance rate and acceptance length (tokens per verify step).
+
+Latencies are measured at the client and follow `vllm bench serve`: TTFT, TPOT, ITL in ms,
+`output_throughput`. TPOT is the decode time per token (1000 / TPOT is a decode tok/s too);
+ITL is the gap between streamed chunks, whose tail shows stalls.
+`--save` writes the summary, the run settings and every request's numbers as JSON.
+For an A/B, run the same command against both servers and compare the two results.
+
