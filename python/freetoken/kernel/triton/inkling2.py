@@ -27,6 +27,7 @@ import triton.language as tl
 from freetoken.kernel.triton.e4m3_compat import e4m3_u8_to_f32
 from freetoken.kernel.triton.kv_rows import kv_scale_args, kv_tile, stage_tile
 from freetoken.kvcache.format import NONE, KVFormat
+from freetoken.utils.arch import is_rocm
 
 _LOG2E = 1.4426950408889634
 _DECODE_MIN_BLOCK_KV = 32
@@ -572,7 +573,9 @@ def _decode_attention_stage1(
         bias_rows = bias_ptr + b * stride_bt + heads[:, None] * stride_bh
     else:
         q = tl.load(q_ptr + row[:, None] * stride_qt + heads[:, None] * stride_qh + offs_d[None, :], mask=mask_g[:, None], other=0.0)
-        bias_rows = bias_ptr + row[:, None] * stride_bt + heads[:, None] * stride_bh
+        # rows past q_len read the last real row's table, so the bias loads need no mask
+        bias_rows = bias_ptr + q_start.to(tl.int64) * stride_bt + kv_head * GROUP * stride_bh
+        bias_off = tl.minimum(r, tl.maximum(q_len - 1, 0)) * stride_bt + (offs_m % GROUP) * stride_bh
 
     m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -599,8 +602,9 @@ def _decode_attention_stage1(
             else:
                 vis = dist >= 0
             vis = vis & mask_g[:, None] & mask_n[None, :]
-            bias = tl.load(bias_rows + dist, mask=vis & (dist.to(tl.uint32, bitcast=True) < REL_EXTENT), other=0.0)
-            s = s + bias.to(tl.float32) * 1.4426950408889634
+            # a masked gather here costs the registers of a third CTA per SM; invisible keys get -inf below anyway
+            bias = tl.load(bias_rows + (bias_off[:, None] + tl.minimum(tl.maximum(dist, 0), REL_EXTENT - 1)))
+            s = s + tl.where(dist.to(tl.uint32, bitcast=True) < REL_EXTENT, bias.to(tl.float32), 0.0) * 1.4426950408889634
             s = tl.where(vis, s, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
@@ -730,13 +734,18 @@ def decode_attention(
     part_acc = torch.empty((T * Hq * cap, D), dtype=torch.float32, device=q.device)
     part_ml = torch.empty((T * Hq * cap, 2), dtype=torch.float32, device=q.device)
     k_scale, v_scale, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
+    warps = 4
+    launch = {}
+    if rows > 1 and not is_rocm():
+        # a multi-row tile wants more registers than fit _DECODE_CTAS_PER_SM CTAs per SM (64K registers, allocated per thread in steps of 8)
+        launch["maxnreg"] = 65536 // (_DECODE_CTAS_PER_SM * 32 * warps) // 8 * 8
     _decode_attention_stage1[(B, Hkv, cap)](
         q, k_cache, v_cache, k_scale, v_scale, bias, kv_indptr, kv_indices, part_acc, part_ml, sm_scale * _LOG2E, cap, short,
         q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), v_cache.stride(0), v_cache.stride(1),
         stride_kss, stride_vss, bias.stride(0), bias.stride(1), kv_indptr if qo_indptr is None else qo_indptr,
         GROUP=group, BLOCK_M=max(16, triton.next_power_of_2(rows * group)), HQ=Hq, D=D, BLOCK_N=32,
         MIN_BLOCK_KV=_DECODE_MIN_BLOCK_KV, MIN_SPLIT_LEN=_DECODE_MIN_SPLIT_LEN, SLIDING_WINDOW=sliding_window or 0,
-        REL_EXTENT=rel_extent, KV_FMT=kv_format.name, ROWS=rows, num_warps=4, num_stages=2,
+        REL_EXTENT=rel_extent, KV_FMT=kv_format.name, ROWS=rows, num_warps=warps, num_stages=2, **launch,
     )
     tile = triton.next_power_of_2(cap)
     block_dv = max(32, min(D, _DECODE_STAGE2_ELEMS // tile))
