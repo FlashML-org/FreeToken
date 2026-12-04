@@ -1,57 +1,129 @@
-"""Concrete parallel plan, per-axis communicators, and meta-model weight ShardSpecs.
+"""Process-group abstraction (``ParallelGroup`` / ``ParallelState``) and meta-model weight ``ShardSpec``s.
 
-A model family opts into ParallelPlan via ``ModelSpec.validate_parallel``. Layers receive the plan (or its per-axis
-partition/communicator handles), build local-width parameters on ``meta``, and declare how each sharded parameter slices
-at load time via ``BaseOP.register_shard(...)``. The engine slices loaded dense weights uniformly from those specs,
-splits routed experts through ``moe/split_experts.py``, and verifies every layer and communicator binding in ``bind()``.
+A ``ParallelGroup`` owns both its logical geometry (``rank``, ``size``, known before CUDA/NCCL initialization) and its
+bound ``DistributedImpl`` (bound once after communication setup). Layers read ``get_parallel().tp`` at construction,
+register load-time ``ShardSpec`` entries paired with the same group, and call collectives on that group directly. The
+engine slices dense weights uniformly with ``shard_weights(model, weights)`` while keeping ``weight.py`` single-rank.
 """
 
 from __future__ import annotations
 
-from dataclasses import dataclass, field, replace
-from typing import Any, Iterable, Iterator, Protocol
+import contextlib
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Iterable, Iterator, Protocol
 
 import torch
 
-from .impl import Comm, NoOpComm
-from .info import DistributedInfo
+from .impl import DistributedImpl
+
+if TYPE_CHECKING:
+    from freetoken.layers.quantization.moe.shard import Interval
 
 
-@dataclass(frozen=True)
-class ParallelArgs:
-    """The layout asked for on the command line: ``tp_size`` ranks, one per GPU, this process being ``rank``."""
+class ParallelGroup:
+    """One process group: logical rank/size known before CUDA, collective impl bound once after comm init."""
 
-    rank: int
-    tp_size: int
+    def __init__(self, rank: int = 0, size: int = 1, *, impl: DistributedImpl | None = None):
+        if not 0 <= rank < size:
+            raise ValueError(f"rank {rank} is outside a parallel group of size {size}")
+        self.rank = rank
+        self.size = size
+        self._impl: DistributedImpl | None = None
+        if impl is not None:
+            self.bind(impl)
 
-    def __post_init__(self):
-        if not 0 <= self.rank < self.tp_size:
-            raise ValueError(f"rank {self.rank} is outside a tensor-parallel world of {self.tp_size}")
+    @property
+    def is_bound(self) -> bool:
+        return self.size == 1 or self._impl is not None
+
+    def is_primary(self) -> bool:
+        return self.rank == 0
+
+    def bind(self, impl: DistributedImpl) -> None:
+        if self.size == 1:
+            return
+        if self._impl is not None:
+            raise RuntimeError("ParallelGroup communicator is already bound")
+        self._impl = impl
+
+    def close(self) -> None:
+        self._impl = None
+
+    def all_reduce(self, x: torch.Tensor) -> torch.Tensor:
+        if self.size == 1:
+            return x
+        if self._impl is None:
+            raise RuntimeError(f"ParallelGroup(rank={self.rank}, size={self.size}) has no bound communicator")
+        return self._impl.all_reduce(x)
+
+    def all_gather(self, x: torch.Tensor) -> torch.Tensor:
+        if self.size == 1:
+            return x
+        if self._impl is None:
+            raise RuntimeError(f"ParallelGroup(rank={self.rank}, size={self.size}) has no bound communicator")
+        return self._impl.all_gather(x)
+
+    def __repr__(self) -> str:
+        return f"ParallelGroup(rank={self.rank}, size={self.size}, bound={self.is_bound})"
 
 
-@dataclass(frozen=True)
-class ExpertGroup:
-    """Ranks that each compute one slice of every routed expert's intermediate dim; the MoE output sums over them.
-
-    The MoE input follows an all-reduce over the attention group, so it is bit-identical on every rank: every rank
-    routes the same tokens to the same experts without exchanging routes."""
-
-    size: int
-    intermediate: int
-    # [start, stop) of the intermediate dim this rank computes; the engine sets it from the expert placement
-    shard: tuple[int, int] | None = None
+SINGLE_GROUP = ParallelGroup(0, 1)
 
 
-@dataclass(frozen=True)
-class ContextPartition:
-    """Sequence-axis partition metadata reserved for decode context parallelism (DCP)."""
+@dataclass
+class ParallelState:
+    """Active process groups (and split-expert interval, when routed experts split) for this rank."""
 
-    rank: int
-    size: int
+    tp: ParallelGroup
+    # [start, stop) of each routed expert's intermediate dim this rank computes; None when unsplit
+    expert_shard: Interval | None = None
 
-    def __post_init__(self):
-        if not 0 <= self.rank < self.size:
-            raise ValueError(f"rank {self.rank} is outside a context-parallel group of {self.size}")
+
+_PARALLEL_STATE: ParallelState | None = None
+
+
+def set_parallel_state(state: ParallelState | None) -> None:
+    global _PARALLEL_STATE
+    _PARALLEL_STATE = state
+
+
+def try_get_parallel() -> ParallelState | None:
+    return _PARALLEL_STATE
+
+
+def get_parallel() -> ParallelState:
+    if _PARALLEL_STATE is not None:
+        return _PARALLEL_STATE
+    # Bridge for standalone single-GPU tools/tests that only called set_tp_info(0, 1).
+    from .info import try_get_tp_info
+
+    info = try_get_tp_info()
+    if info is not None and info.size == 1:
+        return ParallelState(tp=SINGLE_GROUP)
+    raise RuntimeError("ParallelState has not been set")
+
+
+def destroy_parallel_state() -> None:
+    global _PARALLEL_STATE
+    if _PARALLEL_STATE is not None:
+        _PARALLEL_STATE.tp.close()
+        _PARALLEL_STATE = None
+
+
+@contextlib.contextmanager
+def parallel_state(
+    *,
+    tp: ParallelGroup | None = None,
+    expert_shard: Interval | None = None,
+):
+    """Temporarily install a ``ParallelState`` (for unit tests) and restore the prior state on exit."""
+    global _PARALLEL_STATE
+    prev = _PARALLEL_STATE
+    _PARALLEL_STATE = ParallelState(tp=tp or SINGLE_GROUP, expert_shard=expert_shard)
+    try:
+        yield _PARALLEL_STATE
+    finally:
+        _PARALLEL_STATE = prev
 
 
 @dataclass(frozen=True)
@@ -76,19 +148,27 @@ class TensorPartition:
 class ShardSpec(Protocol):
     """Load-time slicing rule attached to a meta-model tensor parameter by the layer that owns it."""
 
-    def slice(self, tensor: torch.Tensor, tp: DistributedInfo) -> torch.Tensor: ...
+    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor: ...
+
+
+@dataclass(frozen=True)
+class ShardEntry:
+    """A ``ShardSpec`` paired with the ``ParallelGroup`` whose rank/size slices it."""
+
+    spec: ShardSpec
+    group: ParallelGroup
 
 
 @dataclass(frozen=True)
 class AxisShard:
-    """Shard a tensor evenly along ``axis`` across ``tp``."""
+    """Shard a tensor evenly along ``axis`` across a group."""
 
     axis: int
 
-    def slice(self, tensor: torch.Tensor, tp: DistributedInfo) -> torch.Tensor:
-        if tp.size == 1:
+    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
+        if size == 1:
             return tensor
-        return TensorPartition(self.axis, tp.rank, tp.size).slice(tensor)
+        return TensorPartition(self.axis, rank, size).slice(tensor)
 
 
 @dataclass(frozen=True)
@@ -98,8 +178,8 @@ class SegmentedShard:
     axis: int
     segments: tuple[tuple[int, bool], ...]
 
-    def slice(self, tensor: torch.Tensor, tp: DistributedInfo) -> torch.Tensor:
-        if tp.size == 1:
+    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
+        if size == 1:
             return tensor
         expected = sum(size for size, _ in self.segments)
         if expected != tensor.shape[self.axis]:
@@ -107,7 +187,7 @@ class SegmentedShard:
                 f"tensor has size {tensor.shape[self.axis]} along axis {self.axis}, "
                 f"expected {expected} from segments {self.segments}"
             )
-        part = TensorPartition(self.axis, tp.rank, tp.size)
+        part = TensorPartition(self.axis, rank, size)
         chunks = tensor.split([size for size, _ in self.segments], dim=self.axis)
         return torch.cat(
             [part.slice(chunk) if split else chunk for chunk, (_, split) in zip(chunks, self.segments)],
@@ -115,163 +195,54 @@ class SegmentedShard:
         )
 
 
-def collect_shard_specs(model: Any) -> dict[str, ShardSpec]:
-    """Collect ``state_dict``-keyed ``ShardSpec`` entries declared on a meta-built model."""
+def collect_shard_specs(model: Any) -> dict[str, ShardEntry]:
+    """Collect ``state_dict``-keyed ``ShardEntry`` declarations on a meta-built model."""
     return model.shard_specs()
 
 
-@dataclass
-class ParallelPlan:
-    """Runtime parallel topology, per-axis communicators, load-time slicing, and cross-branch reduction policy."""
+def shard_weights(
+    model: Any,
+    weights: Iterable[tuple[str, torch.Tensor]],
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Slice loaded dense weights using each parameter's registered ``(ShardSpec, ParallelGroup)``."""
+    specs = collect_shard_specs(model)
+    if not specs:
+        yield from weights
+        return
+    for name, tensor in weights:
+        entry = specs.get(name)
+        if entry is not None and entry.group.size > 1:
+            yield name, entry.spec.slice(tensor, entry.group.rank, entry.group.size)
+        else:
+            yield name, tensor
 
-    parallel_args: ParallelArgs
-    # what attention, dense layers, vocab and KV heads shard over
-    dense: DistributedInfo
-    # None: routed experts follow ``dense`` as plain TP, or the model has none
-    experts: ExpertGroup | None = None
-    # reserved for decode context parallelism (DCP)
-    context: ContextPartition | None = None
-    dense_comm: Comm = field(default_factory=NoOpComm)
-    expert_comm: Comm = field(default_factory=NoOpComm)
-    context_comm: Comm = field(default_factory=NoOpComm)
 
-    @classmethod
-    def single(cls) -> ParallelPlan:
-        """Default single-rank no-op plan so layers never need ``if plan is None`` / ``if tp > 1`` guards."""
-        noop = NoOpComm()
-        return cls(ParallelArgs(0, 1), DistributedInfo(0, 1), dense_comm=noop, expert_comm=noop, context_comm=noop)
+def validate_split_expert_checkpoint(model_path: str) -> None:
+    """Reject checkpoints whose routed experts cannot be sliced across ranks (e.g. FTW whole-expert banks)."""
+    from freetoken.checkpoint.ftw import is_ftw_checkpoint
 
-    @classmethod
-    def for_config(cls, model_config: Any, args: ParallelArgs) -> ParallelPlan:
-        """Build the plan's partition metadata for ``model_config`` and ``args`` (communicators start as NoOpComm)."""
-        dense = DistributedInfo(args.rank, args.tp_size)
-        is_moe = bool(getattr(model_config, "is_moe", False) or getattr(model_config, "moe_enabled", False))
-        moe_inter = getattr(model_config, "moe_intermediate_size", 0) or 0
-        if not moe_inter and (dsv4 := getattr(model_config, "dsv4_args", None)) is not None:
-            is_moe = True
-            moe_inter = dsv4.moe_inter_dim
-        experts = ExpertGroup(args.tp_size, moe_inter) if (is_moe and moe_inter > 0) else None
-        return cls(args, dense, experts=experts)
-
-    def attach_comms(
-        self,
-        *,
-        dense: Comm | None = None,
-        experts: Comm | None = None,
-        context: Comm | None = None,
-    ) -> None:
-        """Install concrete per-axis communicators after process-group initialization."""
-        if dense is not None:
-            if (dense.rank, dense.size) != (self.dense.rank, self.dense.size):
-                raise ValueError(
-                    f"dense comm (rank={dense.rank}, size={dense.size}) does not match dense partition {self.dense}"
-                )
-            self.dense_comm = dense
-        if experts is not None:
-            if self.experts is not None and experts.size != self.experts.size:
-                raise ValueError(
-                    f"expert comm size {experts.size} does not match expert group {self.experts}"
-                )
-            self.expert_comm = experts
-        if context is not None:
-            if self.context is not None and (context.rank, context.size) != (self.context.rank, self.context.size):
-                raise ValueError(
-                    f"context comm (rank={context.rank}, size={context.size}) does not match {self.context}"
-                )
-            self.context_comm = context
-
-    def validate_checkpoint(self, model_path: str) -> None:
-        """Reject a checkpoint the plan cannot read its partitions from, before any weight is allocated."""
-        from freetoken.checkpoint.ftw import is_ftw_checkpoint
-
-        # expert slices are read out of the original checkpoint; FTW banks store whole experts
-        if self.experts is not None and is_ftw_checkpoint(model_path):
-            raise ValueError(
-                f"{model_path} is an FTW checkpoint, whose banks hold whole experts; tensor parallelism slices them from "
-                "the original checkpoint, so serve that instead"
-            )
-
-    def place_experts(self, start: int, stop: int) -> None:
-        """Give this rank ``[start, stop)`` of the expert group's intermediate dim; the engine calls it from the placement."""
-        if self.experts is None:
-            raise ValueError("this plan splits no experts")
-        self.experts = replace(self.experts, shard=(start, stop))
-
-    def finish_moe(self, routed: torch.Tensor, shared: torch.Tensor | None = None) -> torch.Tensor:
-        """Reduce routed (and optional shared) MoE partial sums, fusing into one collective only when both share one comm."""
-        if shared is None:
-            return self.expert_comm.all_reduce(routed)
-        if self.expert_comm is self.dense_comm:
-            return self.dense_comm.all_reduce(routed + shared)
-        return self.expert_comm.all_reduce(routed) + self.dense_comm.all_reduce(shared)
-
-    def shard_weights(
-        self,
-        model: Any,
-        weights: Iterable[tuple[str, torch.Tensor]],
-    ) -> Iterator[tuple[str, torch.Tensor]]:
-        """Slice loaded dense weights according to the ``ShardSpec`` declarations on ``model``."""
-        if self.dense.size == 1:
-            yield from weights
-            return
-        specs = collect_shard_specs(model)
-        for name, tensor in weights:
-            spec = specs.get(name)
-            yield name, (spec.slice(tensor, self.dense) if spec is not None else tensor)
-
-    def bind(self, model: Any, cache: Any) -> None:
-        """After loading: verify every sharded op, MoE layer, and communicator matches the plan."""
-        from freetoken.layers import iter_ops
-        from freetoken.layers.moe import iter_moe_layers
-
-        if self.dense.size > 1 and self.dense_comm.size != self.dense.size:
-            raise ValueError(
-                f"dense communicator size {self.dense_comm.size} does not match dense partition {self.dense}"
-            )
-        if self.experts is not None and self.experts.size > 1 and self.expert_comm.size != self.experts.size:
-            raise ValueError(
-                f"expert communicator size {self.expert_comm.size} does not match expert group {self.experts}"
-            )
-
-        sharded_ops = 0
-        for op in iter_ops(model):
-            op_plan = op.__dict__.get("_plan")
-            if op_plan is not None and op_plan is not self:
-                raise ValueError(f"{type(op).__name__} is bound to a different ParallelPlan")
-            if op.__dict__.get("_shard_specs"):
-                sharded_ops += 1
-                tp_info = op.__dict__.get("_tp_info")
-                if tp_info != self.dense:
-                    raise ValueError(
-                        f"{type(op).__name__} ({getattr(op, 'prefix', '')}) was built for {tp_info}, not {self.dense}"
-                    )
-                if "_comm" in op.__dict__ and op._comm is not self.dense_comm:
-                    raise ValueError(
-                        f"{type(op).__name__} ({getattr(op, 'prefix', '')}) does not use the plan's dense_comm"
-                    )
-        if self.dense.size > 1 and sharded_ops == 0:
-            raise ValueError(f"no layers declared ShardSpecs for dense partition {self.dense}")
-
-        if self.experts is not None:
-            stray = [layer.layer_id for layer in iter_moe_layers(model) if layer.expert_group != self.experts]
-            if stray:
-                raise ValueError(
-                    f"MoE layers {stray} were not built for the parallel plan's expert group {self.experts}"
-                )
-            wrong_comm = [layer.layer_id for layer in iter_moe_layers(model) if layer._comm is not self.expert_comm]
-            if wrong_comm:
-                raise ValueError(f"MoE layers {wrong_comm} do not use the plan's expert_comm")
-
+    if is_ftw_checkpoint(model_path):
+        raise ValueError(
+            f"{model_path} is an FTW checkpoint, whose banks hold whole experts; tensor parallelism slices them from "
+            "the original checkpoint, so serve that instead"
+        )
 
 
 __all__ = [
+    "ParallelGroup",
+    "ParallelState",
+    "SINGLE_GROUP",
+    "set_parallel_state",
+    "get_parallel",
+    "try_get_parallel",
+    "destroy_parallel_state",
+    "parallel_state",
     "AxisShard",
-    "ContextPartition",
-    "ExpertGroup",
-    "ParallelArgs",
-    "ParallelPlan",
     "SegmentedShard",
+    "ShardEntry",
     "ShardSpec",
     "TensorPartition",
     "collect_shard_specs",
+    "shard_weights",
+    "validate_split_expert_checkpoint",
 ]

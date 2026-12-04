@@ -1,4 +1,4 @@
-"""Unit tests for concrete ParallelPlan, group-scoped Comm handles, and Option B meta-model ShardSpecs."""
+"""Unit tests for ParallelGroup, ParallelState, ShardEntry/shard_weights, and model validators."""
 
 from __future__ import annotations
 
@@ -8,29 +8,27 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from freetoken.distributed import DistributedInfo, NoOpComm
-from freetoken.distributed.plan import (
+from freetoken.distributed import (
+    SINGLE_GROUP,
     AxisShard,
-    ExpertGroup,
-    ParallelArgs,
-    ParallelPlan,
+    DistributedImpl,
+    ParallelGroup,
     SegmentedShard,
     collect_shard_specs,
+    get_parallel,
+    parallel_state,
+    shard_weights,
 )
 from freetoken.layers import (
     BaseOP,
     LinearColParallel,
     LinearColParallelMerged,
-    LinearOProj,
-    LinearReplicated,
     LinearRowParallel,
     ParallelLMHead,
     VocabParallelEmbedding,
 )
-from freetoken.layers.quantization import (
-    QuantConfig,
-    QuantScheme,
-)
+from freetoken.layers.quantization import QuantConfig, QuantScheme
+from freetoken.layers.quantization.moe.shard import Interval
 from freetoken.layers.quantization.scheme import (
     fp8_block_scheme,
     fp8_tensor_scheme,
@@ -38,7 +36,7 @@ from freetoken.layers.quantization.scheme import (
     mxfp8_scheme,
     nvfp4_scheme,
 )
-from freetoken.models.register import build_parallel_plan
+from freetoken.models.register import validate_parallel
 
 
 class _FixedSchemeConfig(QuantConfig):
@@ -54,9 +52,8 @@ class _FixedSchemeConfig(QuantConfig):
 
 
 @dataclass
-class SpyComm:
-    rank: int
-    size: int
+class SpyImpl(DistributedImpl):
+    size: int = 2
     scale: float = 1.0
     reduce_calls: list[torch.Tensor] = field(default_factory=list)
     gather_calls: list[torch.Tensor] = field(default_factory=list)
@@ -70,92 +67,71 @@ class SpyComm:
         return x.repeat(self.size, *([1] * (x.dim() - 1)))
 
 
-def test_noop_comm_is_identity():
-    comm = NoOpComm()
-    assert (comm.rank, comm.size) == (0, 1)
+def test_parallel_group_single_and_bind_semantics():
     x = torch.randn(3, 4)
-    assert comm.all_reduce(x) is x
-    assert comm.all_gather(x) is x
+    assert SINGLE_GROUP.is_bound and SINGLE_GROUP.is_primary()
+    assert SINGLE_GROUP.all_reduce(x) is x
+    assert SINGLE_GROUP.all_gather(x) is x
+
+    # Unbound size > 1 group exposes rank/size (for meta construction) and fails closed on collectives.
+    g = ParallelGroup(rank=1, size=2)
+    assert not g.is_bound and not g.is_primary()
+    with pytest.raises(RuntimeError, match="no bound communicator"):
+        g.all_reduce(x)
+    with pytest.raises(RuntimeError, match="no bound communicator"):
+        g.all_gather(x)
+
+    spy = SpyImpl(size=2, scale=3.0)
+    g.bind(spy)
+    assert g.is_bound
+    assert torch.equal(g.all_reduce(x), x * 3.0)
+    assert len(spy.reduce_calls) == 1
+    # Re-binding after capture/init is refused.
+    with pytest.raises(RuntimeError, match="already bound"):
+        g.bind(SpyImpl())
+
+    g.close()
+    assert not g.is_bound
 
 
-def test_parallel_plan_attach_comms_validates_geometry():
-    plan = ParallelPlan(ParallelArgs(1, 2), DistributedInfo(1, 2), experts=ExpertGroup(2, 512))
-    comm = SpyComm(rank=1, size=2)
-    plan.attach_comms(dense=comm, experts=comm)
-    assert plan.dense_comm is comm and plan.expert_comm is comm
-
-    with pytest.raises(ValueError, match="dense comm"):
-        plan.attach_comms(dense=SpyComm(rank=0, size=2))
-    with pytest.raises(ValueError, match="expert comm"):
-        plan.attach_comms(experts=SpyComm(rank=1, size=4))
-
-
-def test_finish_moe_fuses_only_when_groups_match():
-    routed = torch.tensor([1.0, 2.0])
-    shared = torch.tensor([10.0, 20.0])
-
-    # Same comm (standard TP + ETP): one fused all_reduce on routed + shared.
-    shared_comm = SpyComm(rank=0, size=2, scale=2.0)
-    plan_same = ParallelPlan(ParallelArgs(0, 2), DistributedInfo(0, 2), experts=ExpertGroup(2, 64))
-    plan_same.attach_comms(dense=shared_comm, experts=shared_comm)
-    out_same = plan_same.finish_moe(routed, shared)
-    assert len(shared_comm.reduce_calls) == 1
-    assert torch.equal(shared_comm.reduce_calls[0], routed + shared)
-    assert torch.equal(out_same, 2.0 * (routed + shared))
-
-    # DP-Attention + TP/EP-MoE: dense_comm is NoOpComm, expert_comm reduces routed ONLY.
-    exp_comm = SpyComm(rank=0, size=2, scale=2.0)
-    plan_dp = ParallelPlan(ParallelArgs(0, 2), DistributedInfo(0, 1), experts=ExpertGroup(2, 64))
-    plan_dp.attach_comms(experts=exp_comm)
-    out_dp = plan_dp.finish_moe(routed, shared)
-    assert len(exp_comm.reduce_calls) == 1
-    assert torch.equal(exp_comm.reduce_calls[0], routed)
-    # shared is added once (NOT multiplied by 2).
-    assert torch.equal(out_dp, 2.0 * routed + shared)
-
-    # Distinct non-noop groups: each reduces on its own comm.
-    dense_c = SpyComm(rank=0, size=2, scale=3.0)
-    exp_c = SpyComm(rank=0, size=4, scale=5.0)
-    plan_split = ParallelPlan(ParallelArgs(0, 2), DistributedInfo(0, 2), experts=ExpertGroup(4, 64))
-    plan_split.attach_comms(dense=dense_c, experts=exp_c)
-    out_split = plan_split.finish_moe(routed, shared)
-    assert len(dense_c.reduce_calls) == 1 and len(exp_c.reduce_calls) == 1
-    assert torch.equal(out_split, 5.0 * routed + 3.0 * shared)
-
-    # shared=None reduces routed alone.
-    out_routed = plan_split.finish_moe(routed, None)
-    assert len(exp_c.reduce_calls) == 2 and len(dense_c.reduce_calls) == 1
-    assert torch.equal(out_routed, 5.0 * routed)
+def test_parallel_state_context_manager_restores_state():
+    with parallel_state(tp=ParallelGroup(1, 2, impl=SpyImpl()), expert_shard=Interval(64, 128)) as outer:
+        assert get_parallel() is outer
+        assert (get_parallel().tp.rank, get_parallel().tp.size) == (1, 2)
+        assert get_parallel().expert_shard == Interval(64, 128)
+        with parallel_state(tp=SINGLE_GROUP):
+            assert get_parallel().tp.size == 1 and get_parallel().expert_shard is None
+        assert get_parallel() is outer
 
 
 def test_axis_and_segmented_shard_specs():
     t = torch.arange(24, dtype=torch.float32).view(6, 4)
-    assert AxisShard(0).slice(t, DistributedInfo(0, 1)) is t
-    s0 = AxisShard(0).slice(t, DistributedInfo(0, 2))
-    s1 = AxisShard(0).slice(t, DistributedInfo(1, 2))
+    assert AxisShard(0).slice(t, 0, 1) is t
+    s0 = AxisShard(0).slice(t, 0, 2)
+    s1 = AxisShard(0).slice(t, 1, 2)
     assert torch.equal(torch.cat([s0, s1], dim=0), t)
     assert s0.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
 
     seg = SegmentedShard(0, ((2, True), (2, True), (2, False)))
-    r0 = seg.slice(t, DistributedInfo(0, 2))
-    r1 = seg.slice(t, DistributedInfo(1, 2))
+    r0 = seg.slice(t, 0, 2)
+    r1 = seg.slice(t, 1, 2)
     assert torch.equal(r0, torch.cat([t[0:1], t[2:3], t[4:6]], dim=0))
     assert torch.equal(r1, torch.cat([t[1:2], t[3:4], t[4:6]], dim=0))
 
     with pytest.raises(ValueError, match="expected 6"):
-        SegmentedShard(0, ((2, True), (4, True))).slice(t[:5], DistributedInfo(0, 2))
+        SegmentedShard(0, ((2, True), (4, True))).slice(t[:5], 0, 2)
 
 
 class _TwoLayerMLP(BaseOP):
-    def __init__(self, hidden: int, inter: int, plan: ParallelPlan):
-        self.up = LinearColParallel(hidden, inter, has_bias=True, tp_info=plan.dense)
-        self.down = LinearRowParallel(inter, hidden, has_bias=False, tp_info=plan.dense, comm=plan.dense_comm)
+    def __init__(self, hidden: int, inter: int):
+        self.up = LinearColParallel(hidden, inter, has_bias=True)
+        self.down = LinearRowParallel(inter, hidden, has_bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down.forward(torch.relu(self.up.forward(x)))
+        return self.down.forward(torch.relu(self.up.forward(x)), reduce=False)
 
 
-def test_col_and_row_parallel_numerical_parity_via_shard_specs():
+def test_col_and_row_parallel_numerical_parity_via_shard_weights():
     g = torch.Generator().manual_seed(7)
     hidden, inter = 32, 64
     full_weights = {
@@ -165,86 +141,86 @@ def test_col_and_row_parallel_numerical_parity_via_shard_specs():
     }
     x = torch.randn(5, hidden, generator=g)
 
-    ref_plan = ParallelPlan.single()
-    ref = _TwoLayerMLP(hidden, inter, ref_plan)
+    with parallel_state(tp=SINGLE_GROUP):
+        ref = _TwoLayerMLP(hidden, inter)
     ref.load_state_dict({k: v.clone() for k, v in full_weights.items()})
     assert collect_shard_specs(ref) == {}
     y_ref = ref.forward(x)
 
     partials = []
     for rank in range(2):
-        plan = ParallelPlan(ParallelArgs(rank, 2), DistributedInfo(rank, 2))
-        mod = _TwoLayerMLP(hidden, inter, plan)
+        tp = ParallelGroup(rank, 2)
+        with parallel_state(tp=tp):
+            mod = _TwoLayerMLP(hidden, inter)
         specs = collect_shard_specs(mod)
         assert set(specs) == {"up.weight", "up.bias", "down.weight"}
-        sharded = dict(plan.shard_weights(mod, full_weights.items()))
+        assert all(entry.group is tp for entry in specs.values())
+        sharded = dict(shard_weights(mod, full_weights.items()))
         mod.load_state_dict(sharded)
-        # dense_comm is NoOpComm on CPU, so forward returns each rank's partial sum
         partials.append(mod.forward(x))
     torch.testing.assert_close(partials[0] + partials[1], y_ref, rtol=1e-5, atol=1e-5)
 
 
-def test_col_parallel_merged_all_split_and_mixed_segments():
+def test_col_parallel_merged_slices_each_segment_and_kda_private_subclass():
+    from freetoken.models.glm5_next.kda import _KdaInProjLinear
+
     g = torch.Generator().manual_seed(11)
     hidden = 16
     w_a = torch.randn(8, hidden, generator=g)
     w_b = torch.randn(12, hidden, generator=g)
     w_c = torch.randn(4, hidden, generator=g)
-    full = torch.cat([w_a, w_b, w_c], dim=0)
 
-    # Default (all split): each segment cut independently per rank.
+    # Standard LinearColParallelMerged slices every segment evenly.
     for rank in range(2):
-        plan = ParallelPlan(ParallelArgs(rank, 2), DistributedInfo(rank, 2))
-        layer = LinearColParallelMerged(hidden, [8, 12], has_bias=False, tp_info=plan.dense)
-        sharded = dict(plan.shard_weights(layer, [("weight", torch.cat([w_a, w_b], dim=0))]))
+        with parallel_state(tp=ParallelGroup(rank, 2)):
+            layer = LinearColParallelMerged(hidden, [8, 12], has_bias=False)
+        sharded = dict(shard_weights(layer, [("weight", torch.cat([w_a, w_b], dim=0))]))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank]], dim=0)
         assert torch.equal(sharded["weight"], want)
 
-    # Mixed split_segments: [True, True, False] keeps w_c whole on every rank.
+    # GLM-private _KdaInProjLinear keeps replicated segments whole.
+    full = torch.cat([w_a, w_b, w_c], dim=0)
     for rank in range(2):
-        plan = ParallelPlan(ParallelArgs(rank, 2), DistributedInfo(rank, 2))
-        layer = LinearColParallelMerged(
-            hidden, [8, 12, 4], has_bias=False, split_segments=[True, True, False], tp_info=plan.dense,
-        )
-        sharded = dict(plan.shard_weights(layer, [("weight", full)]))
+        with parallel_state(tp=ParallelGroup(rank, 2)):
+            layer = _KdaInProjLinear(hidden, ((8, True), (12, True), (4, False)))
+        sharded = dict(shard_weights(layer, [("weight", full)]))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank], w_c], dim=0)
         assert torch.equal(sharded["weight"], want)
+
+
+def test_shard_weights_respects_per_layer_group():
+    """Two layers in one module registered against different groups slice according to their own group."""
+    class _MixedGroups(BaseOP):
+        def __init__(self, g_sharded: ParallelGroup, g_replicated: ParallelGroup):
+            self.sharded = LinearColParallel(8, 16, has_bias=False, group=g_sharded)
+            self.replicated = LinearColParallel(8, 16, has_bias=False, group=g_replicated)
+
+    w = torch.arange(128, dtype=torch.float32).view(16, 8)
+    g2 = ParallelGroup(1, 2)
+    mod = _MixedGroups(g2, SINGLE_GROUP)
+    specs = collect_shard_specs(mod)
+    assert set(specs) == {"sharded.weight"} and specs["sharded.weight"].group is g2
+    cut = dict(shard_weights(mod, [("sharded.weight", w), ("replicated.weight", w)]))
+    assert torch.equal(cut["sharded.weight"], w[8:])
+    assert cut["replicated.weight"] is w
 
 
 @pytest.mark.parametrize(
     "scheme,col_keys,row_keys",
     [
-        (
-            fp8_block_scheme("e8m0", block=128),
-            {"weight", "weight_scale_inv"},
-            {"weight", "weight_scale_inv"},
-        ),
-        (
-            mxfp8_scheme(),
-            {"weight", "weight_scale_inv"},
-            {"weight", "weight_scale_inv"},
-        ),
-        (
-            fp8_tensor_scheme("float32", input_scale=True),
-            {"weight", "weight_scale"},
-            {"weight"},
-        ),
-        (
-            nvfp4_scheme(input_scale=True),
-            {"weight", "weight_scale", "weight_global"},
-            {"weight", "weight_scale"},
-        ),
+        (fp8_block_scheme("e8m0", block=128), {"weight", "weight_scale_inv"}, {"weight", "weight_scale_inv"}),
+        (mxfp8_scheme(), {"weight", "weight_scale_inv"}, {"weight", "weight_scale_inv"}),
+        (fp8_tensor_scheme("float32", input_scale=True), {"weight", "weight_scale"}, {"weight"}),
+        (nvfp4_scheme(input_scale=True), {"weight", "weight_scale", "weight_global"}, {"weight", "weight_scale"}),
     ],
 )
 def test_quantized_linear_shard_specs_cover_scales_and_keep_input_scale_replicated(scheme, col_keys, row_keys):
     quant_cfg = _FixedSchemeConfig(scheme)
-    tp = DistributedInfo(0, 2)
-    with torch.device("meta"):
-        col = LinearColParallel(256, 512, has_bias=False, quant_config=quant_cfg, prefix="col", tp_info=tp)
-        row = LinearRowParallel(512, 256, has_bias=False, quant_config=quant_cfg, prefix="row", tp_info=tp)
+    with parallel_state(tp=ParallelGroup(0, 2)), torch.device("meta"):
+        col = LinearColParallel(256, 512, has_bias=False, quant_config=quant_cfg, prefix="col")
+        row = LinearRowParallel(512, 256, has_bias=False, quant_config=quant_cfg, prefix="row")
     assert set(collect_shard_specs(col)) == col_keys
     assert set(collect_shard_specs(row)) == row_keys
-    # Every declared shard spec must correspond to a real state_dict tensor.
     assert set(collect_shard_specs(col)).issubset(col.state_dict())
     assert set(collect_shard_specs(row)).issubset(row.state_dict())
     assert "input_scale" not in collect_shard_specs(col)
@@ -253,27 +229,26 @@ def test_quantized_linear_shard_specs_cover_scales_and_keep_input_scale_replicat
 
 def test_gguf_linear_refuses_tp_sharding():
     quant_cfg = _FixedSchemeConfig(gguf_scheme([8]))
-    with torch.device("meta"):
-        # tp=1 succeeds (replicated, no sharding needed).
-        LinearColParallel(256, 256, has_bias=False, quant_config=quant_cfg, prefix="col", tp_info=DistributedInfo(0, 1))
+    with parallel_state(tp=SINGLE_GROUP), torch.device("meta"):
+        LinearColParallel(256, 256, has_bias=False, quant_config=quant_cfg, prefix="col")
+    with parallel_state(tp=ParallelGroup(0, 2)), torch.device("meta"):
         with pytest.raises(ValueError, match="cannot shard gguf"):
-            LinearColParallel(256, 256, has_bias=False, quant_config=quant_cfg, prefix="col", tp_info=DistributedInfo(0, 2))
+            LinearColParallel(256, 256, has_bias=False, quant_config=quant_cfg, prefix="col")
 
 
 def test_vocab_embedding_and_tied_vs_untied_lm_head_shard_specs():
-    tp = DistributedInfo(1, 2)
-    comm = SpyComm(rank=1, size=2)
-    with torch.device("meta"):
-        embed = VocabParallelEmbedding(64, 16, tp_info=tp, comm=comm)
-        head_untied = ParallelLMHead(64, 16, tie_word_embeddings=False, tp_info=tp, comm=comm)
-        head_tied = ParallelLMHead(64, 16, tie_word_embeddings=True, tied_embedding=embed, tp_info=tp, comm=comm)
+    tp = ParallelGroup(1, 2, impl=SpyImpl(size=2))
+    with parallel_state(tp=tp), torch.device("meta"):
+        embed = VocabParallelEmbedding(64, 16)
+        head_untied = ParallelLMHead(64, 16, tie_word_embeddings=False)
+        head_tied = ParallelLMHead(64, 16, tie_word_embeddings=True, tied_embedding=embed)
     assert set(collect_shard_specs(embed)) == {"weight"}
     assert set(collect_shard_specs(head_untied)) == {"weight"}
     assert collect_shard_specs(head_tied) == {}
-    assert embed._comm is comm and head_untied._comm is comm and head_tied._comm is comm
+    assert embed._group is tp and head_untied._group is tp and head_tied._group is tp
 
 
-def test_deepseek_v4_full_meta_model_specs_and_strict_bind():
+def test_deepseek_v4_full_multimodal_meta_model_specs():
     from freetoken.models.deepseek_v4 import DeepseekV4Args, DeepseekV4ForCausalLM, DSV4VisionConfig, model_config_from_args
 
     args = DeepseekV4Args(
@@ -284,19 +259,14 @@ def test_deepseek_v4_full_meta_model_specs_and_strict_bind():
     )
     vc = DSV4VisionConfig(1, 64, 4, 128, 14, 10000.0, 2, 16, 196, 2, 256)
     cfg = model_config_from_args(args, max_position=1024, vision_config=vc)
-    plan = build_parallel_plan(cfg, ParallelArgs(0, 2))
-    assert plan is not None and plan.experts == ExpertGroup(2, 512)
-    plan.place_experts(0, 256)
-    comm = SpyComm(rank=0, size=2)
-    plan.attach_comms(dense=comm, experts=comm)
-    object.__setattr__(cfg, "parallel_plan", plan)
+    tp = ParallelGroup(0, 2, impl=SpyImpl(size=2))
+    assert validate_parallel(cfg, tp) is True
     object.__setattr__(cfg, "moe_strategy", "offload")
     object.__setattr__(cfg, "decode_target", "gpu")
 
-    with torch.device("meta"):
+    with parallel_state(tp=tp, expert_shard=Interval(0, 256)), torch.device("meta"):
         model = DeepseekV4ForCausalLM(cfg)
     specs = collect_shard_specs(model)
-    # Vision tower stays replicated; zero visual.* keys should be sharded.
     assert not any(k.startswith("visual.") for k in specs)
     assert set(specs) == {
         "model.embed.weight",
@@ -309,15 +279,11 @@ def test_deepseek_v4_full_meta_model_specs_and_strict_bind():
         "model.layers.0.ffn.shared_experts.w2.weight",
         "model.layers.0.ffn.shared_experts.w3.weight",
     }
-    plan.bind(model, None)
-
-    # Mutating a single layer's communicator must be caught by bind().
-    model.model.layers.op_list[0].attn.wo_b._comm = SpyComm(rank=0, size=2)
-    with pytest.raises(ValueError, match="dense_comm"):
-        plan.bind(model, None)
+    assert all(entry.group is tp for entry in specs.values())
+    assert model.model.layers.op_list[0].ffn.experts.expert_shard == (0, 256)
 
 
-def test_glm5_next_multimodal_meta_model_specs_and_strict_bind():
+def test_glm5_next_multimodal_meta_model_specs_keep_vision_replicated():
     from freetoken.models.config import ModelConfig, RotaryConfig
     from freetoken.models.glm5_next import Glm5NextForConditionalGeneration, VisionConfig
     from freetoken.models.glm5_next.args import Glm5NextArgs
@@ -346,24 +312,19 @@ def test_glm5_next_multimodal_meta_model_specs_and_strict_bind():
         first_k_dense_replace=1, n_shared_experts=1, routed_scaling_factor=1.0, n_group=1, topk_group=1,
         swiglu_limit=10.0, vision_config=vc, glm5_args=g_args,
     )
-    plan = build_parallel_plan(cfg, ParallelArgs(1, 2))
-    assert plan is not None and plan.experts == ExpertGroup(2, 128)
-    plan.place_experts(64, 128)
-    comm = SpyComm(rank=1, size=2)
-    plan.attach_comms(dense=comm, experts=comm)
-    object.__setattr__(cfg, "parallel_plan", plan)
+    tp = ParallelGroup(1, 2, impl=SpyImpl(size=2))
+    assert validate_parallel(cfg, tp) is True
     object.__setattr__(cfg, "moe_strategy", "offload")
     object.__setattr__(cfg, "decode_target", "gpu")
 
-    with torch.device("meta"):
+    with parallel_state(tp=tp, expert_shard=Interval(64, 128)), torch.device("meta"):
         model = Glm5NextForConditionalGeneration(cfg)
     specs = collect_shard_specs(model)
-    # Vision tower (including Glm5NextVisionBlock and PatchMerger with has_bias=True) must remain replicated.
+    # Vision tower (including Glm5NextVisionBlock and PatchMerger with has_bias=True) must stay replicated.
     assert not any(k.startswith("visual.") for k in specs)
     assert set(specs) == {
         "model.embed_tokens.weight",
         "lm_head.weight",
-        # layer 0: KDA + dense MLP
         "model.layers.0.self_attn.in_proj.weight",
         "model.layers.0.self_attn.f_b_proj.weight",
         "model.layers.0.self_attn.g_b_proj.weight",
@@ -374,7 +335,6 @@ def test_glm5_next_multimodal_meta_model_specs_and_strict_bind():
         "model.layers.0.mlp.gate_proj.weight",
         "model.layers.0.mlp.up_proj.weight",
         "model.layers.0.mlp.down_proj.weight",
-        # layer 1: MLA + sparse MoE shared_experts
         "model.layers.1.self_attn.q_b_proj.weight",
         "model.layers.1.self_attn.kv_b_proj.weight",
         "model.layers.1.self_attn.o_proj.weight",
@@ -382,37 +342,21 @@ def test_glm5_next_multimodal_meta_model_specs_and_strict_bind():
         "model.layers.1.mlp.shared_experts.up_proj.weight",
         "model.layers.1.mlp.shared_experts.down_proj.weight",
     }
-    assert isinstance(specs["model.layers.0.self_attn.in_proj.weight"], SegmentedShard)
-    assert isinstance(specs["model.layers.0.self_attn.conv1d.weight"], SegmentedShard)
-    plan.bind(model, None)
-
-    # Wrong MoE comm must be caught by bind().
-    model.model.layers.op_list[1].mlp.experts._comm = SpyComm(rank=1, size=2)
-    with pytest.raises(ValueError, match="expert_comm"):
-        plan.bind(model, None)
+    assert isinstance(specs["model.layers.0.self_attn.in_proj.weight"].spec, SegmentedShard)
+    assert isinstance(specs["model.layers.0.self_attn.conv1d.weight"].spec, SegmentedShard)
+    assert model.model.layers.op_list[1].mlp.experts.expert_shard == (64, 128)
 
 
-def test_bind_rejects_unattached_comms_and_unsharded_model():
-    plan = ParallelPlan(ParallelArgs(0, 2), DistributedInfo(0, 2))
-    # dense_comm is still NoOpComm (size=1) -> rejected.
-    with pytest.raises(ValueError, match="dense communicator size"):
-        plan.bind(LinearReplicated(8, 8, False), None)
-
-    plan.attach_comms(dense=SpyComm(rank=0, size=2))
-    # Model with zero sharded ops -> rejected.
-    with pytest.raises(ValueError, match="no layers declared ShardSpecs"):
-        plan.bind(LinearReplicated(8, 8, False), None)
-
-
-def test_register_build_parallel_plan_legacy_and_validators(tmp_path):
-    # Legacy families without validate_parallel return None so their own weight.py TP path runs unchanged.
+def test_register_validate_parallel_legacy_and_validators(tmp_path):
+    tp2 = ParallelGroup(0, 2)
+    # Legacy families without validate_parallel return False so their own weight.py TP path runs unchanged.
     legacy_cfg = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
-    assert build_parallel_plan(legacy_cfg, ParallelArgs(0, 2)) is None
+    assert validate_parallel(legacy_cfg, tp2) is False
 
     # GGUF GLM-5.3 refuses tp > 1 early.
     gguf_cfg = SimpleNamespace(architectures=["Glm5NextGGUFForCausalLM"], moe_enabled=True, moe_intermediate_size=128)
     with pytest.raises(ValueError, match="GGUF"):
-        build_parallel_plan(gguf_cfg, ParallelArgs(0, 2))
+        validate_parallel(gguf_cfg, tp2)
 
     # zai-org FP8 dense GLM-5.3 checkpoint is refused early before GPU allocation.
     ckpt = tmp_path / "glm5_fp8_dense"
@@ -430,4 +374,4 @@ def test_register_build_parallel_plan_legacy_and_validators(tmp_path):
         glm5_args=SimpleNamespace(num_heads=8, linear_num_heads=8),
     )
     with pytest.raises(ValueError, match="bf16 dense weights"):
-        build_parallel_plan(glm_cfg, ParallelArgs(0, 2), model_path=str(ckpt))
+        validate_parallel(glm_cfg, tp2, model_path=str(ckpt))

@@ -27,11 +27,10 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import DistributedInfo
-from freetoken.distributed.plan import AxisShard, ParallelPlan, SegmentedShard, ShardSpec
+from freetoken.distributed import AxisShard, ParallelGroup, SegmentedShard, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearColParallelMerged, LinearRowParallel
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -57,6 +56,37 @@ def kda_segments(table, num_heads: int, head_dim: int) -> tuple[tuple[int, bool]
     return tuple((rows[kind], split) for _, kind, split in table)
 
 
+class _KdaInProjLinear(LinearColParallelMerged):
+    """GLM-5.3 KDA fused q|k|v|b|f_a|g_a input projection: q|k|v|b split by head across TP; low-rank f_a|g_a stay whole."""
+
+    def __init__(
+        self,
+        input_size: int,
+        segments: tuple[tuple[int, bool], ...],
+        *,
+        quant_config=None,
+        prefix: str = "",
+    ):
+        from freetoken.layers.linear import _LinearTPImpl, _register_linear_shards
+
+        group = get_parallel().tp
+        tp_output_sizes = [div_even(rows, group.size) if split else rows for rows, split in segments]
+        self._group = group
+        _LinearTPImpl.__init__(
+            self,
+            input_size,
+            sum(rows for rows, _ in segments),
+            input_size,
+            sum(tp_output_sizes),
+            has_bias=False,
+            output_sizes=tp_output_sizes,
+            quant_config=quant_config,
+            prefix=prefix,
+        )
+        if group.size > 1:
+            _register_linear_shards(self, axis=0, group=group, segments=segments)
+
+
 class _DepthwiseConv1d(BaseOP):
     """Merged q|k|v depthwise conv weight ``[3*H*D, 1, K]`` (key ``conv1d.weight``;
     the loader concatenates the checkpoint's q/k/v_conv1d along channels)."""
@@ -66,13 +96,12 @@ class _DepthwiseConv1d(BaseOP):
         conv_dim: int,
         kernel: int,
         *,
-        tp_info: DistributedInfo | None = None,
+        group: ParallelGroup | None = None,
         shard_spec: ShardSpec | None = None,
     ):
         self.weight = torch.empty(conv_dim, 1, kernel)
-        if tp_info is not None and tp_info.size > 1 and shard_spec is not None:
-            self._tp_info = tp_info
-            self.register_shard("weight", shard_spec)
+        if group is not None and group.size > 1 and shard_spec is not None:
+            self.register_shard("weight", shard_spec, group=group)
 
 
 class Glm5NextKDA(BaseOP):
@@ -83,12 +112,10 @@ class Glm5NextKDA(BaseOP):
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
-        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
-        self._tp_info = plan.dense
+        tp = get_parallel().tp
         self.layer_id = layer_id
         # under --tp N each rank runs N-th of the heads, with their state, and the outputs sum
-        tp = plan.dense.size
-        self.num_heads = args.linear_num_heads // tp
+        self.num_heads = args.linear_num_heads // tp.size
         self.head_dim = args.linear_head_dim
         self.proj_size = self.num_heads * self.head_dim  # H * D
         self.conv_dim = sum(rows for rows, _ in kda_segments(KDA_CONV, self.num_heads, self.head_dim))  # merged q|k|v stream
@@ -102,36 +129,33 @@ class Glm5NextKDA(BaseOP):
         self._in_proj_split = [rows for rows, _ in kda_segments(KDA_IN_PROJ, h, d)]
         # the forward reads q|k|v as the one conv stream, then b, f_a, g_a
         self._stream_split = [self.conv_dim, *self._in_proj_split[len(KDA_CONV):]]
-        self.in_proj = LinearColParallelMerged(
+        self.in_proj = _KdaInProjLinear(
             args.hidden_size,
-            [rows for rows, _ in full_in_proj],
-            has_bias=False,
-            split_segments=[split for _, split in full_in_proj],
+            full_in_proj,
             quant_config=config.quant,
             prefix=f"{prefix}.in_proj",
-            tp_info=plan.dense,
         )
         # Low-rank gate up-projections (128 -> 8192): forget gate and output gate.
         full_proj = args.linear_num_heads * d
         self.f_b_proj = LinearColParallel(
-            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.f_b_proj", tp_info=plan.dense,
+            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.f_b_proj",
         )
         self.g_b_proj = LinearColParallel(
-            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj", tp_info=plan.dense,
+            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj",
         )
-        conv_shard = SegmentedShard(0, kda_segments(KDA_CONV, args.linear_num_heads, d)) if tp > 1 else None
-        self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size, tp_info=plan.dense, shard_spec=conv_shard)
+        conv_shard = SegmentedShard(0, kda_segments(KDA_CONV, args.linear_num_heads, d)) if tp.size > 1 else None
+        self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size, group=tp, shard_spec=conv_shard)
         # Gate params stay fp32 (exp/sigmoid precision; the kernels read fp32).
         # models/weight.py exempts *.A_log / *.dt_bias from the model-dtype downcast.
         self.A_log = torch.empty(h, dtype=torch.float32)
         self.dt_bias = torch.empty(p, dtype=torch.float32)
-        if tp > 1:
-            self.register_shard("A_log", AxisShard(0))
-            self.register_shard("dt_bias", AxisShard(0))
+        if tp.size > 1:
+            self.register_shard("A_log", AxisShard(0), group=tp)
+            self.register_shard("dt_bias", AxisShard(0), group=tp)
         self.o_norm = GatedRMSNorm(d, eps=args.norm_eps, activation="sigmoid")
         self.o_proj = LinearRowParallel(
             full_proj, args.hidden_size, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.o_proj", tp_info=plan.dense, comm=plan.dense_comm,
+            quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
 
     def _conv_weight(self) -> torch.Tensor:

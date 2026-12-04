@@ -18,7 +18,6 @@ from freetoken.moe import is_offload_moe_strategy, split_check
 from freetoken.utils import init_logger
 
 if TYPE_CHECKING:
-    from freetoken.distributed.plan import ExpertGroup
     from freetoken.engine.config import EngineConfig
     from freetoken.layers.quantization.moe.shard import Interval
     from freetoken.moe.placement import ExpertPlacement
@@ -41,15 +40,18 @@ class SplitExperts:
         self.rank = rank
 
     @classmethod
-    def place(cls, config: EngineConfig, group: ExpertGroup, method, layer_methods, *, device, cpu_group) -> SplitExperts:
-        """Place ``group`` over the TP ranks (a collective over ``cpu_group``). ``method`` is the offload expert method the
-        layers bind at a provisional whole-width shard, ``layer_methods`` the per-layer ones when they differ."""
+    def place(cls, config: EngineConfig, method, layer_methods, *, device, cpu_group) -> SplitExperts:
+        """Place split routed experts over ``get_parallel().tp`` (a collective over ``cpu_group``). ``method`` is the offload
+        expert method the layers bind at a provisional whole-width shard, ``layer_methods`` the per-layer ones when they differ."""
+        from freetoken.distributed import get_parallel
         from freetoken.moe.expert_banks import is_mixed
         from freetoken.moe.placement import gpu_numa_node, node_physical_cores, plan_expert_placement
 
         model_config = config.model_config
-        if group.size != config.tp_info.size:
-            raise ValueError(f"an expert group of {group.size} ranks in a world of {config.tp_info.size} is not served")
+        tp = get_parallel().tp
+        intermediate = model_config.moe_intermediate_size
+        if tp.size != config.tp_info.size:
+            raise ValueError(f"TP group of {tp.size} ranks in a world of {config.tp_info.size} is not served")
         if not is_offload_moe_strategy(config.moe_strategy):
             raise ValueError("--tp splits the routed experts across GPUs only when they are offloaded; use --moe-strategy offload, hybrid or cpu")
         if config.moe_prefill_hit_d2d:
@@ -57,7 +59,7 @@ class SplitExperts:
         if method is None or is_mixed(layer_methods) or method.kind is QuantKind.GGUF:
             raise ValueError("routed experts split across GPUs must all be in one non-GGUF format")
         slicing = method.expert_slicing()
-        records: list = [None] * group.size
+        records: list = [None] * tp.size
         gpu = (torch.cuda.get_device_name(device), torch.cuda.get_device_capability(device))
         torch.distributed.all_gather_object(
             records, (os.uname().nodename, gpu_numa_node(device.index), node_physical_cores(), method.kernel.name, gpu),
@@ -94,7 +96,7 @@ class SplitExperts:
                 "banks stay unbound and the CPU pools share all of the host's cores"
             )
         placement = plan_expert_placement(
-            group.intermediate, nodes, mode=mode, alignment=slicing.alignment,
+            intermediate, nodes, mode=mode, alignment=slicing.alignment,
             node_cores=node_cores if cpu else None, threads=config.moe_cpu_threads,
         )
         logger.info_rank0(placement.describe())
@@ -102,7 +104,7 @@ class SplitExperts:
             split_check.enable(cpu_group, hybrid_split=cpu and mode == "numa")
             object.__setattr__(config, "cuda_graph_bs", [])  # the check syncs the host at every MoE layer
             logger.info_rank0("FREETOKEN_CHECK_SPLIT_EXPERTS=1: comparing every MoE layer's routes across ranks, without CUDA graphs")
-        return cls(placement, config.tp_info.rank)
+        return cls(placement, tp.rank)
 
     @property
     def shard(self) -> Interval:

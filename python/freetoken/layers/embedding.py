@@ -4,7 +4,7 @@ from typing import Dict
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import Comm, DistributedCommunicator, DistributedInfo, NoOpComm, get_tp_info
+from freetoken.distributed import ParallelGroup, get_parallel
 from freetoken.utils import div_ceil, init_logger, nvtx_annotate
 
 from .base import BaseOP
@@ -27,19 +27,13 @@ class VocabParallelEmbedding(BaseOP):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
-        tp_info: DistributedInfo | None = None,
-        comm: Comm | None = None,
+        group: ParallelGroup | None = None,
     ):
         super().__init__()
-        if tp_info is None:
-            tp_info = get_tp_info()
-            if comm is None:
-                comm = DistributedCommunicator() if tp_info.size > 1 else NoOpComm()
-        elif comm is None:
-            comm = NoOpComm()
-        self._tp_info = tp_info
-        tp_rank = tp_info.rank
-        self.tp_size = tp_info.size
+        group = group or get_parallel().tp
+        self._group = group
+        tp_rank = group.rank
+        self.tp_size = group.size
         self.num_embeddings = num_embeddings
         self.num_embeddings_tp = div_ceil(num_embeddings, self.tp_size)
         start_idx = self.num_embeddings_tp * tp_rank
@@ -55,19 +49,18 @@ class VocabParallelEmbedding(BaseOP):
             if self.tp_size > 1:
                 from freetoken.distributed.plan import AxisShard
 
-                self.register_shard("weight", AxisShard(0))
+                self.register_shard("weight", AxisShard(0), group=group)
         # Gemma scales embeddings by sqrt(hidden_size). The scale is materialized in
         # the weight dtype (bf16) to match HF, which downcasts the scalar. The GPU
         # scalar is built lazily (model __init__ runs on the meta device) and cached
         # so it is not reallocated inside a captured CUDA graph.
         self._embed_scale = embed_scale
         self._embed_scale_t: torch.Tensor | None = None
-        self._comm = comm
 
     @nvtx_annotate("Embedding")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.embed(self, x)
-        y = self._comm.all_reduce(y)
+        y = self._group.all_reduce(y)
         if self._embed_scale is not None:
             if self._embed_scale_t is None:
                 self._embed_scale_t = torch.tensor(
@@ -93,10 +86,9 @@ class ParallelLMHead(VocabParallelEmbedding):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
-        tp_info: DistributedInfo | None = None,
-        comm: Comm | None = None,
+        group: ParallelGroup | None = None,
     ):
-        super().__init__(num_embeddings, embedding_dim, tp_info=tp_info, comm=comm)
+        super().__init__(num_embeddings, embedding_dim, group=group)
         self.has_bias = bias
         self.prefix = prefix
         self.tied_embedding = tied_embedding
@@ -114,7 +106,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.quant_method.create_weights(self)
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
         if tied_embedding is None and self.tp_size > 1:
-            _register_linear_shards(self, axis=0)
+            _register_linear_shards(self, axis=0, group=self._group)
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
 
@@ -137,8 +129,7 @@ class ParallelLMHead(VocabParallelEmbedding):
                 self.has_bias,
                 quant_config=quant_config,
                 prefix=self.prefix,
-                tp_info=self._tp_info,
-                comm=self._comm,
+                group=self._group,
             )
         full = self.state_dict()
         ids = ids.to(next(iter(full.values())).device)
@@ -217,7 +208,7 @@ class ParallelLMHead(VocabParallelEmbedding):
         if self.tp_size == 1:
             return logits
         input_shape = logits.shape
-        output_tensor = self._comm.all_gather(logits)
+        output_tensor = self._group.all_gather(logits)
 
         # keyed on rows, not batch size: a verify batch has several rows per request
         if input_shape[0] == 1:

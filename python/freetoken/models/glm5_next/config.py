@@ -37,7 +37,7 @@ from freetoken.models.config import (
 from .args import load_args
 
 if TYPE_CHECKING:
-    from freetoken.distributed.plan import ParallelPlan
+    from freetoken.distributed import ParallelGroup
 
 
 @dataclass(frozen=True)
@@ -254,24 +254,26 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-def validate_parallel(plan: ParallelPlan, model_config: Any, model_path: str | None = None) -> None:
-    """Validate GLM-5.3's geometry and checkpoint compatibility under ``plan`` before GPU allocation."""
-    a, tp = model_config.glm5_args, plan.dense.size
-    if tp == 1:
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    """Validate GLM-5.3's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    a, n = model_config.glm5_args, tp.size
+    if n == 1:
         return
     shared = model_config.moe_intermediate_size * max(1, model_config.n_shared_experts)
     splits = {  # what splits -> its parts per rank must be whole
-        f"{a.num_heads} MLA heads": a.num_heads % tp == 0,
-        f"{a.linear_num_heads} KDA heads": a.linear_num_heads % tp == 0,
-        f"the {model_config.intermediate_size}-wide dense MLPs": model_config.intermediate_size % tp == 0,
-        f"the {shared}-wide shared expert": shared % tp == 0,
-        f"a {model_config.vocab_size}-token vocab": model_config.vocab_size % tp == 0,
+        f"{a.num_heads} MLA heads": a.num_heads % n == 0,
+        f"{a.linear_num_heads} KDA heads": a.linear_num_heads % n == 0,
+        f"the {model_config.intermediate_size}-wide dense MLPs": model_config.intermediate_size % n == 0,
+        f"the {shared}-wide shared expert": shared % n == 0,
+        f"a {model_config.vocab_size}-token vocab": model_config.vocab_size % n == 0,
     }
     for what, ok in splits.items():
         if not ok:
-            raise ValueError(f"GLM-5.3 cannot split {what} {tp} ways; pass a --tp that does")
+            raise ValueError(f"GLM-5.3 cannot split {what} {n} ways; pass a --tp that does")
     if model_path is not None:
-        plan.validate_checkpoint(model_path)
+        from freetoken.distributed.plan import validate_split_expert_checkpoint
+
+        validate_split_expert_checkpoint(model_path)
         import json
         from freetoken.utils import download_hf_weight
 
@@ -288,8 +290,8 @@ def validate_parallel(plan: ParallelPlan, model_config: Any, model_path: str | N
                 )
 
 
-def validate_gguf_parallel(plan: ParallelPlan, model_config: Any, model_path: str | None = None) -> None:
-    if plan.dense.size > 1:
+def validate_gguf_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    if tp.size > 1:
         raise ValueError("GLM-5.3 GGUF files serve --tp 1 only: their ggml experts cannot be sliced across GPUs")
 
 

@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed.plan import AxisShard, ParallelPlan
+from freetoken.distributed import AxisShard, get_parallel
 from freetoken.kernel.triton.dsv4.norm import rms_norm
 from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 
@@ -26,15 +26,13 @@ class Attention(BaseOP):
     ``window_pool[L]`` / ``cmp_pool[L]`` inside the kernel -- no per-forward staging slab. Both
     prefill and decode use the same paged kernel."""
 
-    def __init__(self, layer_id: int, args: DeepseekV4Args, *, plan: ParallelPlan | None = None, quant_config=None, prefix: str = ""):
-        plan = plan or ParallelPlan.single()
-        tp = plan.dense.size
-        self._tp_info = plan.dense
+    def __init__(self, layer_id: int, args: DeepseekV4Args, *, quant_config=None, prefix: str = ""):
+        tp = get_parallel().tp
         self.layer_id = layer_id
         self.dim = args.dim
         # under TP this rank owns a contiguous run of whole output groups and their heads
-        self.n_local_heads = args.n_heads // tp
-        self.n_local_groups = args.o_groups // tp
+        self.n_local_heads = args.n_heads // tp.size
+        self.n_local_groups = args.o_groups // tp.size
         self.q_lora_rank = args.q_lora_rank
         self.o_lora_rank = args.o_lora_rank
         self.head_dim = args.head_dim
@@ -50,7 +48,7 @@ class Attention(BaseOP):
         self.q_norm = RMSNorm(self.q_lora_rank, self.eps)
         self.wq_b = LinearColParallel(
             self.q_lora_rank, args.n_heads * self.head_dim, has_bias=False,
-            quant_config=quant_config, prefix=f"{prefix}.wq_b", tp_info=plan.dense,
+            quant_config=quant_config, prefix=f"{prefix}.wq_b",
         )
         self.wkv = LinearReplicated(self.dim, self.head_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.wkv")
         self.kv_norm = RMSNorm(self.head_dim, self.eps)
@@ -59,11 +57,11 @@ class Attention(BaseOP):
         self.wo_a = torch.empty(self.n_local_groups * args.o_lora_rank, wo_a_k, dtype=torch.bfloat16)
         self.wo_b = LinearRowParallel(
             args.o_groups * args.o_lora_rank, self.dim, has_bias=False,
-            quant_config=quant_config, prefix=f"{prefix}.wo_b", tp_info=plan.dense, comm=plan.dense_comm,
+            quant_config=quant_config, prefix=f"{prefix}.wo_b",
         )
-        if tp > 1:
-            self.register_shard("attn_sink", AxisShard(0))
-            self.register_shard("wo_a", AxisShard(0))
+        if tp.size > 1:
+            self.register_shard("attn_sink", AxisShard(0), group=tp)
+            self.register_shard("wo_a", AxisShard(0), group=tp)
         self.softmax_scale = self.head_dim ** -0.5
 
         if self.compress_ratio:

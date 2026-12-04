@@ -16,15 +16,17 @@ class BaseOP:
     @abstractmethod
     def forward(self, *args: Any, **kwargs: Any) -> Any: ...
 
-    def register_shard(self, name: str, spec: Any) -> None:
-        """Declare how tensor attribute ``name`` is sliced across ``plan.dense`` at load time."""
+    def register_shard(self, name: str, spec: Any, *, group: Any) -> None:
+        """Declare how tensor attribute ``name`` is sliced across ``group`` at load time."""
         if not isinstance(self.__dict__.get(name), torch.Tensor):
             raise ValueError(f"{type(self).__name__}.{name} is not a tensor attribute")
+        from freetoken.distributed.plan import ShardEntry
+
         specs = self.__dict__.get("_shard_specs")
         if specs is None:
             specs = {}
             self._shard_specs = specs
-        specs[name] = spec
+        specs[name] = ShardEntry(spec=spec, group=group)
 
     def shard_specs(self, *, prefix: str = "", result: Dict[str, Any] | None = None) -> Dict[str, Any]:
         result = result if result is not None else {}

@@ -525,7 +525,7 @@ def test_numa_hybrid_pool_owner_and_sharer_sum_to_the_whole_layer(monkeypatch):
     the routes alike; an extra cache hit on one rank double-counts or drops an expert, which split_check sees."""
     import freetoken.core
     from freetoken.core import Context
-    from freetoken.distributed.plan import ExpertGroup
+    from freetoken.distributed import ParallelGroup
     from freetoken.layers.moe import OffloadMoELayer
     from freetoken.layers.quantization import NoQuantConfig
     from freetoken.moe import split_check
@@ -548,7 +548,7 @@ def test_numa_hybrid_pool_owner_and_sharer_sum_to_the_whole_layer(monkeypatch):
                               max_tokens=8, device=device, layer_formats=[method.cpu_spec()], core_ids=my_cores)
 
     def rank(shard, executor):
-        layer = OffloadMoELayer(0, E, TOPK, H, i, expert_group=ExpertGroup(2, i, shard=shard), quant_config=NoQuantConfig(),
+        layer = OffloadMoELayer(0, E, TOPK, H, i, expert_shard=shard, group=ParallelGroup(0, 2), quant_config=NoQuantConfig(),
                                 strategy="hybrid", decode_target="hybrid", prefix="experts")
         slicing = layer.quant_method.expert_slicing()
         cache = OffloadMoeCache(num_layers=1, num_experts=E, cache_size=E, device=device, decode_target="hybrid",
@@ -607,8 +607,7 @@ def _expert_tp_worker(rank, store_path, is_prefill, out):
     import torch.distributed as dist
 
     from freetoken.core import Context, set_global_ctx
-    from freetoken.distributed import set_tp_info
-    from freetoken.distributed.plan import ExpertGroup
+    from freetoken.distributed import ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info
     from freetoken.layers.moe import OffloadMoELayer
     from freetoken.layers.quantization import NoQuantConfig
     from freetoken.moe.expert_banks import build_expert_banks
@@ -619,10 +618,12 @@ def _expert_tp_worker(rank, store_path, is_prefill, out):
     dist.init_process_group("nccl", init_method=f"file://{store_path}", rank=rank, world_size=2)
     # the dense layers split too, and the experts must still see their slice as the whole local width
     set_tp_info(rank, 2)
-    group = ExpertGroup(2, i, shard=(rank * i // 2, (rank + 1) * i // 2))
+    set_parallel_state(
+        ParallelState(tp=ParallelGroup(rank, 2, impl=TorchDistributedImpl()), expert_shard=Interval(rank * i // 2, (rank + 1) * i // 2))
+    )
     ctx = Context(page_size=1)
     set_global_ctx(ctx)
-    layer = OffloadMoELayer(0, E, TOPK, H, i, expert_group=group, quant_config=NoQuantConfig(), prefix="experts")
+    layer = OffloadMoELayer(0, E, TOPK, H, i, quant_config=NoQuantConfig(), prefix="experts")
     method = layer.quant_method
     slicing = method.expert_slicing()
     pieces = _bf16(torch.Generator().manual_seed(9), i)

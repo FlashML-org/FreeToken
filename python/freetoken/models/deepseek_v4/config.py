@@ -21,7 +21,7 @@ from freetoken.models.config import DSV4AttentionGroupConfig, ModelConfig, Rotar
 from .args import DeepseekV4Args, load_args
 
 if TYPE_CHECKING:
-    from freetoken.distributed.plan import ParallelPlan
+    from freetoken.distributed import ParallelGroup
 
 # fp8 block scales: every split edge of an fp8 weight must be a block edge
 _FP8_BLOCK = 128
@@ -163,24 +163,26 @@ def parse_vision_config(hf_config: Any) -> DSV4VisionConfig | None:
     )
 
 
-def validate_parallel(plan: ParallelPlan, model_config: Any, model_path: str | None = None) -> None:
-    """Validate DeepSeek-V4's geometry and checkpoint compatibility under ``plan`` before GPU allocation."""
-    a, tp = model_config.dsv4_args, plan.dense.size
-    if tp == 1:
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    """Validate DeepSeek-V4's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    a, n = model_config.dsv4_args, tp.size
+    if n == 1:
         return
     splits = {  # what splits -> its parts per rank must be whole
-        f"{a.o_groups} output groups (of {a.n_heads // a.o_groups} heads)": a.o_groups % tp == 0,
-        f"a {a.vocab_size}-token vocab": a.vocab_size % tp == 0,
+        f"{a.o_groups} output groups (of {a.n_heads // a.o_groups} heads)": a.o_groups % n == 0,
+        f"a {a.vocab_size}-token vocab": a.vocab_size % n == 0,
         f"wq_b, wo_b and the {a.moe_inter_dim}-wide shared expert into fp8 blocks of {_FP8_BLOCK}": all(
-            (n // tp) % _FP8_BLOCK == 0 and n % tp == 0
-            for n in (a.n_heads * a.head_dim, a.o_groups * a.o_lora_rank, a.moe_inter_dim)
+            (dim // n) % _FP8_BLOCK == 0 and dim % n == 0
+            for dim in (a.n_heads * a.head_dim, a.o_groups * a.o_lora_rank, a.moe_inter_dim)
         ),
     }
     for what, ok in splits.items():
         if not ok:
-            raise ValueError(f"DeepSeek-V4 cannot split {what} {tp} ways; pass a --tp that does")
+            raise ValueError(f"DeepSeek-V4 cannot split {what} {n} ways; pass a --tp that does")
     if model_path is not None:
-        plan.validate_checkpoint(model_path)
+        from freetoken.distributed.plan import validate_split_expert_checkpoint
+
+        validate_split_expert_checkpoint(model_path)
 
 
 __all__ = [

@@ -33,7 +33,7 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.layers.quantization import QuantKind, without_online
 from freetoken.core import get_global_ctx
-from freetoken.distributed.plan import ParallelPlan
+from freetoken.distributed import get_parallel
 from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 # Shared with GLM-5.2 (weight.py imports privately from the same package).
 from freetoken.models.glm_moe_dsa.attention import _IdxLayerNorm
@@ -95,11 +95,11 @@ class Glm5NextIndexer(BaseOP):
 class Glm5NextAttention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
-        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
+        tp = get_parallel().tp
         self.layer_id = layer_id
         self.indexer = Glm5NextIndexer(config, layer_id, prefix=f"{prefix}.indexer")
         # under --tp N each rank attends N-th of the heads over the whole latent and the outputs sum
-        self.num_heads = args.num_heads // plan.dense.size
+        self.num_heads = args.num_heads // tp.size
         self.qk_nope_head_dim = args.qk_nope_head_dim
         self.qk_rope_head_dim = args.qk_rope_head_dim  # 0 (NoPE)
         self.qk_head_dim = args.qk_head_dim
@@ -117,7 +117,7 @@ class Glm5NextAttention(BaseOP):
         self.q_a_layernorm = RMSNorm(args.q_lora_rank, eps=args.norm_eps)
         self.q_b_proj = LinearColParallel(
             args.q_lora_rank, args.num_heads * self.qk_head_dim, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.q_b_proj", tp_info=plan.dense,
+            quant_config=config.quant, prefix=f"{prefix}.q_b_proj",
         )
         # NoPE: kv_a projects to bare ckv (no +qk_rope_head_dim rows).
         self.kv_a_proj_with_mqa = LinearReplicated(
@@ -130,12 +130,12 @@ class Glm5NextAttention(BaseOP):
             self.kv_lora_rank,
             args.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             has_bias=False,
-            quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj", tp_info=plan.dense,
+            quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj",
         )
         assert self.kv_b_proj.quant_method.kind is QuantKind.NONE, f"{prefix}.kv_b_proj: a quantized kv_b_proj needs a dequantized copy for the MLA absorption"
         self.o_proj = LinearRowParallel(
             args.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.o_proj", tp_info=plan.dense, comm=plan.dense_comm,
+            quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
         self._w_uk: torch.Tensor | None = None
         self._w_uv: torch.Tensor | None = None

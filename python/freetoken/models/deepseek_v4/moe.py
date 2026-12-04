@@ -6,8 +6,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 
-from freetoken.distributed import Comm
-from freetoken.distributed.plan import ExpertGroup, ParallelPlan
+from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.dsv4.bf16_linear import bf16_linear_fp32
 from freetoken.kernel.triton.dsv4.swiglu import fused_swiglu
 from freetoken.layers import BaseOP, LinearColParallel, LinearRowParallel, OffloadMoELayer
@@ -74,11 +73,10 @@ class Gate(BaseOP):
 class Expert(BaseOP):
     """Dense SwiGLU expert (the shared expert; routed experts are offloaded FP4)."""
 
-    def __init__(self, dim: int, inter_dim: int, swiglu_limit: float, *, plan: ParallelPlan | None = None, quant_config=None, prefix: str = ""):
-        plan = plan or ParallelPlan.single()
-        self.w1 = LinearColParallel(dim, inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w1", tp_info=plan.dense)
-        self.w2 = LinearRowParallel(inter_dim, dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w2", tp_info=plan.dense, comm=plan.dense_comm)
-        self.w3 = LinearColParallel(dim, inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w3", tp_info=plan.dense)
+    def __init__(self, dim: int, inter_dim: int, swiglu_limit: float, *, quant_config=None, prefix: str = ""):
+        self.w1 = LinearColParallel(dim, inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w1")
+        self.w2 = LinearRowParallel(inter_dim, dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w2")
+        self.w3 = LinearColParallel(dim, inter_dim, has_bias=False, quant_config=quant_config, prefix=f"{prefix}.w3")
         self.swiglu_limit = swiglu_limit
 
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
@@ -93,7 +91,7 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
     below the route crossover) and slot-cache / cpu / hybrid decode paths
     (per-route dequant GEMV)."""
 
-    def __init__(self, layer_id: int, args: DeepseekV4Args, *, strategy: str = "offload", decode_target: str = "gpu", expert_group: ExpertGroup | None = None, comm: Comm | None = None, quant_config=None, prefix: str = ""):
+    def __init__(self, layer_id: int, args: DeepseekV4Args, *, strategy: str = "offload", decode_target: str = "gpu", quant_config=None, prefix: str = ""):
         super().__init__(
             layer_id=layer_id,
             num_experts=args.n_routed_experts,
@@ -107,8 +105,6 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
             limit=args.swiglu_limit,
             strategy=strategy,
             decode_target=decode_target,
-            expert_group=expert_group,
-            comm=comm,
             quant_config=quant_config,
             prefix=prefix,
         )
@@ -155,16 +151,14 @@ class MoE(BaseOP):
 
     def __init__(
         self, layer_id: int, args: DeepseekV4Args, *, strategy: str = "offload", decode_target: str = "gpu",
-        plan: ParallelPlan | None = None, quant_config=None, prefix: str = "",
+        quant_config=None, prefix: str = "",
     ):
-        plan = plan or ParallelPlan.single()
-        self._plan = plan
         self.dim = args.dim
         self.gate = Gate(layer_id, args)
-        self.shared_experts = Expert(args.dim, args.moe_inter_dim, args.swiglu_limit, plan=plan, quant_config=quant_config, prefix=f"{prefix}.shared_experts")
+        self.shared_experts = Expert(args.dim, args.moe_inter_dim, args.swiglu_limit, quant_config=quant_config, prefix=f"{prefix}.shared_experts")
         self.experts = DSV4OffloadMoELayer(
             layer_id, args, strategy=strategy, decode_target=decode_target,
-            expert_group=plan.experts, comm=plan.expert_comm, quant_config=quant_config, prefix=f"{prefix}.experts",
+            quant_config=quant_config, prefix=f"{prefix}.experts",
         )
 
     def forward(self, x: torch.Tensor, input_ids: torch.Tensor) -> torch.Tensor:
@@ -180,4 +174,4 @@ class MoE(BaseOP):
         routed = self.experts.routed_forward(
             x, weights.float().contiguous(), indices.to(torch.int32).contiguous(), reduce=False
         )
-        return self._plan.finish_moe(routed, shared).view(shape)
+        return get_parallel().tp.all_reduce(routed + shared).view(shape)

@@ -353,7 +353,7 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
     from types import SimpleNamespace
 
     import torch
-    from freetoken.distributed.plan import ParallelArgs, ParallelPlan
+    from freetoken.distributed import ParallelGroup, parallel_state, shard_weights
     from freetoken.models.glm5_next.config import validate_parallel
     from freetoken.models.glm5_next.kda import KDA_CONV, KDA_IN_PROJ, Glm5NextKDA
     from freetoken.models.glm5_next.weight import _CKPT, _iter_kda_layer
@@ -381,14 +381,15 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
     prefix = "model.layers.0.self_attn."
     assert in_proj_name.startswith(prefix) and conv_name.startswith(prefix)
     for rank in range(tp):
-        plan = ParallelPlan.for_config(model_config, ParallelArgs(rank, tp))
-        validate_parallel(plan, model_config)
+        group = ParallelGroup(rank, tp)
+        validate_parallel(group, model_config)
 
         def mine(t, split):
             return t.chunk(tp)[rank] if split else t
 
-        op = Glm5NextKDA(SimpleNamespace(glm5_args=args, quant=None, parallel_plan=plan), layer_id=0)
-        sharded = dict(plan.shard_weights(op, [(in_proj_name.removeprefix(prefix), in_proj), (conv_name.removeprefix(prefix), conv)]))
+        with parallel_state(tp=group):
+            op = Glm5NextKDA(SimpleNamespace(glm5_args=args, quant=None), layer_id=0)
+        sharded = dict(shard_weights(op, [(in_proj_name.removeprefix(prefix), in_proj), (conv_name.removeprefix(prefix), conv)]))
         cut = sharded["in_proj.weight"]
         assert sum(op._in_proj_split) == cut.shape[0]
         for piece, (name, _, split) in zip(cut.split(op._in_proj_split), KDA_IN_PROJ):

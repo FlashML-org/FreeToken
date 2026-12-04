@@ -5,7 +5,7 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, Callable
 
 if TYPE_CHECKING:
-    from freetoken.distributed.plan import ParallelArgs, ParallelPlan
+    from freetoken.distributed import ParallelGroup
 
     from .config import ModelConfig
 
@@ -614,18 +614,15 @@ def checkpoint_quant_config(
     return quant.with_online(QuantKind(online), online_modules) if online else quant
 
 
-def build_parallel_plan(
-    model_config: ModelConfig, args: "ParallelArgs", *, model_path: str | None = None
-) -> "ParallelPlan | None":
-    """Build and validate the concrete ParallelPlan for ``args``; None for a family that registers no validator."""
+def validate_parallel(
+    model_config: ModelConfig, tp: "ParallelGroup", *, model_path: str | None = None
+) -> bool:
+    """Run the family's parallel validator for ``tp``; returns True when the family uses ShardSpec + split experts."""
     spec = get_model_spec(model_config.architectures[0])
     if spec.validate_parallel is None:
-        return None
-    from freetoken.distributed.plan import ParallelPlan
-
-    plan = ParallelPlan.for_config(model_config, args)
-    _load_attr(spec.module, spec.validate_parallel)(plan, model_config, model_path)
-    return plan
+        return False
+    _load_attr(spec.module, spec.validate_parallel)(tp, model_config, model_path)
+    return True
 
 
 def get_model_class(model_architecture: str, model_config: ModelConfig):
@@ -634,4 +631,4 @@ def get_model_class(model_architecture: str, model_config: ModelConfig):
     return model_cls(model_config)
 
 
-__all__ = ["ModelSpec", "build_parallel_plan", "checkpoint_quant_config", "get_model_spec", "get_model_class"]
+__all__ = ["ModelSpec", "checkpoint_quant_config", "get_model_spec", "get_model_class", "validate_parallel"]

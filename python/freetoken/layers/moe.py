@@ -3,7 +3,13 @@ from typing import TYPE_CHECKING, Iterator, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import Comm, DistributedCommunicator, NoOpComm, get_tp_info
+from freetoken.distributed import (
+    SINGLE_GROUP,
+    ParallelGroup,
+    TorchDistributedImpl,
+    get_tp_info,
+    try_get_parallel,
+)
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.fused import fused_topk
 from freetoken.moe import split_check
@@ -13,7 +19,7 @@ from .base import BaseOP
 from .quantization import ExpertView, LayerKind, QuantConfig, quant_method_for
 
 if TYPE_CHECKING:
-    from freetoken.distributed.plan import ExpertGroup
+    from freetoken.layers.quantization.moe.shard import Interval
     from freetoken.models.config import ModelConfig
 
 # Router decision (topk_weights[float32], topk_ids[int32]) for models whose router
@@ -56,8 +62,8 @@ class MoELayer(BaseOP):
         layer_id: int | None = None,
         strategy: str = "resident",
         decode_target: str = "gpu",
-        expert_group: "ExpertGroup | None" = None,
-        comm: "Comm | None" = None,
+        expert_shard: "Interval | tuple[int, int] | None" = None,
+        group: "ParallelGroup | None" = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
     ):
@@ -68,29 +74,28 @@ class MoELayer(BaseOP):
         self.hidden_size = hidden_size
         self.intermediate_size = intermediate_size
 
+        state = try_get_parallel()
+        if group is None:
+            if state is not None:
+                group = state.tp
+            else:
+                # Legacy fallback for standalone tests that monkeypatch layers.moe.get_tp_info directly.
+                tp_info = get_tp_info()
+                group = SINGLE_GROUP if tp_info.size == 1 else ParallelGroup(tp_info.rank, tp_info.size, impl=TorchDistributedImpl())
+        self._group = group
+        if expert_shard is None and state is not None:
+            expert_shard = state.expert_shard
         # expert tensor parallelism: this rank computes expert_shard of every expert and the group sums them; the shard
         # is the kernels' whole local geometry, so they see a TP 1 layer of that width
-        self.expert_group = expert_group
         self.expert_shard: tuple[int, int] | None = None
-        if expert_group is not None:
-            if expert_group.intermediate != intermediate_size:
-                raise ValueError(f"the expert group splits a {expert_group.intermediate}-wide expert, this MoE layer's are {intermediate_size}")
-            if expert_group.shard is None:
-                raise ValueError("the expert group has no shard placed for this rank")
-            self.expert_shard = expert_group.shard
+        if expert_shard is not None:
+            start, stop = expert_shard if isinstance(expert_shard, tuple) else (expert_shard.start, expert_shard.stop)
+            if not 0 <= start < stop <= intermediate_size:
+                raise ValueError(f"expert shard [{start}, {stop}) is outside [0, {intermediate_size})")
+            self.expert_shard = (start, stop)
             self.tp_rank, self.tp_size = 0, 1
-            need_comm = expert_group.size > 1
-        elif comm is not None:
-            self.tp_rank, self.tp_size = comm.rank, comm.size
-            need_comm = self.tp_size > 1
         else:
-            tp_info = get_tp_info()
-            self.tp_rank, self.tp_size = tp_info.rank, tp_info.size
-            need_comm = self.tp_size > 1
-        if comm is not None:
-            self._comm: Comm = comm
-        else:
-            self._comm = DistributedCommunicator() if need_comm else NoOpComm()
+            self.tp_rank, self.tp_size = group.rank, group.size
         self.renormalize = renormalize
         self.activation = activation
         self.apply_router_weight_on_input = apply_router_weight_on_input
@@ -113,11 +118,11 @@ class MoELayer(BaseOP):
     def _check_routes(self, topk_ids: torch.Tensor, topk_weights: torch.Tensor) -> None:
         """FREETOKEN_CHECK_SPLIT_EXPERTS: ranks that split the experts must route alike (moe/split_check.py). Called where
         the routes enter the layer, so a subclass's own data path is covered too."""
-        if self.expert_group is not None:
+        if self.expert_shard is not None:
             split_check.check_routes(self.layer_id, topk_ids, topk_weights)
 
     def _maybe_all_reduce(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        return self._comm.all_reduce(hidden_states)
+        return self._group.all_reduce(hidden_states)
 
     def _resident_gemm(
         self,
@@ -190,8 +195,8 @@ class OffloadMoELayer(MoELayer):
         has_bias: bool = False,
         strategy: str = "offload",
         decode_target: str = "gpu",
-        expert_group: "ExpertGroup | None" = None,
-        comm: "Comm | None" = None,
+        expert_shard: "Interval | tuple[int, int] | None" = None,
+        group: "ParallelGroup | None" = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
     ):
@@ -212,8 +217,8 @@ class OffloadMoELayer(MoELayer):
             layer_id=layer_id,
             strategy=strategy,
             decode_target=decode_target,
-            expert_group=expert_group,
-            comm=comm,
+            expert_shard=expert_shard,
+            group=group,
             quant_config=quant_config,
             prefix=prefix,
         )
@@ -365,7 +370,7 @@ class OffloadMoELayer(MoELayer):
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
         gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
-        if self.expert_group is not None:
+        if self.expert_shard is not None:
             split_check.check_split(self.layer_id, cpu_ids)
         if executor is None:
             # the routes split the same way on every rank; another rank's pool computes the CPU share for this one
@@ -509,12 +514,12 @@ def make_moe_layer(
     has_bias: bool = False,
     quant_config: QuantConfig | None = None,
     prefix: str = "",
-    expert_group: "ExpertGroup | None" = None,
-    comm: "Comm | None" = None,
+    expert_shard: "Interval | tuple[int, int] | None" = None,
+    group: "ParallelGroup | None" = None,
 ) -> MoELayer:
     """Build the experts layer for ``config.moe_strategy`` -- the one construction
-    seam between a model and the MoE strategy. ``expert_group``: the ranks the model's
-    parallel plan splits the routed experts over (None: whole experts).
+    seam between a model and the MoE strategy. ``expert_shard`` overrides
+    ``get_parallel().expert_shard`` when given (None reads the active parallel state).
 
     Picks ``OffloadMoELayer`` for the offload family (offload/cpu/hybrid) and
     ``MoELayer`` otherwise. Geometry defaults come from ``config``; pass overrides
@@ -546,8 +551,8 @@ def make_moe_layer(
         assert layer_id is not None, "offload MoE backends need the layer_id"
         kwargs["strategy"] = config.moe_strategy
         kwargs["decode_target"] = config.decode_target
-    if expert_group is not None:
-        kwargs["expert_group"] = expert_group
-    if comm is not None:
-        kwargs["comm"] = comm
+    if expert_shard is not None:
+        kwargs["expert_shard"] = expert_shard
+    if group is not None:
+        kwargs["group"] = group
     return layer_cls(**kwargs)

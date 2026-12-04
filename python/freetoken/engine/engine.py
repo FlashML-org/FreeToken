@@ -13,7 +13,18 @@ import torch
 from freetoken.attention import AttnType, attention_backend_info, create_attention_backend
 from freetoken.attention.linear import LinearAttnBackend, gdn_slot
 from freetoken.core import Batch, Context, Req, set_global_ctx
-from freetoken.distributed import TorchDistComm, destroy_distributed, enable_pynccl_distributed, set_tp_info
+from freetoken.distributed import (
+    ParallelGroup,
+    ParallelState,
+    TorchDistributedImpl,
+    create_pynccl_impl,
+    destroy_distributed,
+    destroy_parallel_state,
+    get_parallel,
+    set_parallel_state,
+    set_tp_info,
+    shard_weights,
+)
 from freetoken.gpu_select import gpu_identity
 from freetoken.checkpoint.ftw import ftw_tensor_names, is_ftw_checkpoint
 from freetoken.layers import OffloadMoELayer, ParallelLMHead, VocabParallelEmbedding, iter_moe_layers, iter_ops, set_rope_device
@@ -515,8 +526,10 @@ class ForwardOutput(NamedTuple):
 class Engine:
     def __init__(self, config: EngineConfig):
         assert not torch.cuda.is_initialized()
-        # what the family's layers split by under --tp > 1
-        self.parallel_plan = _build_parallel_plan(config)
+        tp = ParallelGroup(rank=config.tp_info.rank, size=config.tp_info.size)
+        set_parallel_state(ParallelState(tp=tp))
+        # True when the family opts into ShardSpec dense slicing + split routed experts under --tp > 1
+        self._uses_shard_specs = _validate_parallel(config, tp)
         set_tp_info(rank=config.tp_info.rank, size=config.tp_info.size)
         set_quant_backend(_adjust_ftw_quant_backend(config.model_path, QuantBackend.parse(config.quant_backend)))
         _ensure_expandable_segments()  # before the first CUDA allocation below
@@ -543,8 +556,12 @@ class Engine:
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
-        # the routed experts split across the ranks (the plan's expert group), their input all-reduced by attention
-        self.split_experts = self._place_experts(config) if self.parallel_plan is not None and self.parallel_plan.experts is not None else None
+        # the routed experts split across the TP ranks, their input all-reduced by attention
+        self.split_experts = (
+            self._place_experts(config)
+            if self._uses_shard_specs and getattr(config.model_config, "is_moe", False) and config.model_config.moe_intermediate_size > 0
+            else None
+        )
 
         # ======================= Model initialization ========================
         set_rope_device(self.device)
@@ -658,8 +675,8 @@ class Engine:
         # re-point here (and again on any table realloc). The graph-input snapshot that reads
         # through them belongs to the attention backend, built later in init_capture_graph.
         self.kv_cache.attach_page_table(self.page_table)
-        if self.parallel_plan is not None:
-            self.parallel_plan.bind(self.model, self.kv_cache)
+        if tp.size > 1 and not tp.is_bound:
+            raise RuntimeError("TP ParallelGroup communicator was not bound before serving")
 
         # ======================= Attention backend initialization ========================
         self.ctx.attn_backend = self.attn_backend = create_attention_backend(
@@ -702,18 +719,19 @@ class Engine:
             self._warmup_prefill()
 
     def _place_experts(self, config: EngineConfig):
-        """Place the plan's expert group (``moe/split_experts.py``) and give this rank's slice to the MoE layers built next."""
+        """Place split routed experts (``moe/split_experts.py``) and record this rank's interval on ``ParallelState``."""
+        from freetoken.layers.quantization.moe.shard import Interval
         from freetoken.moe.split_experts import SplitExperts
 
-        plan = self.parallel_plan
+        state = get_parallel()
         # the kernel the sharded layers will bind: a provisional whole-width shard selects among the kernels that serve one
-        plan.place_experts(0, plan.experts.intermediate)
+        state.expert_shard = Interval(0, config.model_config.moe_intermediate_size)
         model = _meta_model(config, config.model_config.decode_target)
         split = SplitExperts.place(
-            config, plan.experts, shared_offload_method(model), offload_layer_methods(model),
+            config, shared_offload_method(model), offload_layer_methods(model),
             device=self.device, cpu_group=self.tp_cpu_group,
         )
-        plan.place_experts(split.shard.start, split.shard.stop)
+        state.expert_shard = split.shard
         return split
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
@@ -727,10 +745,13 @@ class Engine:
             )
             tp_cpu_group = torch.distributed.group.WORLD
             assert tp_cpu_group is not None
-            max_bytes = (
-                config.max_forward_len * config.model_config.hidden_size * self.dtype.itemsize
-            )
-            comm = enable_pynccl_distributed(config.tp_info, tp_cpu_group, max_bytes)
+            if config.tp_info.size > 1:
+                max_bytes = (
+                    config.max_forward_len * config.model_config.hidden_size * self.dtype.itemsize
+                )
+                get_parallel().tp.bind(
+                    create_pynccl_impl(config.tp_info.rank, config.tp_info.size, tp_cpu_group, max_bytes)
+                )
         else:
             torch.distributed.init_process_group(
                 backend="nccl",
@@ -741,12 +762,7 @@ class Engine:
             )
             tp_cpu_group = torch.distributed.new_group(backend="gloo")
             assert tp_cpu_group is not None
-            comm = TorchDistComm(group=None, rank=config.tp_info.rank, size=config.tp_info.size)
-        if self.parallel_plan is not None:
-            self.parallel_plan.attach_comms(
-                dense=comm,
-                experts=comm if self.parallel_plan.experts is not None else None,
-            )
+            get_parallel().tp.bind(TorchDistributedImpl(group=None))
         return tp_cpu_group
 
     def _load_weights(self, config: EngineConfig) -> None:
@@ -786,8 +802,8 @@ class Engine:
             include_moe_experts=not getattr(config.model_config, "is_moe", False),
             include_vision=bool(config.active_encoders),
         )
-        if (plan := self.parallel_plan) is not None:
-            weights = plan.shard_weights(self.model, weights)
+        if self._uses_shard_specs:
+            weights = shard_weights(self.model, weights)
         return _materialize_loaded_weight_state_dict(
             model_state, weights, device=self.device, host_keys=host_keys, staged_keys=staged_keys
         )
@@ -1626,6 +1642,7 @@ class Engine:
 
     def shutdown(self) -> None:
         self.graph_runner.destroy_cuda_graphs()
+        destroy_parallel_state()
         torch.distributed.destroy_process_group()
         destroy_distributed()
 
@@ -2037,28 +2054,17 @@ def _check_layer_formats(banks, layer_methods) -> None:
         )
 
 
-def _build_parallel_plan(config: EngineConfig):
-    """The family's ParallelPlan for --tp > 1, checked against the checkpoint before anything is allocated.
+def _validate_parallel(config: EngineConfig, tp: ParallelGroup) -> bool:
+    """Run the family's early parallel validator for --tp > 1; returns True when it opts into ShardSpec + split experts."""
+    if tp.size == 1:
+        return False
+    from freetoken.models.register import validate_parallel
 
-    It is installed on ``config.model_config`` (like ``moe_strategy``), where the model's layers read it as they are built.
-    """
-    if config.tp_info.size == 1:
-        return None
-    from freetoken.distributed.plan import ParallelArgs
-    from freetoken.models.register import build_parallel_plan
-
-    args = ParallelArgs(config.tp_info.rank, config.tp_info.size)
-    plan = build_parallel_plan(
+    return validate_parallel(
         config.model_config,
-        args,
+        tp,
         model_path=None if config.use_dummy_weight else config.model_path,
     )
-    if plan is None:
-        return None
-    if plan.dense != config.tp_info:
-        raise ValueError(f"the plan splits the dense layers over {plan.dense}, not the TP group {config.tp_info}")
-    object.__setattr__(config.model_config, "parallel_plan", plan)
-    return plan
 
 
 def _meta_model(config: EngineConfig, decode_target: str):

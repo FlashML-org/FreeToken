@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from freetoken.distributed.plan import ParallelArgs, ParallelPlan
+from freetoken.distributed import ParallelGroup, parallel_state, shard_weights
 from freetoken.models.deepseek_v4.args import DeepseekV4Args
 from freetoken.models.deepseek_v4.attention import Attention
 from freetoken.models.deepseek_v4.config import validate_parallel
@@ -33,10 +33,11 @@ def test_head_split_tensors_keep_each_ranks_heads_together(tp):
     seen = set()
     for rank in range(tp):
         cfg = SimpleNamespace(dsv4_args=a)
-        plan = ParallelPlan.for_config(cfg, ParallelArgs(rank, tp))
-        validate_parallel(plan, cfg)
-        attn = Attention(0, a, plan=plan)
-        cut = dict(plan.shard_weights(attn, full.items()))
+        group = ParallelGroup(rank, tp)
+        validate_parallel(group, cfg)
+        with parallel_state(tp=group):
+            attn = Attention(0, a)
+        cut = dict(shard_weights(attn, full.items()))
 
         assert cut["wq_b.weight"].shape == attn.wq_b.weight.shape
         assert cut["attn_sink"].shape == attn.attn_sink.shape

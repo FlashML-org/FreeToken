@@ -15,7 +15,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING, Tuple
 
 import torch
-from freetoken.distributed.plan import ParallelPlan
+from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.moe_router import fused_topk_sigmoid
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
 
@@ -29,8 +29,6 @@ TopK = Tuple[torch.Tensor, torch.Tensor]
 
 class Glm5NextSparseBlock(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
-        plan = getattr(config, "parallel_plan", None) or ParallelPlan.single()
-        self._plan = plan
         self.top_k = config.num_experts_per_tok
         self.num_experts = config.num_experts
         self.norm_topk_prob = config.norm_topk_prob
@@ -50,14 +48,11 @@ class Glm5NextSparseBlock(BaseOP):
             limit=config.swiglu_limit,
             quant_config=config.quant,
             prefix=f"{prefix}.experts",
-            expert_group=plan.experts,
-            comm=plan.expert_comm,
         )
         self.shared_experts = Glm5NextGatedMLP(
             config.hidden_size,
             config.moe_intermediate_size * max(1, config.n_shared_experts),
             swiglu_limit=config.swiglu_limit,
-            plan=plan,
             quant_config=config.quant,
             prefix=f"{prefix}.shared_experts",
         )
@@ -81,7 +76,7 @@ class Glm5NextSparseBlock(BaseOP):
         # Routed kernels may overwrite hidden_states; shared experts need the original input.
         shared = self.shared_experts.forward(hidden_states, reduce=False)
         routed = self.experts.routed_forward(hidden_states, topk_weights, topk_ids, reduce=False)
-        return self._plan.finish_moe(routed, shared).view(num_tokens, hidden_dim)
+        return get_parallel().tp.all_reduce(routed + shared).view(num_tokens, hidden_dim)
 
 
 __all__ = ["Glm5NextSparseBlock"]

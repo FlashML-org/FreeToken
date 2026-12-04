@@ -4,15 +4,16 @@ Same shape as glm_moe_dsa's GlmDsaGatedMLP (every projection built from the Quan
 is the GLM-5.3 clamped SwiGLU (``swiglu_limit``):
 ``clamp(gate, max=L) * sigmoid(gate_clamped) * clamp(up, +-L)``.
 
-With a tensor-parallel ``plan`` the decoder's MLPs split column/row: each rank holds ``intermediate_size / tp`` of the
-gate and up rows and the matching down columns, and the partial outputs sum. The vision tower keeps ``ParallelPlan.single()``.
+Under tensor parallelism the decoder's MLPs split column/row over ``get_parallel().tp``: each rank holds
+``intermediate_size / tp`` of the gate and up rows and the matching down columns, and the partial outputs sum. The
+vision tower passes ``group=SINGLE_GROUP`` so its MLPs stay replicated.
 """
 
 from __future__ import annotations
 
 
 import torch
-from freetoken.distributed.plan import ParallelPlan
+from freetoken.distributed import ParallelGroup, get_parallel
 from freetoken.layers import BaseOP, LinearColParallel, LinearRowParallel, swiglu_clamp_and_mul
 from freetoken.utils import nvtx_annotate
 
@@ -25,29 +26,29 @@ class Glm5NextGatedMLP(BaseOP):
         swiglu_limit: float | None = None,
         *,
         has_bias: bool = False,
-        plan: ParallelPlan | None = None,
+        group: ParallelGroup | None = None,
         quant_config=None,
         prefix: str = "",
     ):
-        plan = plan or ParallelPlan.single()
-        assert not (has_bias and plan.dense.size > 1), "a split MLP would add the down bias once per rank"
+        group = group or get_parallel().tp
+        assert not (has_bias and group.size > 1), "a split MLP would add the down bias once per rank"
         self.gate_proj = LinearColParallel(
             hidden_size, intermediate_size, has_bias=has_bias,
-            quant_config=quant_config, prefix=f"{prefix}.gate_proj", tp_info=plan.dense,
+            quant_config=quant_config, prefix=f"{prefix}.gate_proj", group=group,
         )
         self.up_proj = LinearColParallel(
             hidden_size, intermediate_size, has_bias=has_bias,
-            quant_config=quant_config, prefix=f"{prefix}.up_proj", tp_info=plan.dense,
+            quant_config=quant_config, prefix=f"{prefix}.up_proj", group=group,
         )
         self.down_proj = LinearRowParallel(
             intermediate_size, hidden_size, has_bias=has_bias,
-            quant_config=quant_config, prefix=f"{prefix}.down_proj", tp_info=plan.dense, comm=plan.dense_comm,
+            quant_config=quant_config, prefix=f"{prefix}.down_proj", group=group,
         )
         self.swiglu_limit = swiglu_limit
 
     @nvtx_annotate("MLP")
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
-        """``reduce=False`` returns this rank's partial sum under ``plan``, for a caller that folds it into a later
+        """``reduce=False`` returns this rank's partial sum, for a caller that folds it into a later
         all-reduce."""
         gate = self.gate_proj.forward(x)
         up = self.up_proj.forward(x)
