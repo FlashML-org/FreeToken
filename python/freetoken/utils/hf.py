@@ -41,10 +41,7 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     if tokenizer_config.get("tokenizer_class") == "Qwen4Tokenizer" and isinstance(auto_map, dict) and (
         auto_map.get("AutoTokenizer") == ["tokenization_qwen4.Qwen4Tokenizer", None]
     ):
-        try:
-            return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
-        except ImportError as exc:
-            raise ImportError("Install freetoken[qwen4] to load the official Qwen4 tokenizer") from exc
+        return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):

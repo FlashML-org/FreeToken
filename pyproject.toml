@@ -50,6 +50,7 @@ dependencies = [
     "pydantic>=2.9,<3",
     "pyzmq>=27,<28",
     "safetensors>=0.6,<1",
+    "tiktoken>=0.12,<1",
     # floor+ceiling: sglang-kernel 0.4.9 requires torch==2.14.1.
     # PyPI's torch 2.14.1 wheel is itself the cu130 build, so plain pip resolves
     # correctly from PyPI alone; uv additionally pins the index below.
@@ -62,6 +63,8 @@ dependencies = [
     # runtime-specific wheel selected by the PyTorch distribution.
     "triton>=3.6,<3.9; platform_system == 'Linux'",
     "uvicorn>=0.30,<1",
+    # Transformers checks this import when loading Qwen4's tokenizer module.
+    "xgrammar>=0.2,<1",
 ]
 
 [project.urls]
@@ -74,9 +77,6 @@ ft = "freetoken.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=6.0"]
-# The official HF Qwen4 tokenizer uses tiktoken. Transformers also checks its
-# lazy xgrammar import when loading the checkpoint's tokenizer module.
-qwen4 = ["tiktoken>=0.12,<1", "xgrammar>=0.2,<1"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
 # `freetoken[accel]` for the full native fast path.
