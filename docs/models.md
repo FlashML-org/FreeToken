@@ -32,7 +32,7 @@ These llama.cpp architectures (`general.architecture`) are served:
 | GGUF architecture | Models |
 |---|---|
 | `qwen35moe`, `qwen35` | Qwen3.5 / Qwen3.6 MoE and dense, Qwen3.8 dense |
-| `qwen4exp` | Qwen3.8-Flash-Next |
+| `qwen4exp` | Qwen3.8-Flash-Next, Qwen4-35B-A3B |
 | `qwen3moe`, `qwen3` | Qwen3 MoE and dense |
 | `qwen3vlmoe`, `qwen3vl` | Qwen3-VL |
 | `qwen2` | Qwen2, Qwen2.5 |
