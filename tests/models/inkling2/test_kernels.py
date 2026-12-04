@@ -377,3 +377,123 @@ def test_attn_res_mixes_normalized_sources(num_blocks):
     normed = attn_res(blocks, num_blocks, x, queries, partial2=h, norm_weight=weight, out_dtype=torch.bfloat16)
     want_n = want * torch.rsqrt(want.square().mean(-1, keepdim=True) + 1e-6) * weight.float()[:, None]
     torch.testing.assert_close(normed.float(), want_n.bfloat16().float(), atol=2e-2, rtol=2e-2)
+
+
+def prologue_pool(kv_format, C, num_slots, num_rows):
+    """A real hybrid pool with one window (layer 0) and one global (layer 1) visit and the conv state rows beside them."""
+    from freetoken.distributed import set_tp_info, try_get_tp_info
+    from freetoken.kvcache.hybrid_swa_pool import HybridSWAKVCache
+    from freetoken.models.config import KVCacheGroupSpec, WindowStateSpec
+
+    if try_get_tp_info() is None:
+        set_tp_info(rank=0, size=1)
+    pool = HybridSWAKVCache(
+        groups=(KVCacheGroupSpec("full", (1,), HKV, D, None), KVCacheGroupSpec("swa", (0,), HKV, D, E)),
+        num_layers=2, num_full_pages=num_slots, page_size=1, dtype=torch.bfloat16, device=torch.device(DEV),
+        num_swa_tokens=num_slots // 2, kv_format=KV_FORMATS[kv_format],
+        window_states=(WindowStateSpec("conv", (2 * C + 64,), (0, 1), 3, torch.bfloat16),), num_state_rows=(num_rows,),
+    )
+    rows, _ = pool.state_rows("conv")
+    rows.fill_(float("nan"))
+    for buf in (pool.full_kv_pool.buffer, pool.swa_kv_pool.buffer):
+        buf.view(torch.uint8).fill_(0xFF)
+    return pool
+
+
+@pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "int8_per_token_head"])
+@pytest.mark.parametrize("window", [True, False])
+# one row per request is a decode step, more a verify step's k + 1
+# requests past the bias extent, past 8192 where the log scaling starts, a fresh one and several 8-row tiles; or one request alone
+@pytest.mark.parametrize("rows, prefixes", [(r, [1, 6, 9000, 1500] + list(range(20, 27))) for r in (1, 2, 4, 8)] + [(8, [9000])],
+                         ids=["1", "2", "4", "8", "8-alone"])
+def test_attention_prologue_matches_the_unfused_kernels(window, kv_format, rows, prefixes):
+    """The fused prologue of two decode or verify steps, with a rollback between the verify steps, gives the bits of
+    q_prep, both short_conv, the pool's store_kv and decode_bias: q, bias, sinks, every KV slot and every conv row."""
+    from freetoken.kernel.triton.inkling2 import q_prep
+    from freetoken.kernel.triton.inkling2_prologue import attention_prologue
+
+    torch.manual_seed(6)
+    C, K, DR, R = HKV * D, 4, 16, rows
+    layer = 0 if window else 1
+    i32 = dict(dtype=torch.int32, device=DEV)
+    B = len(prefixes)
+    num_slots = 2 * sum(prefixes) + 4 * B * R + 64
+    pool = prologue_pool(kv_format, C, num_slots, num_rows=B * (K - 1 + 3 * R) + 8)
+    state, row_map = pool.state_rows("conv")
+    k_rows, v_rows = state[layer, :, :C], state[layer, :, C : 2 * C]
+    perm = (torch.randperm(num_slots - 1, device=DEV) + 1).int()
+    tables, used = [], 0
+    for p in prefixes:
+        tables.append(perm[used : used + p])
+        used += p
+        # the tail a decode step reads, as the cache keeps it
+        tail = tables[-1][max(0, p - (K - 1)) :]
+        pool.alloc_window(2, tail)
+        state[:, row_map[tail.long()]] = torch.randn(len(tail), state.shape[-1], device=DEV).bfloat16()
+
+    q_scale = (torch.rand(HQ, 1, device=DEV) * 3 + 0.5).expand(HQ, D).bfloat16().contiguous()
+    rel_scale = (torch.rand(HQ, 1, device=DEV) * 3 + 0.5).expand(HQ, DR).bfloat16().contiguous()
+    rel_proj = torch.randn(DR, E, device=DEV).bfloat16()
+    k_conv, v_conv = torch.randn(C, K, device=DEV) * 0.4, torch.randn(C, K, device=DEV) * 0.4
+    dyn = 0 if window else HKV * K
+    scale = 1 / math.sqrt((K if window else 2 * K) + 1)
+    rel_off, sink_off = HQ * D, HQ * D + HQ * DR + HQ * D
+    args = dict(q_clip=22.627416997969522, rel_clip=8.0, log_scaling=None if window else (8192.0, 0.1))
+    fmt = KV_FORMATS[kv_format]
+    k_cache, v_cache = pool.k_cache(layer).view(-1, HKV, D), pool.v_cache(layer).view(-1, HKV, D)
+    swa_map = pool.full_to_swa_index_mapping if window else None
+    tracked = [state, pool.full_kv_pool.buffer, pool.swa_kv_pool.buffer]
+    tracked += [s for s in (pool.full_kv_pool.scale_buffer, pool.swa_kv_pool.scale_buffer) if s is not None]
+
+    def step(starts):
+        T = B * R
+        new = [perm[used + b * R : used + (b + 1) * R] for b in range(B)]
+        for b in range(B):
+            tables[b] = torch.cat([tables[b][: starts[b]], new[b]])
+        out_loc = torch.cat(new)
+        pool.alloc_swa(out_loc)
+        pool.alloc_window(2, out_loc)
+        indices = torch.cat(tables)
+        indptr = torch.tensor([0, *torch.tensor([s + R for s in starts]).cumsum(0).tolist()], **i32)
+        prefix_lens = torch.tensor(starts, **i32)
+        positions = torch.cat([torch.arange(s, s + R, **i32) for s in starts])
+        meta = dict(decode=R == 1, q_to_req=torch.arange(B, **i32).repeat_interleave(R), cu_q=torch.arange(B + 1, **i32) * R)
+        # large rows clip, small ones do not
+        mag = torch.rand(T, 1, device=DEV) * 3 + 0.2
+        qs = (torch.randn(T, sink_off + HQ, device=DEV) * mag).bfloat16()
+        ks = (torch.randn(T, C + dyn, device=DEV) * mag * 4).bfloat16()
+        vs = (torch.randn(T, C + dyn, device=DEV) * mag).bfloat16()
+        before = [t.clone() for t in tracked]
+
+        q, rel, sinks = q_prep(qs, q_scale, rel_scale, positions, rel_off=rel_off, sink_off=sink_off, **args)
+        conv = dict(decode=R == 1, q_to_req=meta["q_to_req"], cu_q=meta["cu_q"], head_dim=D)
+        k = short_conv(ks[:, :C], k_conv, k_rows, row_map, indices, indptr, prefix_lens, scale, epilogue=EPI_L2_CLIP,
+                       epi_arg=args["q_clip"], dynamic=None if window else ks[:, C:].view(T, HKV, K), **conv)
+        v = short_conv(vs[:, :C], v_conv, v_rows, row_map, indices, indptr, prefix_lens, scale, epilogue=EPI_RMS_NORM,
+                       epi_arg=1e-6, dynamic=None if window else vs[:, C:].view(T, HKV, K), **conv)
+        pool.store_kv(k, v, out_loc, layer)
+        bias = decode_bias(rel, rel_proj, indptr, E if window else None, **({} if R == 1 else dict(qo_indptr=meta["cu_q"], max_q_len=R)))
+        want = [q, bias, sinks] + [t.clone() for t in tracked]
+
+        for t, b in zip(tracked, before):
+            t.copy_(b)
+        got = attention_prologue(
+            qs, ks, vs, q_scale, rel_scale, rel_proj, k_conv, v_conv, positions, k_rows, v_rows, row_map, indices, indptr,
+            prefix_lens, out_loc, k_cache, v_cache, swa_map=swa_map, kv_format=fmt, k_scale=pool.k_scale(layer),
+            v_scale=pool.v_scale(layer), rel_off=rel_off, sink_off=sink_off, conv_scale=scale, v_eps=1e-6, dynamic=not window,
+            max_q_len=R, sliding_window=E if window else None, **meta, **args,
+        )
+        for name, a, b in zip(["q", "bias", "sinks", "conv rows", "full kv", "swa kv", "scales", "scales"], list(got) + tracked, want):
+            assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)), name
+        return new
+
+    starts = prefixes
+    new = step(starts)
+    used += B * R
+    # the rollback keeps n of each request's R rows; the next step reads from the middle of this block
+    accepted = [(b % R) + 1 if R > 1 else 1 for b in range(B)]
+    for b, n in enumerate(accepted):
+        rejected = new[b][n:]
+        pool.free_window(2, rejected)
+        pool.free_swa(rejected)
+    step([s + n for s, n in zip(starts, accepted)])

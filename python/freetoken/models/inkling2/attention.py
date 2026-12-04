@@ -7,7 +7,8 @@ import torch
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import get_global_ctx
 from freetoken.kernel.triton.bf16_linear import bf16_linear, bf16_qkv_linear
-from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, decode_bias, extend_attention, q_prep, short_conv
+from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, extend_attention, q_prep, short_conv
+from freetoken.kernel.triton.inkling2_prologue import attention_prologue
 from freetoken.layers import BaseOP, LinearReplicated
 from freetoken.utils import nvtx_annotate
 
@@ -85,20 +86,32 @@ class Inkling2Attention(BaseOP):
 
         qkv = bf16_qkv_linear(xq, xk, xv, self.qkv_proj.weight, 0, self.v_start, self.q_start)
         ks, vs, qs = qkv[:, : self.v_start], qkv[:, self.v_start : self.q_start], qkv[:, self.q_start :]
-        q, rel, sinks = q_prep(
-            qs, self.q_scale, self.rel_scale, batch.positions, rel_off=self._rel_off, sink_off=self._sink_off,
-            q_clip=self.args.qk_clip, rel_clip=self.args.rel_clip, log_scaling=self._log_scaling,
-        )
-        k_dyn = None if self.is_swa else ks[:, kv:].view(T, Hkv, self.taps)
-        v_dyn = None if self.is_swa else vs[:, kv:].view(T, Hkv, self.taps)
-        k = self._conv(ks[:, :kv], self.k_conv, k_dyn, state, visit, "k", EPI_L2_CLIP, self.args.qk_clip)
-        v = self._conv(vs[:, :kv], self.v_conv, v_dyn, state, visit, "v", EPI_RMS_NORM, self.args.rms_norm_eps)
-
         kvcache = ctx.kv_cache
-        kvcache.store_kv(k, v, batch.out_loc, visit)
         k_cache = kvcache.k_cache(visit).view(-1, Hkv, D)
         v_cache = kvcache.v_cache(visit).view(-1, Hkv, D)
         quant = dict(kv_format=kvcache.kv_format, k_scale=kvcache.k_scale(visit), v_scale=kvcache.v_scale(visit))
+        if batch.is_prefill:
+            q, rel, sinks = q_prep(
+                qs, self.q_scale, self.rel_scale, batch.positions, rel_off=self._rel_off, sink_off=self._sink_off,
+                q_clip=self.args.qk_clip, rel_clip=self.args.rel_clip, log_scaling=self._log_scaling,
+            )
+            k_dyn = None if self.is_swa else ks[:, kv:].view(T, Hkv, self.taps)
+            v_dyn = None if self.is_swa else vs[:, kv:].view(T, Hkv, self.taps)
+            k = self._conv(ks[:, :kv], self.k_conv, k_dyn, state, visit, "k", EPI_L2_CLIP, self.args.qk_clip)
+            v = self._conv(vs[:, :kv], self.v_conv, v_dyn, state, visit, "v", EPI_RMS_NORM, self.args.rms_norm_eps)
+            kvcache.store_kv(k, v, batch.out_loc, visit)
+        else:
+            k_rows, row_map = state.rows(visit, "k")
+            v_rows, _ = state.rows(visit, "v")
+            q, bias, sinks = attention_prologue(
+                qs, ks, vs, self.q_scale, self.rel_scale, self.rel_proj, self.k_conv, self.v_conv, batch.positions,
+                k_rows, v_rows, row_map, md.indices, md.indptr, md.prefix_lens, batch.out_loc, k_cache, v_cache,
+                decode=batch.is_decode, max_q_len=1 if batch.is_decode else md.max_q_len, sliding_window=self.sliding_window,
+                q_to_req=md.q_to_req, cu_q=md.cu_seqlens_q_gpu,
+                swa_map=kvcache.full_to_swa_index_mapping if self.is_swa else None, **quant,
+                rel_off=self._rel_off, sink_off=self._sink_off, conv_scale=self._conv_scale, q_clip=self.args.qk_clip,
+                rel_clip=self.args.rel_clip, v_eps=self.args.rms_norm_eps, log_scaling=self._log_scaling, dynamic=not self.is_swa,
+            )
         indices = md.swa_indices if self.is_swa and md.swa_indices is not None else md.indices
         gate = qs[:, self._gate_off : self._gate_off + self._qo]
         out = torch.empty((T, Hq * D), dtype=xq.dtype, device=xq.device)
@@ -117,7 +130,6 @@ class Inkling2Attention(BaseOP):
             # a verify step's k + 1 rows read their own keys back from the cache as decode steps would;
             # extend_attention would take them unquantized under an fp8 / int8 cache
             rows = {} if batch.is_decode else dict(qo_indptr=md.cu_seqlens_q_gpu, max_q_len=md.max_q_len)
-            bias = decode_bias(rel, self.rel_proj, md.indptr, self.sliding_window, **rows)
             decode_attention(
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
                 **quant, **rows,
