@@ -143,7 +143,7 @@ def test_extend_attention_batches_requests(window, kv_format, splits):
         torch.testing.assert_close(out[lo:hi].float(), want.float(), atol=2e-2, rtol=2e-2)
 
 
-def _wide_pairs():
+def wide_pairs():
     """[33, 600] pairs that make the 4-request decode batch at least as wide as a wave of 4-warp stage 1 CTAs per KV head, so every full-layer request takes one split."""
     props = torch.cuda.get_device_properties(DEV)
     return -(-props.multi_processor_count * (props.max_threads_per_multi_processor // 128) // HKV // 2)
@@ -158,7 +158,7 @@ def test_decode_attention_splits_match_the_reference(window, kv_format, wide, ro
     torch.manual_seed(1)
     lens = [1, 290, 1500, 4000]
     if wide:
-        lens += [33, 600] * _wide_pairs()
+        lens += [33, 600] * wide_pairs()
     q_lens = [min(rows, n) for n in lens]
     B, T = len(lens), sum(q_lens)
     slots, k_cache, v_cache, quant, k_rows, v_rows, _, _ = _paged(sum(lens), kv_format)

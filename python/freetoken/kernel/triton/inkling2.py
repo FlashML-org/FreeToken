@@ -472,7 +472,7 @@ def extend_attention(
 
 
 @triton.jit
-def _fp8_pairs(ptr, offsets, mask, D: tl.constexpr):
+def load_fp8_pairs(ptr, offsets, mask, D: tl.constexpr):
     """``[N, D]`` bf16 rows of E4M3 codes at ``ptr + offsets``, read and converted two codes at a time."""
     half = tl.arange(0, D // 2)
     pair = tl.load(ptr.to(tl.pointer_type(tl.uint16)) + tl.multiple_of(offsets // 2, D // 2)[:, None] + half[None, :], mask=mask[:, None], other=0)
@@ -482,7 +482,7 @@ def _fp8_pairs(ptr, offsets, mask, D: tl.constexpr):
 
 
 @triton.jit
-def _decode_row_span(kv_len, q_len, SLIDING_WINDOW: tl.constexpr, REL_EXTENT: tl.constexpr, MIN_BLOCK_KV: tl.constexpr):
+def decode_row_span(kv_len, q_len, SLIDING_WINDOW: tl.constexpr, REL_EXTENT: tl.constexpr, MIN_BLOCK_KV: tl.constexpr):
     """(first row's position, first key read, key at column 0 of the request's decode bias rows)."""
     # the rows are the request's newest q_len keys; the window of the first one bounds the keys read
     first = kv_len - q_len
@@ -548,7 +548,7 @@ def _decode_attention_stage1(
             return
     # the bias column hints below hold only when every tile starts on a MIN_BLOCK_KV boundary
     tl.static_assert(BLOCK_N % MIN_BLOCK_KV == 0)
-    first, lo, base = _decode_row_span(kv_len, q_len, SLIDING_WINDOW, REL_EXTENT, MIN_BLOCK_KV)
+    first, lo, base = decode_row_span(kv_len, q_len, SLIDING_WINDOW, REL_EXTENT, MIN_BLOCK_KV)
     if SLIDING_WINDOW > 0:
         n_tiles = tl.cdiv(kv_len - lo, BLOCK_N)
         n_split = tl.maximum(tl.minimum(max_kv_splits, n_tiles), 1)
@@ -604,7 +604,7 @@ def _decode_attention_stage1(
         mask_n = k_pos < s_hi
         slots = tl.load(kv_indices_ptr + kv_start + k_pos, mask=mask_n, other=0).to(tl.int64)
         if KV_FMT == "fp8_per_token_head" and e4m3_native_cx():
-            k = _fp8_pairs(k_ptr, slots * stride_ks + kv_head * stride_kh, mask_n, D).T
+            k = load_fp8_pairs(k_ptr, slots * stride_ks + kv_head * stride_kh, mask_n, D).T
         else:
             k = kv_tile(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh + offs_d[:, None], mask_n[None, :], KV_FMT)
         s = tl.dot(q, k)
@@ -635,7 +635,7 @@ def _decode_attention_stage1(
         alpha = tl.math.exp2(m_i - m_safe)
         p = tl.math.exp2(s - m_safe[:, None])
         if KV_FMT == "fp8_per_token_head" and e4m3_native_cx():
-            v = _fp8_pairs(v_ptr, slots * stride_vs + kv_head * stride_vh, mask_n, D)
+            v = load_fp8_pairs(v_ptr, slots * stride_vs + kv_head * stride_vh, mask_n, D)
         else:
             v = kv_tile(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh + offs_d[None, :], mask_n[:, None], KV_FMT)
         if KV_FMT == "none":
@@ -693,10 +693,10 @@ def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-_STAGE1_CTAS: dict = {}
+STAGE1_CTAS_PER_SM: dict = {}
 
 
-def _ctas_per_sm(kernel, device_index: int) -> int:
+def resident_ctas_per_sm(kernel, device_index: int) -> int:
     """CTAs of a launched kernel one SM holds, from its registers, shared memory and warps."""
     props = torch.cuda.get_device_properties(device_index)
     regs = getattr(props, "regs_per_multiprocessor", 0)
@@ -712,7 +712,7 @@ def _ctas_per_sm(kernel, device_index: int) -> int:
     return max(1, min(by_regs, by_smem, by_threads))
 
 
-def _decode_splits(B: int, Hkv: int, span: int | None, ctas_per_sm: int, device_index: int) -> tuple[int, int]:
+def decode_splits(B: int, Hkv: int, span: int | None, ctas_per_sm: int, device_index: int) -> tuple[int, int]:
     """(grid splits per request and KV head, split budget per KV head), so the busy stage 1 CTAs fit in one wave of the GPU."""
     slots = ctas_per_sm * _num_sms(device_index)
     if span:
@@ -731,7 +731,7 @@ def decode_bias_width(rel_extent: int, max_q_len: int) -> int:
 
 
 @triton.jit
-def _decode_bias_kernel(
+def decode_bias_kernel(
     rel_ptr,
     proj_ptr,
     out_ptr,
@@ -764,7 +764,7 @@ def _decode_bias_kernel(
         if r >= q_len:
             return
         t = q_start + r
-    first, _, base = _decode_row_span(kv_len, q_len, SLIDING_WINDOW, REL_EXTENT, MIN_BLOCK_KV)
+    first, _, base = decode_row_span(kv_len, q_len, SLIDING_WINDOW, REL_EXTENT, MIN_BLOCK_KV)
     dist = first + r - base - c
     h = tl.arange(0, H_PAD)
     k = tl.arange(0, DREL)
@@ -794,7 +794,7 @@ def decode_bias(
     multi = qo_indptr is not None and max_q_len > 1
     B = T if qo_indptr is None else qo_indptr.numel() - 1
     block_c = 128
-    _decode_bias_kernel[(B, max_q_len, triton.cdiv(width, block_c))](
+    decode_bias_kernel[(B, max_q_len, triton.cdiv(width, block_c))](
         rel, rel_proj, out, kv_indptr, qo_indptr if multi else kv_indptr,
         rel.stride(0), rel.stride(1), out.stride(0), out.stride(1),
         HQ=Hq, H_PAD=max(16, triton.next_power_of_2(Hq)), DREL=drel, BLOCK_C=block_c, WIDTH=width,
@@ -857,12 +857,12 @@ def decode_attention(
 
     # the first launch of a kernel variant splits for 2 CTAs per SM; its compiled resources then set the rest
     key = (q.device.index, q.dtype, k_cache.dtype, bias.dtype, *sorted(consts.items()))
-    splits, budget = _decode_splits(B, Hkv, span, _STAGE1_CTAS.get(key, 2), q.device.index)
+    splits, budget = decode_splits(B, Hkv, span, STAGE1_CTAS_PER_SM.get(key, 2), q.device.index)
     part_acc = torch.empty((T * Hq * splits, D), dtype=torch.float32, device=q.device)
     part_ml = torch.empty((T * Hq * splits, 2), dtype=torch.float32, device=q.device)
     kernel = _decode_attention_stage1[(B, Hkv, splits)](*args(part_acc, part_ml, splits, budget), **consts)
-    if key not in _STAGE1_CTAS:
-        _STAGE1_CTAS[key] = _ctas_per_sm(kernel, q.device.index)
+    if key not in STAGE1_CTAS_PER_SM:
+        STAGE1_CTAS_PER_SM[key] = resident_ctas_per_sm(kernel, q.device.index)
     tile = triton.next_power_of_2(splits)
     block_dv = max(32, min(D, _DECODE_STAGE2_ELEMS // tile))
     _decode_attention_stage2[(T, Hq, triton.cdiv(D, block_dv))](
@@ -1325,6 +1325,8 @@ __all__ = [
     "attn_res",
     "decode_attention",
     "decode_bias",
+    "decode_bias_width",
+    "decode_row_span",
     "extend_attention",
     "gate_combine",
     "gate_inputs",
