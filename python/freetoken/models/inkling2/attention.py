@@ -6,8 +6,9 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import get_global_ctx
+from freetoken.kernel.triton.bf16_linear import bf16_linear, bf16_qkv_linear
 from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, decode_bias, extend_attention, q_prep, short_conv
-from freetoken.layers import BaseOP, LinearColParallelMerged, LinearReplicated
+from freetoken.layers import BaseOP, LinearReplicated
 from freetoken.utils import nvtx_annotate
 
 if TYPE_CHECKING:
@@ -27,9 +28,8 @@ class Inkling2Attention(BaseOP):
         bias[t, h, d] = l2clip(Wr xq * rel_scale)[t, h] @ rel_proj[:, d]   for d < rel_extent
         o = Wo(sigmoid(Wg xq) * softmax([q.k * scale + bias, sink(xq)]) v)
 
-    The sink is one extra logit per (row, head) with no value. ``q_side`` fuses the four
-    projections of the query input, ``k_side`` / ``v_side`` the key / value projection with,
-    on global layers, the projection of its per-token convolution taps.
+    The sink is one extra logit per (row, head) with no value.
+    ``qkv_proj`` stacks the key and value projections, each with, on global layers, the projection of its per-token convolution taps, then the four projections of the query input.
     """
 
     def __init__(self, args: Inkling2Args, layer_id: int, *, prefix: str):
@@ -49,10 +49,11 @@ class Inkling2Attention(BaseOP):
         self._rel_off = qo
         self._gate_off = qo + self.num_heads * self.d_rel
         self._sink_off = self._gate_off + qo
-        self.q_side = LinearColParallelMerged(H, [qo, self.num_heads * self.d_rel, qo, self.num_heads], has_bias=False, prefix=f"{prefix}.q_side")
-        dyn = [] if self.is_swa else [self.num_kv_heads * self.taps]
-        self.k_side = LinearColParallelMerged(H, [kv, *dyn], has_bias=False, prefix=f"{prefix}.k_side")
-        self.v_side = LinearColParallelMerged(H, [kv, *dyn], has_bias=False, prefix=f"{prefix}.v_side")
+        kv_band = kv + (0 if self.is_swa else self.num_kv_heads * self.taps)
+        self.v_start, self.q_start = kv_band, 2 * kv_band
+        # NOTE: weight.py stacks the rows in this order; k / v bands at multiples of 32 let bf16_qkv_linear take one launch
+        sizes = [kv_band, kv_band, qo, self.num_heads * self.d_rel, qo, self.num_heads]
+        self.qkv_proj = LinearReplicated(H, sum(sizes), has_bias=False, output_sizes=sizes, prefix=f"{prefix}.qkv_proj")
         self.o_proj = LinearReplicated(qo, H, has_bias=False, prefix=f"{prefix}.o_proj")
         # [channels, taps] fp32 indexed by backward lag (lag 0 = the current row)
         self.k_conv = torch.empty(kv, self.taps, dtype=torch.float32)
@@ -82,9 +83,8 @@ class Inkling2Attention(BaseOP):
         T = xq.shape[0]
         Hq, Hkv, D, kv = self.num_heads, self.num_kv_heads, self.head_dim, self._kv
 
-        qs = self.q_side.forward(xq)
-        ks = self.k_side.forward(xk)
-        vs = self.v_side.forward(xv)
+        qkv = bf16_qkv_linear(xq, xk, xv, self.qkv_proj.weight, 0, self.v_start, self.q_start)
+        ks, vs, qs = qkv[:, : self.v_start], qkv[:, self.v_start : self.q_start], qkv[:, self.q_start :]
         q, rel, sinks = q_prep(
             qs, self.q_scale, self.rel_scale, batch.positions, rel_off=self._rel_off, sink_off=self._sink_off,
             q_clip=self.args.qk_clip, rel_clip=self.args.rel_clip, log_scaling=self._log_scaling,
@@ -122,7 +122,7 @@ class Inkling2Attention(BaseOP):
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
                 **quant, **rows,
             )
-        return self.o_proj.forward(out)
+        return bf16_linear(out, self.o_proj.weight)
 
 
 __all__ = ["Inkling2Attention"]

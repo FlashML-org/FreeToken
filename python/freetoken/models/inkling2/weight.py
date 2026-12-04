@@ -110,12 +110,10 @@ def _layer_tensor(layer: int, leaf: str, name: str, get, args: Inkling2Args) -> 
     if leaf.startswith("mlp.experts."):
         return
     if leaf == "attn.wq_du.weight":
-        parts = [get(base + f"attn.{n}.weight") for n in ("wq_du", "wr_du", "gate_attn", "attn_sink_proj")]
-        yield p + "self_attn.q_side.weight", torch.cat(parts, dim=0)
-    elif leaf in ("attn.wk_dv.weight", "attn.wv_dv.weight"):
-        kind = leaf[len("attn.w")]
-        parts = [get(name)] + ([] if swa else [get(base + f"attn.{kind}_sconv.weight_proj")])
-        yield p + f"self_attn.{kind}_side.weight", torch.cat(parts, dim=0)
+        # the row order of Inkling2Attention.qkv_proj: [k (+ k taps) | v (+ v taps) | q | rel | gate | sink]
+        k_taps, v_taps = ([], []) if swa else (["k_sconv.weight_proj"], ["v_sconv.weight_proj"])
+        leaves = ["wk_dv.weight", *k_taps, "wv_dv.weight", *v_taps, "wq_du.weight", "wr_du.weight", "gate_attn.weight", "attn_sink_proj.weight"]
+        yield p + "self_attn.qkv_proj.weight", torch.cat([get(base + "attn." + n) for n in leaves], dim=0)
     elif leaf in ("attn.k_sconv.weight", "attn.v_sconv.weight"):
         yield p + f"self_attn.{leaf[5]}_conv", _lag_taps(get(name))
     elif leaf in ("attn.k_sconv.static_w", "attn.v_sconv.static_w"):
@@ -129,7 +127,7 @@ def _layer_tensor(layer: int, leaf: str, name: str, get, args: Inkling2Args) -> 
         yield p + "self_attn.rel_scale", get(name)
     elif leaf == "attn.rel_logits_proj.proj":
         yield p + "self_attn.rel_proj", get(name)
-    elif leaf in ("attn.wr_du.weight", "attn.gate_attn.weight", "attn.attn_sink_proj.weight",
+    elif leaf in ("attn.wk_dv.weight", "attn.wv_dv.weight", "attn.wr_du.weight", "attn.gate_attn.weight", "attn.attn_sink_proj.weight",
                   "attn.k_sconv.weight_proj", "attn.v_sconv.weight_proj"):
         return  # fused above
     elif leaf == "attn_norm.weight":
