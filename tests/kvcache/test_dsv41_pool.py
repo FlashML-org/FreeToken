@@ -185,6 +185,86 @@ def test_swa_duck_type_alloc_free_and_dummy():
     assert pool.k_cache(3) is pool.window_pool[3] and pool.num_layers == 10 and pool.unit_bytes()[0] > 0
 
 
+@pytest.mark.parametrize("max_running_req", [1, 4])
+def test_moe_cache_auto_seats_one_prefill_chunk_in_the_window_pool(max_running_req):
+    # red when the pool's chunk cap, the window sizing or the activation bound changes and the auto plan's chunk
+    # no longer reaches the target, or outgrows the headroom the plan leaves for its activations
+    from types import SimpleNamespace
+
+    from freetoken.engine.cache_budget import resolve_moe_cache_auto
+    from freetoken.engine.engine import Engine
+    from freetoken.kvcache.dsv4.v41_cost_model import (
+        AUTO_PREFILL_CHUNK_TOKENS,
+        PREFILL_BYTES_PER_TOKEN,
+        PREFILL_HEADROOM_OVERHEAD,
+        _dsv41_pool_sizes,
+    )
+
+    MiB, GiB = 1 << 20, 1 << 30
+    num_experts, num_moe_layers = 16, 16
+    banks = SimpleNamespace(sources={"w": [torch.zeros(num_experts, MiB, dtype=torch.uint8)] * num_moe_layers})
+
+    def config(**over):
+        fields = dict(
+            page_size=P, max_running_req=max_running_req, max_seq_len=65536, max_forward_len=8192,
+            cache_type="swa_radix", swa_full_tokens_ratio=0.2, swa_num_pages_override=None, num_page_override=None,
+            kv_reserve_tokens=8192, memory_ratio=0.9, moe_prefill_overlap=True,
+            model_config=SimpleNamespace(
+                dsv41_args=_args(), num_experts=num_experts, num_moe_layers=num_moe_layers,
+                linear_attention_group=lambda: None,
+            ),
+        )
+        return SimpleNamespace(**{**fields, **over})
+
+    # `budget` bytes for the caches out of `free`; weights take the rest of memory_ratio x free
+    def plan(cfg, budget, free=24 * GiB):
+        engine = Engine.__new__(Engine)
+        engine._baseline_free, engine._pool_cls = free, DSV41PagedKVCache
+        engine._weights_bytes = int(cfg.memory_ratio * free) - budget
+        return engine._resolve_auto_moe_cache_size(cfg, banks)
+
+    def today(cfg, budget, free=24 * GiB, reserve=8192):
+        per_page, fixed, _, min_reserve = DSV41PagedKVCache.kv_cost(cfg)
+        return resolve_moe_cache_auto(
+            baseline_free=free, weights_bytes=int(cfg.memory_ratio * free) - budget, memory_ratio=cfg.memory_ratio,
+            cache_per_page=per_page, fixed_cache_size=fixed, per_expert_bytes=MiB, num_experts=num_experts,
+            total_experts=num_experts * num_moe_layers, prefill_overlap=True,
+            kv_reserve_tokens=max(reserve, min_reserve), page_size=P,
+        )
+
+    def chunk_tokens(cfg, pages):
+        pool = DSV41PagedKVCache(_dsv41_pool_sizes(cfg, pages + 1), cfg.model_config.dsv41_args, DEVICE)
+        pool._init_paged_state(max_running_req, True)
+        return pool.prefill_chunk_budget
+
+    cfg = config()
+    # experts take all but the reserve: the target costs a few slots and lifts the chunk to the target size
+    slots, pages, overlap = plan(cfg, 200 * MiB)
+    base_slots, base_pages, _ = today(cfg, 200 * MiB)
+    assert overlap and slots < base_slots
+    assert chunk_tokens(cfg, base_pages) < AUTO_PREFILL_CHUNK_TOKENS <= chunk_tokens(cfg, pages)
+
+    # less headroom (a smaller card, a higher --memory-ratio) seats a chunk whose activations still fit it
+    for c in (config(), config(memory_ratio=0.95)):
+        for free in (16 * GiB, 24 * GiB):
+            fit = int((1 - c.memory_ratio) * free) - PREFILL_HEADROOM_OVERHEAD
+            chunk = chunk_tokens(c, plan(c, 200 * MiB, free)[1])
+            assert chunk_tokens(c, today(c, 200 * MiB, free)[1]) <= chunk and chunk * PREFILL_BYTES_PER_TOKEN <= fit
+
+    # a budget that pays for the expert floor but not the target keeps today's plan
+    per_page, fixed, _, min_reserve = DSV41PagedKVCache.kv_cost(cfg)
+    target = DSV41PagedKVCache.auto_kv_tokens(cfg, int(0.1 * 24 * GiB))
+    tight = fixed + 2 * num_experts * MiB + (-(-max(8192, min_reserve) // P) + target // P) // 2 * per_page
+    assert plan(cfg, tight) == today(cfg, tight)
+
+    # an explicit reserve, page count or window size is the user's
+    assert plan(config(kv_reserve_tokens=16384), 200 * MiB) == today(cfg, 200 * MiB, reserve=16384)
+    assert plan(config(num_page_override=64), 200 * MiB) == today(cfg, 200 * MiB)
+    assert DSV41PagedKVCache.auto_kv_tokens(config(swa_num_pages_override=40), 2 * GiB) == 0
+    # headroom for no more than the floor window's chunk adds no KV
+    assert DSV41PagedKVCache.auto_kv_tokens(cfg, 800 * MiB) == 0 < DSV41PagedKVCache.auto_kv_tokens(cfg, 900 * MiB)
+
+
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="packed writes run through triton")
 def test_packed_writes_round_trip_on_cuda():
     from kernels.test_dsv41_pack import reference_roundtrip  # tests/ is on sys.path under pytest

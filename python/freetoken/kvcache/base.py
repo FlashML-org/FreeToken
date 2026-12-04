@@ -111,6 +111,12 @@ class BaseKVCachePool(ABC):
         # rebuild rejects num_pages <= 0, so the floor is one page's worth of tokens.
         return int(config.page_size)
 
+    @classmethod
+    def auto_kv_tokens(cls, config, headroom_bytes: int) -> int:
+        """KV tokens --moe-cache-auto holds ahead of the expert slots when the budget pays for them (0: none);
+        ``headroom_bytes`` is the memory the plan leaves outside the caches."""
+        return 0
+
     def validate_rebuild(
         self, config, *, num_pages: int | None, target_moe: int, per_expert_bytes: int,
         baseline_free: int, weights_bytes: int, current_num_pages: int,
