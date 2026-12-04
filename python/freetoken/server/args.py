@@ -997,7 +997,7 @@ def parse_args(
         default=ServerArgs.speculative_algorithm,
         help=(
             "Speculative decoding with this draft method (mtp: the checkpoint's own MTP layers; dflash: a DFlash 2 draft "
-            "checkpoint from --speculative-draft-model-path). Off by default."
+            "checkpoint from --speculative-draft-model-path; dspark: the checkpoint's own DSpark draft). Off by default."
         ),
     )
 
