@@ -370,19 +370,23 @@ def test_triton_swigluoai_matches_dequant_reference():
 
 
 @cuda
-@pytest.mark.skipif(not torch.cuda.is_available() or torch.cuda.get_device_capability() != (12, 0), reason="needs sm_120")
+@pytest.mark.skipif(
+    not torch.cuda.is_available() or torch.cuda.get_device_capability() not in ((12, 0), (8, 9)),
+    reason="needs sm_89 or sm_120",
+)
 @pytest.mark.parametrize("hidden_size,inter", [(256, 128), (384, 192)])
 @pytest.mark.parametrize("block_m", [64, 128])
-def test_triton_prefill_routes_to_gluon_on_sm120(monkeypatch, hidden_size, inter, block_m):
-    """Both prefill GEMMs go to the Gluon kernel and match the Triton kernel: persistent (BLOCK_SIZE_M 64) and not (128), 256- and 128-row tiles, K % 256 == 0 and not."""
+def test_triton_prefill_routes_to_gluon(monkeypatch, hidden_size, inter, block_m):
+    """Both prefill GEMMs go to the Gluon kernel and match the Triton kernel across BLOCK_SIZE_M 64 / 128 and K % 256 == 0 or not."""
     import freetoken.moe.fused_nvfp4 as fused_nvfp4
     from freetoken.kernel import gluon, nvfp4_moe
 
     if not gluon.available():
         pytest.skip(f"Gluon is off or needs Triton {'.'.join(map(str, gluon.TRITON_VERSION))}")
-    from freetoken.kernel.gluon.nvfp4.moe import sm120
+    gluon_mod = nvfp4_moe._gluon_prefill(0)
+    assert gluon_mod is not None
 
-    # the GPU class picks BLOCK_SIZE_M from tokens per expert; pin it so every sm_120 class runs both kernel modes
+    # the GPU class picks BLOCK_SIZE_M from tokens per expert; pin it so every GPU class runs both kernel modes
     config = nvfp4_moe.prefill_config
     monkeypatch.setattr(nvfp4_moe, "prefill_config", lambda *args: {**config(*args), "BLOCK_SIZE_M": block_m})
 
@@ -401,13 +405,13 @@ def test_triton_prefill_routes_to_gluon_on_sm120(monkeypatch, hidden_size, inter
     topk_weights = torch.rand(M, TOPK, device=device, generator=g)
 
     calls = []
-    gluon_gemm = sm120.prefill_gemm
+    gluon_gemm = gluon_mod.prefill_gemm
 
     def counted(*args):
         calls.append(args)
         return gluon_gemm(*args)
 
-    monkeypatch.setattr(sm120, "prefill_gemm", counted)
+    monkeypatch.setattr(gluon_mod, "prefill_gemm", counted)
     out = fused_nvfp4.fused_experts_nvfp4(hidden.clone(), *banks, topk_weights, topk_ids, E)
     assert len(calls) == 2
     monkeypatch.setattr(nvfp4_moe, "_gluon_prefill", lambda device_index: None)

@@ -245,11 +245,16 @@ def _gluon_prefill(device_index: int):
     """The Gluon module whose prefill GEMM replaces the Triton kernel on this GPU, or None."""
     from freetoken.kernel import gluon
 
-    if torch.cuda.get_device_capability(device_index) != (12, 0) or not gluon.available():
+    cc = torch.cuda.get_device_capability(device_index)
+    if cc not in ((12, 0), (8, 9)) or not gluon.available():
         return None
-    from freetoken.kernel.gluon.nvfp4.moe import sm120
+    if cc == (12, 0):
+        from freetoken.kernel.gluon.nvfp4.moe import sm120
 
-    return sm120
+        return sm120
+    from freetoken.kernel.gluon.nvfp4.moe import sm89
+
+    return sm89
 
 
 @functools.lru_cache(maxsize=None)
@@ -272,7 +277,7 @@ def _prefill_tuning(device_index: int) -> _PrefillTuning:
 @functools.lru_cache(maxsize=None)
 def _prefill_block_m_steps(device_index: int) -> Tuple[float, float, float]:
     steps = _prefill_tuning(device_index).steps
-    if _gluon_prefill(device_index) is not None:
+    if _gluon_prefill(device_index) is not None and torch.cuda.get_device_capability(device_index) == (12, 0):
         rho = _device_rho(device_index)
         steps = next((s for min_rho, s in _PREFILL_BLOCK_M_STEPS_GLUON if rho >= min_rho), steps)
     return steps
@@ -336,9 +341,13 @@ def prefill_gemm(
 ) -> None:
     gluon = _gluon_prefill(a.device.index)
     if gluon is not None and cfg["BLOCK_SIZE_M"] >= 64 and gluon.supports(a, packed, scale, c):
+        gcfg = (
+            gluon.prefill_config(packed.shape[1], packed.shape[2] * 2, cfg["BLOCK_SIZE_M"], mul_routed_weight)
+            if hasattr(gluon, "prefill_config")
+            else _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight)
+        )
         gluon.prefill_gemm(a, packed, scale, glob, c, topk_weights_flat, sorted_ids, expert_ids, num_tokens_post_padded,
-                           num_valid_tokens, kernel_top_k, mul_routed_weight,
-                           _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight))
+                           num_valid_tokens, kernel_top_k, mul_routed_weight, gcfg)
         return
     N = packed.shape[1]
     K = packed.shape[2] * 2
