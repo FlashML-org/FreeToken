@@ -357,6 +357,10 @@ def _ensure_experts_hybrid_kernel(
     a_mask = off_a < num_active
     e_vec = tl.load(expert_ids_ptr + off_a, mask=a_mask, other=0)
     is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) > 0
+    # FIXME: Remove once Triton 3.8 is unsupported. Its AMD backend folds histogram counts > 0 to false.
+    # https://github.com/triton-lang/triton/pull/11246
+    if torch.version.hip is not None and tl.constexpr(triton.__version__).startswith("3.8."):
+        is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) != 0
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)
     is_missing = is_active & (slot == -1) & e_mask
