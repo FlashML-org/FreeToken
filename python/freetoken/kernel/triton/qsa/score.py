@@ -11,6 +11,16 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
+
+
+@triton.jit
+def _e4m3_to_bf16(codes):
+    if e4m3_native_cx():
+        return codes.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+    else:
+        return e4m3_u8_to_f32(codes).to(tl.bfloat16)
+
 
 @triton.jit
 def _qsa_mqa_paged_kernel(
@@ -46,6 +56,7 @@ def _qsa_mqa_paged_kernel(
     STAGES: tl.constexpr,
     MAX_N: tl.constexpr,
     COMPRESS_RATIO: tl.constexpr,
+    FP8: tl.constexpr,
 ) -> None:
     row = tl.program_id(0)
     dims = tl.arange(0, BLOCK_D)
@@ -78,8 +89,11 @@ def _qsa_mqa_paged_kernel(
         + heads[None, :] * stride_q_head
         + dims[:, None] * stride_q_dim,
         mask=(heads[None, :] < NUM_HEADS) & (dims[:, None] < HEAD_DIM),
-        other=0.0,
+        other=0,
     )
+    if FP8:
+        # e4m3 products are exact in fp32, so the bf16 dot gives the fp8 x fp8 scores on every GPU
+        query = _e4m3_to_bf16(query)
     column_offsets = tl.arange(0, BLOCK_N)
     for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
         columns = tile * BLOCK_N + column_offsets
@@ -102,9 +116,11 @@ def _qsa_mqa_paged_kernel(
             + page_offset[:, None] * stride_cache_token
             + dims[None, :] * stride_cache_dim,
             mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0.0,
+            other=0,
             eviction_policy="evict_first",
         )
+        if FP8:
+            keys = _e4m3_to_bf16(keys)
         scores = tl.dot(keys, query, out_dtype=tl.float32)
         scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
         score = tl.sum(scores, axis=1) / score_divisor
@@ -133,7 +149,7 @@ def qsa_mqa_paged(
         raise ValueError("QSA query must be [rows, heads, head_dim]")
     if k_cache.ndim != 4 or k_cache.shape[2] != 1:
         raise ValueError("QSA cache must be [pages, page_size, 1, head_dim]")
-    if k_cache.shape[3] != q.shape[2]:
+    if k_cache.shape[3] != q.shape[2] or k_cache.dtype != q.dtype:
         raise ValueError("QSA query and cache dimensions must match")
     if token_to_req.shape != (q.shape[0],) or query_positions.shape != (q.shape[0],):
         raise ValueError("QSA request mapping and positions must match query rows")
@@ -183,6 +199,7 @@ def qsa_mqa_paged(
         STAGES=2,
         MAX_N=MAX_N,
         COMPRESS_RATIO=compress_ratio,
+        FP8=k_cache.dtype == torch.uint8,
         num_warps=2,
     )
     return logits, visible_blocks

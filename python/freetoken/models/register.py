@@ -378,6 +378,16 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
     ),
+    # Qwen4-35B-A3B (model_type qwen4_moe): the Qwen3.8-Flash-Next architecture at other sizes, with the same tensor names
+    "Qwen4MoeForConditionalGeneration": ModelSpec(
+        "freetoken.models.qwen4_exp",
+        "Qwen4ExpForConditionalGeneration",
+        checkpoint_roots=_QWEN_VL_ROOTS,
+        mm_processor=_QWEN_VL_PROCESSOR,
+        encoders=_QWEN_VL_ENCODERS,
+        packed_modules_mapping=_QWEN4_EXP_PACKED,
+        spec_drafts=_QWEN4_EXP_DRAFTS,
+    ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
         "freetoken.models.qwen4_exp",
@@ -555,6 +565,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         checkpoint_roots=(("model", "model.llm"),),
         mm_processor="freetoken.mm.processors.inkling2:Inkling2MMProcessor",
         encoders=(EncoderSpec("vision", "vision_config", ("image",)),),
+        spec_drafts=(("dspark", "freetoken.models.inkling2.dspark:Inkling2DSparkDraft"),),
     ),
     # llama.cpp glm5-next GGUF (unsloth GLM-5.3-Flash-GGUF): the same model classes
     # with every tensor in its packed ggml type; a glm5v mmproj adds the vision tower
@@ -575,8 +586,6 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
 
 
 def get_model_spec(model_architecture: str) -> ModelSpec:
-    if model_architecture == "Qwen4MoeForConditionalGeneration":
-        model_architecture = "Qwen4ExpForConditionalGeneration"
     try:
         return _MODEL_REGISTRY[model_architecture]
     except KeyError as exc:

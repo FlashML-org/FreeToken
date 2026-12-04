@@ -35,6 +35,7 @@ from freetoken.kernel.triton.e4m3_compat import (
     f32_to_e4m3,
     round_e4m3,
 )
+from freetoken.kernel.triton.fp4_codec import round_fp4
 
 FP8 = torch.float8_e4m3fn
 _TL_DTYPE = {torch.bfloat16: tl.bfloat16, torch.float16: tl.float16, torch.float32: tl.float32}
@@ -131,7 +132,7 @@ def _act_quant_inplace_kernel(
     s = tl.exp2(e.to(tl.float32))
     q = tl.clamp(x / s[:, None], FP8_MIN, FP8_MAX)
     if FP4:
-        q = _round_fp4(q)
+        q = round_fp4(q)
     elif e4m3_native_cx():
         q = f32_to_e4m3(q).to(tl.float32)
     else:
@@ -139,28 +140,6 @@ def _act_quant_inplace_kernel(
     optrs = o_ptr + offs_m[:, None] * stride_om + offs_k[None, :] * stride_on
     y = (q * s[:, None]).to(optrs.dtype.element_ty)
     tl.store(optrs, y, mask=m_mask[:, None])
-
-
-@triton.jit
-def _round_fp4(x):
-    """Round to nearest float4_e2m1fn value in {0,.5,1,1.5,2,3,4,6} (signed), in FP32.
-
-    Matches the hardware ``float4_e2m1fn`` cast: round-to-nearest, ties-to-even on the
-    grid magnitudes. Even-magnitude grid points are {0, 1.0, 2.0, 4.0} (even mantissa
-    bit), so the odd-magnitude midpoints (0.75, 1.75, 3.5) round UP to the even neighbor
-    while the even-magnitude midpoints (0.25, 1.25, 2.5, 5.0) round toward the even one.
-    Verified against the tilelang reference fp4 cast (probe: 0.75->1, 1.75->2, 3.5->4)."""
-    sign = tl.where(x < 0, -1.0, 1.0)
-    a = tl.abs(x)
-    r = tl.where(
-        a <= 0.25, 0.0,          # 0.25 tie -> 0.0 (even)
-        tl.where(a < 0.75, 0.5,  # 0.75 tie -> 1.0 (even)
-        tl.where(a <= 1.25, 1.0, # 1.25 tie -> 1.0 (even)
-        tl.where(a < 1.75, 1.5,  # 1.75 tie -> 2.0 (even)
-        tl.where(a <= 2.5, 2.0,  # 2.5 tie -> 2.0 (even)
-        tl.where(a < 3.5, 3.0,   # 3.5 tie -> 4.0 (even)
-        tl.where(a <= 5.0, 4.0, 6.0)))))))
-    return sign * r
 
 
 def act_quant_fp8_inplace(x: torch.Tensor, block: int = 64) -> torch.Tensor:

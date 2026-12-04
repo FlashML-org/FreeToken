@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import get_global_ctx
-from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, extend_attention, q_prep, short_conv
+from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, decode_bias, extend_attention, q_prep, short_conv
 from freetoken.layers import BaseOP, LinearColParallelMerged, LinearReplicated
 from freetoken.utils import nvtx_annotate
 
@@ -102,8 +102,8 @@ class Inkling2Attention(BaseOP):
         indices = md.swa_indices if self.is_swa and md.swa_indices is not None else md.indices
         gate = qs[:, self._gate_off : self._gate_off + self._qo]
         out = torch.empty((T, Hq * D), dtype=xq.dtype, device=xq.device)
-        rel = rel.view(T * Hq, self.d_rel)
         if batch.is_prefill:
+            rel = rel.view(T * Hq, self.d_rel)
             for lo in range(0, T, _BIAS_ROWS):
                 hi = min(T, lo + _BIAS_ROWS)
                 bias = torch.matmul(rel[lo * Hq : hi * Hq], self.rel_proj).view(hi - lo, Hq, self.rel_extent)
@@ -114,10 +114,10 @@ class Inkling2Attention(BaseOP):
                 )
                 del bias  # else the next table is built while this one is still live
         else:
-            bias = torch.matmul(rel, self.rel_proj).view(T, Hq, self.rel_extent)
             # a verify step's k + 1 rows read their own keys back from the cache as decode steps would;
             # extend_attention would take them unquantized under an fp8 / int8 cache
             rows = {} if batch.is_decode else dict(qo_indptr=md.cu_seqlens_q_gpu, max_q_len=md.max_q_len)
+            bias = decode_bias(rel, self.rel_proj, md.indptr, self.sliding_window, **rows)
             decode_attention(
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
                 **quant, **rows,

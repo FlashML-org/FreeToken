@@ -243,7 +243,7 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if "qwen4" in (config_marker or marker) or "qwen3.8-flash" in marker:
             return "qwen3_coder"
         if (
             "qwen3_5" in marker
@@ -279,7 +279,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if "qwen4" in (config_marker or marker) or "qwen3.8-flash" in marker:
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
@@ -515,7 +515,15 @@ def parse_args(
         "attention backends read "
         "them. They need --dtype bfloat16 and no tensor parallelism. An mtp draft stores its KV in the same format. "
         "DeepSeek-V4 stores only fp8_ds_mla and DeepSeek-V4.1 only nvfp4_ds_mla (their own packed fp8 / fp4 layouts, "
-        "named as in vLLM); 'auto' picks them there.",
+        "named as in vLLM); 'auto' picks them there. nvfp4 stores e2m1 values plus one e4m3 scale per 16 channels.",
+    )
+
+    parser.add_argument(
+        "--indexer-kv-dtype",
+        type=str,
+        default=ServerArgs.indexer_kv_dtype,
+        choices=["auto", "bf16", "fp8"],
+        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype.",
     )
 
     parser.add_argument(
@@ -991,7 +999,7 @@ def parse_args(
         default=ServerArgs.speculative_algorithm,
         help=(
             "Speculative decoding with this draft method (mtp: the checkpoint's own MTP layers; dflash: a DFlash 2 draft "
-            "checkpoint from --speculative-draft-model-path). Off by default."
+            "checkpoint from --speculative-draft-model-path; dspark: the checkpoint's own DSpark draft). Off by default."
         ),
     )
 
