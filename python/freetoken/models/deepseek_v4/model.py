@@ -51,7 +51,10 @@ class Block(BaseOP):
         self.norm_eps = args.norm_eps
         self.dim = args.dim
         self.attn = Attention(layer_id, args, quant_config=quant_config, prefix=f"{prefix}.attn")
-        self.ffn = MoE(layer_id, args, strategy=strategy, decode_target=decode_target, quant_config=quant_config, prefix=f"{prefix}.ffn")
+        self.ffn = MoE(
+            layer_id, args, strategy=strategy, decode_target=decode_target,
+            quant_config=quant_config, prefix=f"{prefix}.ffn",
+        )
         self.attn_norm = RMSNorm(args.dim, self.norm_eps)
         self.ffn_norm = RMSNorm(args.dim, self.norm_eps)
         self.hc_mult = hc_mult = args.hc_mult
@@ -236,7 +239,9 @@ class DeepseekV4ForCausalLM(BaseLLMModel):
     def __init__(self, config):
         self._config = config
         self._args: DeepseekV4Args = config.dsv4_args
-        self.model = Transformer(self._args, config.quant, strategy=config.moe_strategy, decode_target=config.decode_target, prefix="model")
+        self.model = Transformer(
+            self._args, config.quant, strategy=config.moe_strategy, decode_target=config.decode_target, prefix="model",
+        )
         self._bound = False
         # Vision (DeepSeek-V4-Flash-Vision-Exp). config.is_multimodal is the engine's
         # resolved gate, so a text-only process never builds weights the loader skips.

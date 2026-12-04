@@ -33,7 +33,8 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.layers.quantization import QuantKind, without_online
 from freetoken.core import get_global_ctx
-from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 # Shared with GLM-5.2 (weight.py imports privately from the same package).
 from freetoken.models.glm_moe_dsa.attention import _IdxLayerNorm
 from freetoken.utils import nvtx_annotate
@@ -94,9 +95,11 @@ class Glm5NextIndexer(BaseOP):
 class Glm5NextAttention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
+        tp = get_parallel().tp
         self.layer_id = layer_id
         self.indexer = Glm5NextIndexer(config, layer_id, prefix=f"{prefix}.indexer")
-        self.num_heads = args.num_heads
+        # under --tp N each rank attends N-th of the heads over the whole latent and the outputs sum
+        self.num_heads = args.num_heads // tp.size
         self.qk_nope_head_dim = args.qk_nope_head_dim
         self.qk_rope_head_dim = args.qk_rope_head_dim  # 0 (NoPE)
         self.qk_head_dim = args.qk_head_dim
@@ -112,8 +115,8 @@ class Glm5NextAttention(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.q_a_proj",
         )
         self.q_a_layernorm = RMSNorm(args.q_lora_rank, eps=args.norm_eps)
-        self.q_b_proj = LinearReplicated(
-            args.q_lora_rank, self.num_heads * self.qk_head_dim, has_bias=False,
+        self.q_b_proj = LinearColParallel(
+            args.q_lora_rank, args.num_heads * self.qk_head_dim, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.q_b_proj",
         )
         # NoPE: kv_a projects to bare ckv (no +qk_rope_head_dim rows).
@@ -123,15 +126,15 @@ class Glm5NextAttention(BaseOP):
         )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=args.norm_eps)
         # the MLA absorption reads kv_b_proj.weight as bmm operands, so only an unquantized scheme is served
-        self.kv_b_proj = LinearReplicated(
+        self.kv_b_proj = LinearColParallel(
             self.kv_lora_rank,
-            self.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
+            args.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             has_bias=False,
             quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj",
         )
         assert self.kv_b_proj.quant_method.kind is QuantKind.NONE, f"{prefix}.kv_b_proj: a quantized kv_b_proj needs a dequantized copy for the MLA absorption"
-        self.o_proj = LinearReplicated(
-            self.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
+        self.o_proj = LinearRowParallel(
+            args.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
         self._w_uk: torch.Tensor | None = None

@@ -10,6 +10,7 @@ from .activation import (
 from .base import BaseOP, OPList, StateLessOP, iter_ops
 from .embedding import ParallelLMHead, VocabParallelEmbedding
 from .linear import (
+    LinearColParallel,
     LinearColParallelMerged,
     LinearOProj,
     LinearQKVMerged,
@@ -42,6 +43,7 @@ __all__ = [
     "iter_ops",
     "VocabParallelEmbedding",
     "ParallelLMHead",
+    "LinearColParallel",
     "LinearColParallelMerged",
     "LinearRowParallel",
     "LinearOProj",
