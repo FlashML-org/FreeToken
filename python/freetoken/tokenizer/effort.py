@@ -19,6 +19,7 @@ from typing import Any, Callable
 #: on what "medium" means relative to "xhigh".
 EFFORT_SCALE: dict[str, float] = {
     "none": 0.0,
+    "off": 0.0,
     "minimal": 0.1,
     "low": 0.2,
     "medium": 0.7,
@@ -128,8 +129,7 @@ def quantize_effort(value: Any, profile: EffortProfile) -> str | int | None:
     nearest supported gear within ``_MAX_QUANTIZE_DISTANCE`` -- except "max",
     which is reachable only by its own name (vLLM's DSV4 rule: an extreme
     opt-in gear must never be entered by rounding). Everything else drops to
-    the template default. With "max" excluded the remaining scale values are
-    unique, so quantization is deterministic across processes.
+    the template default. Equal scale values use the spelling as a stable tie-breaker.
     """
     if profile.integer_range is not None and isinstance(value, (int, float)):
         low, high = profile.integer_range
@@ -146,7 +146,7 @@ def quantize_effort(value: Any, profile: EffortProfile) -> str | int | None:
         return None
     ranked = sorted(
         (name for name in supported if name != "max"),
-        key=lambda name: (abs(EFFORT_SCALE[name] - position), -EFFORT_SCALE[name]),
+        key=lambda name: (abs(EFFORT_SCALE[name] - position), -EFFORT_SCALE[name], name),
     )
     if ranked and abs(EFFORT_SCALE[ranked[0]] - position) <= _MAX_QUANTIZE_DISTANCE:
         return ranked[0]
@@ -207,6 +207,9 @@ def probe_effort_profile(
         except Exception:  # noqa: BLE001 -- any raise means "not accepted"
             rejects_unknown = True
         for name in KNOWN_REASONING_EFFORTS:
+            # A thinking-on probe conflicts with the "off" effort even on models that support it.
+            if name == "off" and base_kwargs.get("enable_thinking") is True:
+                continue
             try:
                 rendering = render({**base_kwargs, "reasoning_effort": name}, tools)
             except Exception:  # noqa: BLE001 -- any raise means "not accepted"

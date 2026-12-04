@@ -25,6 +25,7 @@ from .effort import (
     thinking_off_kwargs,
 )
 from .inline_system import has_inline_system, normalize_inline_system, probe_inline_system
+from .qwen4 import Qwen4Tokenizer
 
 logger = init_logger(__name__)
 
@@ -68,19 +69,7 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            prompt = self.render_prompt(msg)
-            # A jinja chat template owns every special token (HF's apply_chat_template
-            # tokenizes with add_special_tokens=False for the same reason): tokenizers
-            # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
-            # the template already rendered one. Raw-string prompts and the dsv4
-            # encoder path keep the default.
-            templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-            input_ids: torch.Tensor = (  # type: ignore
-                self.tokenizer.encode(
-                    prompt, return_tensors="pt", add_special_tokens=not templated
-                )
-            )
-            input_ids = input_ids.view(-1).to(torch.int32)
+            input_ids = self._input_ids(msg)
             if msg.images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -101,6 +90,16 @@ class TokenizeManager:
                 )
         return results
 
+    def _input_ids(self, msg: TokenizeMsg) -> torch.Tensor:
+        if isinstance(self.tokenizer, Qwen4Tokenizer) and isinstance(msg.text, list):
+            messages, kwargs = self._chat_inputs(msg)
+            segments = self.tokenizer.chat_segments(messages, msg.tools, kwargs)
+            return torch.tensor(self.tokenizer.encode_segments(segments), dtype=torch.int32)
+        # Jinja owns the delimiters, including any BOS. Raw prompts and DSV4 keep the default.
+        templated = isinstance(msg.text, list) and self._dsv4_encoder is None
+        ids = self.tokenizer.encode(self.render_prompt(msg), return_tensors="pt", add_special_tokens=not templated)
+        return ids.view(-1).to(torch.int32)
+
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
         validate a request before committing an SSE stream. Sanitizes
@@ -108,6 +107,10 @@ class TokenizeManager:
         validation, count_tokens) must quantize identically."""
         if not isinstance(msg.text, list):
             return msg.text
+        messages, kwargs = self._chat_inputs(msg)
+        return self._render(messages, msg.tools, kwargs, images=msg.images)
+
+    def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict], dict]:
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         if kwargs.get("enable_thinking") is False:
             kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
@@ -120,7 +123,7 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return self._render(messages, msg.tools, kwargs, images=msg.images)
+        return messages, kwargs
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -144,6 +147,9 @@ class TokenizeManager:
     ) -> str:
         """Raw render, no effort sanitation — the probe needs unsupported values
         to actually reach the template so rejection is observable."""
+        if isinstance(self.tokenizer, Qwen4Tokenizer):
+            segments = self.tokenizer.chat_segments(messages, tools, chat_template_kwargs)
+            return "".join(segment.text for segment in segments)
         if self._dsv4_encoder is not None:
             return _apply_dsv4_chat_encoder(
                 self._dsv4_encoder, messages, tools, chat_template_kwargs, images=images

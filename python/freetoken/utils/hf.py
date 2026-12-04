@@ -14,6 +14,7 @@ from transformers import (
     PretrainedConfig,
     PreTrainedTokenizerBase,
 )
+from transformers.models.auto.tokenization_auto import get_tokenizer_config
 from transformers.utils import SAFE_WEIGHTS_INDEX_NAME
 
 from freetoken.utils.logger import init_logger
@@ -35,6 +36,14 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
+    # Qwen4 publishes a fast tokenizer and a text chat template alongside its custom tokenizer.
+    if (
+        get_tokenizer_config(model_path).get("tokenizer_class") == "Qwen4Tokenizer"
+        and optional_hf_file(model_path, "tokenizer-compat/tokenizer.json")
+    ):
+        from freetoken.tokenizer.qwen4 import Qwen4Tokenizer
+
+        return Qwen4Tokenizer.from_pretrained(model_path, subfolder="tokenizer-compat")
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):

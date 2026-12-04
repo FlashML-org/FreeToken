@@ -146,7 +146,8 @@ def _inkling2_render(kwargs, tools):
 def test_probe_serves_every_gear_of_a_template_that_rejects_unknown_names():
     profile = probe_effort_profile(_inkling2_render)
     assert profile.validates
-    for name in KNOWN_REASONING_EFFORTS:
+    assert profile.supported == {"none", "minimal", "low", "medium", "high", "xhigh", "max"}
+    for name in profile.supported:
         assert quantize_effort(name, profile) == name
 
 

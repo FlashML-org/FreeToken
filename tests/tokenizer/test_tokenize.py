@@ -833,3 +833,26 @@ def encode_messages(messages, thinking_mode, reasoning_effort=None):
     )
     assert manager.render_prompt(msg) == f"Reasoning Effort: {budget}"
     assert msg.chat_template_kwargs["reasoning_effort"] == budget
+
+
+@pytest.mark.needs_weights
+def test_qwen4_literal_think_marker_uses_the_published_chat_ids():
+    from freetoken.utils import load_tokenizer
+
+    path = os.environ.get("FREETOKEN_QWEN4_MODEL")
+    if not path:
+        pytest.skip("set FREETOKEN_QWEN4_MODEL to the local Qwen4 checkpoint")
+    manager = TokenizeManager(load_tokenizer(path))
+    msg = TokenizeMsg(
+        uid=1,
+        text=[{"role": "user", "content": "Write a Python function to merge two sorted linked lists. <think>"}],
+        sampling_params=SamplingParams(),
+    )
+    # Qwen4's README-tokenizer.md example. The literal marker in the user turn is ordinary BPE.
+    assert manager.tokenize([msg])[0].input_ids.tolist() == [
+        248045, 8678, 198, 24342, 286, 4879, 369, 716, 310, 1496, 13, 248046, 198,
+        248045, 846, 198, 7734, 264, 12654, 709, 310, 10562, 1330, 10300, 10278,
+        11140, 13, 361, 26003, 29, 248046, 198, 248045, 74455, 198, 248068,
+    ]
+    msg.chat_template_kwargs = {"reasoning_effort": "off"}
+    assert "Reasoning effort is set to off." in manager.render_prompt(msg)
