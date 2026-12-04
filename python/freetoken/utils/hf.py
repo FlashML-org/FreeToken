@@ -35,7 +35,7 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
-    tokenizer = AutoTokenizer.from_pretrained(model_path)
+    tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=tokenizer_subfolder(model_path))
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
         try:
@@ -45,6 +45,17 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         except Exception:
             pass
     return tokenizer
+
+
+def tokenizer_subfolder(model_path: str) -> str:
+    """The family's ``ModelSpec.tokenizer_subfolder``, or "" (the checkpoint root)."""
+    from freetoken.models.register import get_model_spec
+
+    try:
+        spec = get_model_spec((cached_load_hf_config(model_path).architectures or [None])[0])
+    except Exception:  # noqa: BLE001 -- a tokenizer-only dir or an unknown architecture reads the root
+        return ""
+    return spec.tokenizer_subfolder or ""
 
 
 def load_image_processor(model_path: str) -> Any:
