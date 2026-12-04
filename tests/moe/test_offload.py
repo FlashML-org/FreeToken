@@ -103,11 +103,13 @@ def test_offload_moe_layer_prefill_forward_uses_single_layer_cache_view(monkeypa
         apply_router_weight_on_input,
         act_alpha=1.0,
         act_limit=float("inf"),
+        routed_experts=None,
     ):
         calls["w1"] = w1
         calls["w2"] = w2
         calls["topk_weights"] = got_topk_weights
         calls["topk_ids"] = got_topk_ids.clone()
+        calls["routed_experts"] = routed_experts
         return hidden_states
 
     monkeypatch.setattr("freetoken.moe.fused.fused_experts_impl", fake_fused)
@@ -119,6 +121,7 @@ def test_offload_moe_layer_prefill_forward_uses_single_layer_cache_view(monkeypa
     assert calls["copied"] is True
     assert calls["w1"].shape[0] == layer.num_experts
     assert calls["w2"].shape[0] == layer.num_experts
+    assert calls["routed_experts"] is None
     assert calls["w1"].data_ptr() == cache.bank_caches["gate_up"].data_ptr()
     assert calls["w2"].data_ptr() == cache.bank_caches["down"].data_ptr()
     assert calls["topk_weights"] is topk_weights
@@ -128,7 +131,6 @@ def test_offload_moe_layer_prefill_forward_uses_single_layer_cache_view(monkeypa
 
 
 def test_offload_moe_layer_short_prefill_loads_its_experts_through_the_slot_cache(monkeypatch):
-    from freetoken.layers.quantization import RoutedExperts
     from freetoken.moe import offload_kernels
 
     layer, cache = _make_layer_and_cache(num_experts=160, cache_size=192)
@@ -158,19 +160,13 @@ def test_offload_moe_layer_short_prefill_loads_its_experts_through_the_slot_cach
     monkeypatch.setattr(offload_kernels, "ensure_experts", admit)
 
     def fake_fused(hidden_states, w1, w2, got_topk_weights, got_topk_ids, activation, apply_router_weight_on_input,
-                   act_alpha=1.0, act_limit=float("inf")):
+                   act_alpha=1.0, act_limit=float("inf"), routed_experts=None):
         calls["w1"] = w1
         calls["topk_ids"] = got_topk_ids.clone()
+        calls["routed_experts"] = routed_experts
         return hidden_states
 
     monkeypatch.setattr("freetoken.moe.fused.fused_experts_impl", fake_fused)
-    apply = layer.quant_method.apply
-
-    def apply_and_keep_the_view(*args, **kwargs):
-        calls["view"] = args[3]
-        return apply(*args, **kwargs)
-
-    monkeypatch.setattr(layer.quant_method, "apply", apply_and_keep_the_view)
 
     hidden_states = torch.randn(96, 8)
     out = layer.prefill_forward(hidden_states, torch.randn(96, 160))
@@ -187,8 +183,8 @@ def test_offload_moe_layer_short_prefill_loads_its_experts_through_the_slot_cach
     # the grouped GEMM reads the whole slot cache at the slots the admission wrote
     assert calls["w1"].shape[0] == cache.cache_size
     assert torch.equal(calls["topk_ids"], cache.cache_size - 1 - routes[:96])
-    # and sizes itself by the layer's experts, which bf16 keeps no scales for
-    assert calls["view"].routed == RoutedExperts(160, None)
+    # and sizes its tiles by the layer's experts
+    assert calls["routed_experts"] == 160
 
     events.clear()
     layer.prefill_forward(torch.randn(97, 8), torch.randn(97, 160))
@@ -242,6 +238,98 @@ def test_offload_moe_layer_demand_prefill_of_a_looped_model_takes_no_step_of_the
             layers[layer_id].prefill_forward(torch.randn(num_tokens, 8), torch.randn(num_tokens, num_experts))
 
     assert materialized == list(order)
+
+
+class _Aligned(Exception):
+    pass
+
+
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        "bf16",
+        "gguf_bf16",
+        "gguf_bf16_gate_up_q8_0_down",
+        "mxfp8",
+        pytest.param("gpt_oss_mxfp4", marks=pytest.mark.skipif(not torch.cuda.is_available(), reason="its prefill needs CUDA")),
+    ],
+)
+def test_demand_prefill_gemm_aligns_over_the_slots_and_sizes_its_tiles_by_the_routed_layer(monkeypatch, kernel):
+    """A demand prefill chunk's GEMM reads the cache slots, but the tuned configs and tile heuristics are keyed by the
+    expert count, so it looks its tiles up by the layer's experts, as the stream's banks of that layer would."""
+    from types import SimpleNamespace
+
+    from freetoken.kernel import ggml
+    from freetoken.kernel.triton import mxfp8_moe
+    from freetoken.layers.quantization import ExpertView, RoutedExperts
+    from freetoken.layers.quantization.moe.base import MoEConfig
+    from freetoken.layers.quantization.moe.gguf import GgmlMoEKernel
+    from freetoken.layers.quantization.moe.mxfp4 import TritonGptossMxfp4MoEKernel
+    from freetoken.layers.quantization.moe.mxfp8 import TritonMxfp8MoEKernel
+    from freetoken.layers.quantization.moe.unquantized import FusedMoEKernel
+    from freetoken.layers.quantization.scheme import gguf_scheme
+    from freetoken.moe import fused, fused_mxfp4
+    from freetoken.third_party.gguf import GGMLQuantizationType
+
+    experts, slots, hidden, inter, top_k, tokens = 8, 1100, 16, 8, 2, 24
+    device = torch.device("cuda" if kernel == "gpt_oss_mxfp4" else "cpu")
+    bf16, q8_0 = int(GGMLQuantizationType.BF16), int(GGMLQuantizationType.Q8_0)
+    seen = {}
+
+    def tuned_config(w1_shape, w2_shape, top_k, M):
+        seen["tile_experts"] = (w1_shape[0], w2_shape[0])
+        return fused.get_default_config(M, w1_shape[0], w1_shape[1], w1_shape[2], top_k)
+
+    def mxfp8_config(M, top_k, num_experts):
+        seen["tile_experts"] = (num_experts, num_experts)
+        return dict(BLOCK_SIZE_M=16, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128, GROUP_SIZE_M=8, num_warps=4, num_stages=3)
+
+    def align(topk_ids, block_size, num_experts):
+        seen["aligned_experts"] = num_experts
+        raise _Aligned
+
+    for module in (fused, fused_mxfp4):
+        monkeypatch.setattr(module, "try_get_optimal_moe_config", tuned_config)
+        monkeypatch.setattr(module, "moe_align_block_size", align)
+    monkeypatch.setattr(mxfp8_moe, "prefill_config", mxfp8_config)
+    monkeypatch.setattr(ggml, "mmvq_max_tokens", lambda ggml_type: 0)
+
+    gate_up = torch.zeros(slots, 2 * inter, hidden, dtype=torch.bfloat16)
+    down = torch.zeros(slots, hidden, inter, dtype=torch.bfloat16)
+    packed_down = torch.zeros(slots, 1, dtype=torch.uint8)
+    banks, scheme, implementation = {
+        "bf16": ({"gate_up": gate_up, "down": down}, None, FusedMoEKernel()),
+        "gguf_bf16": ({"gate_up": gate_up, "down": down}, gguf_scheme([bf16, bf16, bf16]), GgmlMoEKernel()),
+        "gguf_bf16_gate_up_q8_0_down": ({"gate_up": gate_up, "down": packed_down}, gguf_scheme([bf16, bf16, q8_0]), GgmlMoEKernel()),
+        "mxfp8": (
+            {role: torch.zeros(slots, 2 * inter, dtype=torch.uint8) for role in ("gate_up", "gate_up_scale", "down", "down_scale")},
+            None,
+            TritonMxfp8MoEKernel(),
+        ),
+        "gpt_oss_mxfp4": (
+            {
+                role: torch.zeros(slots, 1, 2 * inter, device=device)
+                for role in ("gate_up", "gate_up_scale", "gate_up_bias", "down", "down_scale", "down_bias")
+            },
+            None,
+            TritonGptossMxfp4MoEKernel(),
+        ),
+    }[kernel]
+    cfg = MoEConfig(num_experts=experts, hidden=hidden, intermediate=inter, top_k=top_k, scheme=scheme, strategy="offload")
+    layer = SimpleNamespace(
+        quant_method=SimpleNamespace(cfg=cfg), top_k=top_k, activation="silu", alpha=1.0, limit=None,
+        apply_router_weight_on_input=False,
+    )
+
+    with pytest.raises(_Aligned):
+        implementation.apply(
+            layer, torch.zeros(tokens, hidden, dtype=torch.bfloat16, device=device), torch.ones(tokens, top_k, device=device),
+            torch.zeros(tokens, top_k, dtype=torch.int32, device=device), ExpertView(banks, n=slots, routed=RoutedExperts(experts)),
+            is_prefill=True,
+        )
+
+    assert seen["tile_experts"] == (experts, experts)
+    assert seen["aligned_experts"] == slots
 
 
 def test_offload_moe_cache_takes_a_prefill_chunk_on_demand_only_within_its_threshold():
@@ -310,6 +398,7 @@ def test_offload_moe_layer_prefill_overlap_prefetches_layers_into_two_buffers(mo
         apply_router_weight_on_input,
         act_alpha=1.0,
         act_limit=float("inf"),
+        routed_experts=None,
     ):
         layer_id = len(fused_calls)
         fused_calls.append(
