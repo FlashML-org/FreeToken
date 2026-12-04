@@ -195,6 +195,55 @@ def test_offload_moe_layer_short_prefill_loads_its_experts_through_the_slot_cach
     assert events == [("materialized", 0), ("copied",)]
 
 
+def test_offload_moe_layer_demand_prefill_of_a_looped_model_takes_no_step_of_the_streamed_order(monkeypatch):
+    from freetoken.moe import offload_kernels
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    num_layers, num_experts = 4, 4
+    order = (0, 1, 2, 1, 2, 3)
+    layers = [_bf16_offload_layer(layer_id, num_experts, 2, 8, 16) for layer_id in range(num_layers)]
+    cache = OffloadMoeCache(
+        num_layers=num_layers,
+        num_experts=num_experts,
+        cache_size=8,
+        device=torch.device("cpu"),
+        prefill_demand_tokens=1,
+        layer_order=order,
+    )
+    cache.set_bank_sources({
+        "gate_up": list(torch.randn(num_layers * num_experts, 32, 8).split(num_experts)),
+        "down": list(torch.randn(num_layers * num_experts, 8, 16).split(num_experts)),
+    })
+    for layer in layers:
+        layer.offload_cache = cache
+    materialized = []
+
+    monkeypatch.setattr(
+        "freetoken.layers.moe.fused_topk",
+        lambda *, hidden_states, gating_output, topk, renormalize: (
+            torch.rand(hidden_states.shape[0], 2), torch.tensor([[2, 1]] * hidden_states.shape[0], dtype=torch.int32)
+        ),
+    )
+    monkeypatch.setattr(cache, "materialize_layer", materialized.append)
+    monkeypatch.setattr(cache, "copy_missing", lambda: None)
+
+    def admit(cache, layer_id, expert_ids, *, record_stats=True):
+        cache.slot_for_id[layer_id, expert_ids.long()] = expert_ids
+
+    monkeypatch.setattr(offload_kernels, "ensure_experts", admit)
+    monkeypatch.setattr(
+        "freetoken.moe.fused.fused_experts_impl",
+        lambda hidden_states, *args, **kwargs: hidden_states,
+    )
+
+    for num_tokens in (1, 2):
+        for layer_id in order:
+            layers[layer_id].prefill_forward(torch.randn(num_tokens, 8), torch.randn(num_tokens, num_experts))
+
+    assert materialized == list(order)
+
+
 def test_offload_moe_cache_takes_a_prefill_chunk_on_demand_only_within_its_threshold():
     from freetoken.moe.offload_cache import OffloadMoeCache
 
