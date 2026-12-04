@@ -5,6 +5,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.kernel.triton.bf16_linear import bf16_linear
 from freetoken.kernel.triton.inkling2 import EPI_RESIDUAL, attn_res, gate_combine, gate_inputs, short_conv
 from freetoken.kernel.triton.moe_router import fused_topk_sigmoid
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, RMSNorm, VocabParallelEmbedding, make_moe_layer
@@ -40,8 +41,8 @@ class Inkling2MessageGates(BaseOP):
 
     def forward(self, x: torch.Tensor, m: torch.Tensor, norm_weight: torch.Tensor, norm_eps: float) -> torch.Tensor:
         """``x`` / ``m`` ``[num, T, H]``; the gated rows, RMS-normalized with ``norm_weight`` ``[num, H]``, in bf16."""
-        z = torch.bmm(gate_inputs(x, m, self.eps), self.down.transpose(1, 2))
-        forget_gain = torch.bmm(z, self.up.transpose(1, 2), out_dtype=torch.float32)
+        z = bf16_linear(gate_inputs(x, m, self.eps), self.down)
+        forget_gain = bf16_linear(z, self.up, out_dtype=torch.float32)
         return gate_combine(forget_gain, x, m, norm_weight=norm_weight, norm_eps=norm_eps, out_dtype=self.down.dtype)
 
     def forward_each(
@@ -52,8 +53,8 @@ class Inkling2MessageGates(BaseOP):
         out = self.down.new_empty((G, T, H))
         for g in range(G):
             xg, mg = x(g), m(g)
-            z = torch.bmm(gate_inputs(xg, mg, self.eps), self.down[g : g + 1].transpose(1, 2))
-            forget_gain = torch.bmm(z, self.up[g : g + 1].transpose(1, 2), out_dtype=torch.float32)
+            z = bf16_linear(gate_inputs(xg, mg, self.eps), self.down[g : g + 1])
+            forget_gain = bf16_linear(z, self.up[g : g + 1], out_dtype=torch.float32)
             del z
             gate_combine(forget_gain, xg, mg, norm_weight=norm_weight[g : g + 1], norm_eps=norm_eps, out=out[g : g + 1])
             del xg, mg, forget_gain
@@ -100,7 +101,7 @@ class Inkling2MoE(BaseOP):
 
     @nvtx_annotate("MoE")
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        logits = torch.mm(x, self.router_weight.t(), out_dtype=torch.float32)
+        logits = bf16_linear(x, self.router_weight, out_dtype=torch.float32)
         weights, ids = fused_topk_sigmoid(logits, self.router_bias, self.top_k, renormalize=True, routed_scale=self.route_scale)
         return self.experts.routed_forward(x, weights, ids)
 
