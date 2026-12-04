@@ -20,9 +20,9 @@ from .weight import (
     load_ple_table,
 )
 
-# Official FP8 checkpoints share qwen3_5_moe's block-fp8 expert layout (same
-# model.language_model.layers.* keys), so reuse its expert reader.
-from freetoken.models.qwen3_5_moe.weight import iter_expert_pieces
+# Official FP8 checkpoints share qwen3_5_moe's block-fp8 expert layout and bf16 ones its stacked experts (same
+# model.language_model.layers.* keys), so reuse its expert readers.
+from freetoken.models.qwen3_5_moe.weight import iter_expert_pieces, iter_weights_parallel
 
 __all__ = [
     "ftw_side_files",
@@ -34,6 +34,7 @@ __all__ = [
     "load_ple_table",
     "parse_config",
     "iter_expert_pieces",
+    "iter_weights_parallel",
     "gguf_mm_config",
     "iter_gguf_weights",
     "parse_gguf_config",
