@@ -23,8 +23,8 @@ _BOS_PRE = frozenset((
     "llama3", "llama-v3", "llama-bpe", "falcon3", "falcon-h1", "pixtral", "midm-2.0", "lfm2", "jina-v5-nano", "tekken", "chameleon",
 ))
 
-# Llama 3 and GLM pre-tokenizers, whose HF tokenizer and llama.cpp take a word that is one vocabulary token as is instead of merging it
-_IGNORE_MERGES_PRE = frozenset(("llama3", "llama-v3", "llama-bpe", "glm4", "glm5"))
+# Llama 3, GLM and Qwen4 pre-tokenizers, whose HF tokenizer and llama.cpp take a word that is one vocabulary token as is instead of merging it
+_IGNORE_MERGES_PRE = frozenset(("llama3", "llama-v3", "llama-bpe", "glm4", "glm5", "qwen4"))
 
 # DeepSeek-V4's pre-tokenizer (llama.cpp spells it "joyai-llm"; transformers maps no split
 # for it): the three splits of the model's own tokenizer.json, in order
@@ -115,6 +115,16 @@ def load_gguf_tokenizer(model_path: str):
         from tokenizers import normalizers
 
         fast.normalizer = normalizers.NFC()
+    elif pre == "qwen4":
+        # Qwen4's tokenizer.json: the qwen35 split, no normalizer, ignore_merges (llama.cpp reads qwen4
+        # as QWEN35 + ignore_merges); transformers maps no split for it and falls back to GPT-2's
+        from tokenizers import Regex, pre_tokenizers
+        from transformers.integrations.gguf.gguf_tokenizer_mapping import GGUF_PRE_TOKENIZER_SPLITS
+
+        fast.pre_tokenizer = pre_tokenizers.Sequence([
+            pre_tokenizers.Split(Regex(GGUF_PRE_TOKENIZER_SPLITS["qwen35"]), behavior="isolated"),
+            pre_tokenizers.ByteLevel(add_prefix_space=False, use_regex=False),
+        ])
     elif pre in _CUSTOM_SPLITS:
         from tokenizers import Regex, pre_tokenizers
 

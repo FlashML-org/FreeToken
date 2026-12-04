@@ -993,3 +993,30 @@ def test_eh_proj_column_split_keeps_whole_k_quant_blocks(tmp_path):
     with pytest.raises(ValueError, match="multiple of 256"):
         matrix_columns(info, 0, 100)
 
+
+# words that are one vocabulary token (where ignore_merges shows), CJK, decomposed accents, digit runs, whitespace runs
+QWEN4_TOKENIZER_TEXTS = [
+    "HelloWorld camelCase XMLHTTPRequest don't we're I'LL internationalization",
+    "1234567890 3.1415926535 -42 1e-10 2026-12-03",
+    "漢字かなカナ 中文测试 한국어 café é ño Å 👩‍💻",
+    "def f(x):\n\treturn {'value': x + 1}\n\n\n# EOF   \r\n  \t\t end",
+    "<|im_start|>user\nHi<|im_end|>\n<|im_start|>assistant\n<think>\nok\n</think>\n\n42<|im_end|>",
+]
+
+
+@pytest.mark.needs_weights
+def test_gguf_tokenizer_matches_the_compat_tokenizer_json():
+    """``tokenizer.ggml.pre = qwen4``: the GGUF tokenizer gives the ids of the checkpoint's tokenizer-compat/tokenizer.json (no
+    normalizer, the Qwen3.5 split, ignore_merges); llama.cpp converts from that file."""
+    import os
+
+    from tokenizers import Tokenizer
+
+    from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
+
+    gguf, model = os.environ.get("FREETOKEN_QWEN4_GGUF"), os.environ.get("FREETOKEN_QWEN4_MODEL")
+    if not gguf or not model:
+        pytest.skip("set FREETOKEN_QWEN4_GGUF and FREETOKEN_QWEN4_MODEL")
+    want, got = Tokenizer.from_file(os.path.join(model, "tokenizer-compat", "tokenizer.json")), load_gguf_tokenizer(gguf)
+    for text in QWEN4_TOKENIZER_TEXTS:
+        assert got.encode(text, add_special_tokens=False) == want.encode(text, add_special_tokens=False).ids, text
