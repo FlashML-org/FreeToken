@@ -1017,7 +1017,7 @@ def _short_conv_kernel(
     x = x_raw.to(tl.float32)
     acc = x * (tl.load(w_ptr + offs_c * K, mask=mask_c, other=0.0)[None, :] + 1.0)
     if DYNAMIC:
-        acc += x * tl.load(dyn_ptr + offs_t[:, None] * stride_dt + (offs_c // HEAD_DIM)[None, :] * K, mask=mask, other=0.0).to(tl.float32)
+        acc = tl.fma(x, tl.load(dyn_ptr + offs_t[:, None] * stride_dt + (offs_c // HEAD_DIM)[None, :] * K, mask=mask, other=0.0).to(tl.float32), acc)
     for lag in tl.static_range(1, K):
         in_chunk = local - lag >= 0
         prev = tl.load(x_ptr + (offs_t - lag)[:, None] * stride_xt + offs_c[None, :], mask=mask & in_chunk[:, None], other=0.0).to(tl.float32)
@@ -1030,7 +1030,8 @@ def _short_conv_kernel(
         w = tl.load(w_ptr + offs_c * K + lag, mask=mask_c, other=0.0)[None, :]
         if DYNAMIC:
             w = w + tl.load(dyn_ptr + offs_t[:, None] * stride_dt + (offs_c // HEAD_DIM)[None, :] * K + lag, mask=mask, other=0.0).to(tl.float32)
-        acc += prev * w
+        # NOTE: an explicit fma, so the compiler cannot contract each element differently; attention_prologue repeats this order
+        acc = tl.fma(prev, w, acc)
     # keep this token's input for the tokens after it, if the cache gave it a row (row 0: none)
     slot = tl.load(kv_indices_ptr + base + pos, mask=mask_t, other=0).to(tl.int64)
     row = tl.load(row_map_ptr + slot, mask=mask_t, other=0)
