@@ -833,3 +833,70 @@ def encode_messages(messages, thinking_mode, reasoning_effort=None):
     )
     assert manager.render_prompt(msg) == f"Reasoning Effort: {budget}"
     assert msg.chat_template_kwargs["reasoning_effort"] == budget
+
+
+class ValidatingThinkingModeTokenizer:
+    """A template that declares ``thinking_mode`` and rejects anything but the
+    chat/thinking spelling, the way every DeepSeek-V4.1 checkpoint's does.
+
+    The broadcast protocol-level toggle uses the minimax-m3 dialect
+    (``enabled``/``disabled``); feeding it straight to such a template raises.
+    """
+
+    def __init__(self) -> None:
+        self.chat_template_kwargs = None
+        self.chat_template = "declares thinking_mode"
+
+    def apply_chat_template(self, messages, **kwargs):
+        mode = kwargs.get("thinking_mode")
+        if mode is None:
+            mode = "thinking" if kwargs.get("enable_thinking") else "chat"
+        if mode not in ("chat", "thinking"):
+            raise ValueError(f"Invalid thinking_mode `{mode}`, should be \"chat\" or \"thinking\"")
+        self.chat_template_kwargs = kwargs
+        return f"mode={mode}"
+
+
+def test_broadcast_thinking_mode_is_translated_for_validating_templates():
+    tokenizer = ValidatingThinkingModeTokenizer()
+    manager = TokenizeManager(tokenizer)
+    msg = TokenizeMsg(
+        uid=1, text=[{"role": "user", "content": "hello"}],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"enable_thinking": True, "thinking_mode": "enabled"},
+    )
+
+    assert manager.render_prompt(msg) == "mode=thinking"
+    assert manager._template_rejects_thinking_dialect() is True
+
+
+def test_broadcast_thinking_off_is_translated_for_validating_templates():
+    manager = TokenizeManager(ValidatingThinkingModeTokenizer())
+    msg = TokenizeMsg(
+        uid=1, text=[{"role": "user", "content": "hello"}],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"enable_thinking": False, "thinking_mode": "disabled"},
+    )
+
+    assert manager.render_prompt(msg) == "mode=chat"
+
+
+def test_templates_reading_the_m3_dialect_keep_it():
+    """A template that honors enabled/disabled (minimax-m3) must not be translated."""
+    tokenizer = FakeTokenizer()
+    tokenizer.thinking_mode_seen = None
+
+    def apply_chat_template(messages, **kwargs):
+        tokenizer.chat_template_kwargs = kwargs
+        return f"mode={kwargs.get('thinking_mode')}"
+
+    tokenizer.apply_chat_template = apply_chat_template
+    manager = TokenizeManager(tokenizer)
+    msg = TokenizeMsg(
+        uid=1, text=[{"role": "user", "content": "hello"}],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"enable_thinking": True, "thinking_mode": "enabled"},
+    )
+
+    assert manager.render_prompt(msg) == "mode=enabled"
+    assert manager._template_rejects_thinking_dialect() is False
