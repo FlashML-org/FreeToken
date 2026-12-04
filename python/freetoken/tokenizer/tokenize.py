@@ -76,7 +76,11 @@ class TokenizeManager:
                 input_ids = self._qwen4_template(messages, msg.tools, kwargs, tokenize=True)
             else:
                 prompt = self.render_prompt(msg)
-                # Templates already render their BOS where required.
+                # A jinja chat template owns every special token (HF's apply_chat_template
+                # tokenizes with add_special_tokens=False for the same reason): tokenizers
+                # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
+                # the template already rendered one. Raw-string prompts and the dsv4
+                # encoder path keep the default.
                 templated = isinstance(msg.text, list) and self._dsv4_encoder is None
                 input_ids = self.tokenizer.encode(
                     prompt, return_tensors="pt", add_special_tokens=not templated

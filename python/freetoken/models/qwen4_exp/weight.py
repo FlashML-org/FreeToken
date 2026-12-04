@@ -257,12 +257,12 @@ def iter_weights(
     include_non_moe: bool,
     include_vision: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield the requested weights, prefix-stripped and fused to the model's buffers.
+    """Yield the dense (non-expert) weights, prefix-stripped and fused to the model's buffers.
 
-    The non-expert keys match the model's state dict.
+    Keys keep the checkpoint's module names below the stripped prefix, so the dense weights match the model's state dict minus the routed experts.
     Each Linear is read under the scheme the checkpoint's QuantConfig gives it, the same answer the model built its buffers from, so bf16, per-channel / per-tensor fp8, block-fp8, MXFP8 and NVFP4 projections in any mix land as the model's state dict.
     Fusions, per role: attention q|k|v -> ``qkv_proj``; GDN ``in_proj_{qkv,z,b,a}`` -> ``in_proj``, or ``in_proj_qkvz`` + ``in_proj_ba`` when qkv|z is quantized; shared-expert gate|up -> ``gate_up_proj``; each per-layer HC's ``input_mix_weight_down`` | ``block_inject_weight`` -> a zero-padded ``input_mix_weight_down_block_inject``.
-    Stacked BF16 experts use the generic bank reader. Quantized per-expert tensors use the family's expert readers.
+    ``include_moe_experts`` yields stacked BF16 experts. Quantized per-expert tensors use the family's expert readers.
     """
     if get_tp_info().size > 1:
         raise NotImplementedError("qwen4_exp weight loading supports TP=1 only")
@@ -421,14 +421,16 @@ def _ple_table_files(folder: str) -> list[str]:
 
 
 def ftw_side_files(model_path: str, out_dir: str) -> list[str]:
-    """Keep tensors read directly from safetensors beside the FTW entries."""
+    """Write the PLE n-gram table tensors into ``ple-table-*.safetensors`` next to an FTW checkpoint.
+
+    The table is served from safetensors files in the checkpoint dir (see load_ple_table), not from FTW entries.
+    Qwen4 also keeps unmerged draft weights in ``mtp-*.safetensors`` for the MTP loader.
+    """
     folder = download_hf_weight(model_path)
     written = _write_side_tensors(
         _ple_table_files(folder), out_dir, "ple-table", lambda key: _PLE_TABLE_INFIX in key
     )
     if cached_load_hf_config(model_path).model_type == "qwen4_moe":
-        # The MTP loader reads its own unmerged tensors, including the expert
-        # scales. The target's FTW entries intentionally exclude the draft.
         mtp_files = {
             shard for key, shard in safetensors_weight_map(folder).items() if key.startswith("mtp.")
         }
