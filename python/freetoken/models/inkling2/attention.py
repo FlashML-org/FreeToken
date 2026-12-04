@@ -6,7 +6,7 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.attention.triton import TritonMetadata
 from freetoken.core import get_global_ctx
-from freetoken.kernel.triton.bf16_linear import bf16_linear, bf16_qkv_linear
+from freetoken.kernel.triton.bf16_linear import bf16_qkv_linear
 from freetoken.kernel.triton.inkling2 import EPI_L2_CLIP, EPI_RMS_NORM, decode_attention, extend_attention, q_prep, short_conv
 from freetoken.kernel.triton.inkling2_prologue import attention_prologue
 from freetoken.layers import BaseOP, LinearReplicated
@@ -134,7 +134,7 @@ class Inkling2Attention(BaseOP):
                 q, k_cache, v_cache, gate, bias, sinks, md.indptr, indices, self._sm_scale, self.sliding_window, self.rel_extent, out,
                 **quant, **rows,
             )
-        return bf16_linear(out, self.o_proj.weight)
+        return self.o_proj.forward(out)
 
 
 __all__ = ["Inkling2Attention"]

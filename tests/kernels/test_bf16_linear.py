@@ -127,3 +127,19 @@ def test_qkv_linear_reads_each_band_from_its_input(kv_band, M, q_first):
 
     same = bf16_qkv_linear(xs[1], xs[1], xs[1], w, k_start, v_start, v_end)
     assert_matches(same, fp64_reference(xs[1], w), torch.bfloat16, split_k_block_m(xs[1][None], w[None], None, M * n) > 0)
+
+
+def test_an_explicit_triton_request_builds_where_no_rule_is_timed(monkeypatch):
+    # `linear=triton` also names the bf16 table; on a GPU without a rule its layers must still build and run torch
+    import freetoken.kernel.triton.bf16_linear as bl
+    from freetoken.layers import LinearReplicated
+    from freetoken.layers.quantization import QuantBackend, set_quant_backend
+
+    monkeypatch.setattr(bl, "arch_rule", lambda device_index: None)
+    set_quant_backend(QuantBackend.parse("linear=triton"))
+    layer = LinearReplicated(256, 128, has_bias=False)
+    layer.weight = torch.randn(128, 256, device=DEV).bfloat16()
+    layer.finalize()
+    x = torch.randn(4, 256, device=DEV).bfloat16()
+    assert layer.quant_method.kernel.name == "triton"
+    assert torch.equal(layer.forward(x), torch.nn.functional.linear(x, layer.weight))

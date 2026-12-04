@@ -18,11 +18,12 @@ import triton.language as tl
 
 from freetoken.utils.arch import is_rocm, is_sm90_supported
 
-# row limits from cold-L2 timings against cuBLAS on sm_89 and sm_120 at M = 1..128
+# row limits from cold-L2 timings against cuBLAS on sm_86, sm_89 and sm_120 at M = 1..128, on real model shapes
 LINEAR_MAX_M = 128
-# a K this short makes rereading the weight per row block cheap: at any M for SHORT_K, up to 32 rows for SHORT_K_LOW_M
+# a K this short makes rereading the weight per row block cheap at any M
 SHORT_K = 64
-SHORT_K_LOW_M = 256
+# three or more row blocks that each loop over more K than this lose to cuBLAS even within one wave
+LONG_K_PER_PROGRAM = 2048
 QKV_MAX_M = 64
 # column tile of the 3-input kernel: its band bounds must be multiples of it
 QKV_BLOCK_N = 32
@@ -30,19 +31,42 @@ MAX_SPLIT_TILES = 4096
 INT32_LIMIT = 2**31
 
 
+def fits_one_wave(m: int, cfg: SplitKConfig, programs: int, sms: int) -> bool:
+    """The grid fits one wave of the SMs, short of three or more row blocks each looping over a long K."""
+    return programs <= sms and (m <= 64 or cfg.k_per_split <= LONG_K_PER_PROGRAM)
+
+
+def sm12x_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> bool:
+    return m <= 32 or k <= SHORT_K or fits_one_wave(m, cfg, programs, sms)
+
+
+def sm86_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> bool:
+    return m <= 32 or k <= SHORT_K or fits_one_wave(m, cfg, programs, sms)
+
+
+def sm89_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> bool:
+    # NOTE: one row past one wave stays on cuBLAS, whose GEMV is as fast there
+    return 2 <= m <= 32 or k <= SHORT_K or fits_one_wave(m, cfg, programs, sms)
+
+
 @functools.cache
-def triton_path_enabled(device_index: int) -> bool:
-    # NOTE: the kernels are plain Triton, but only sm_89 and sm_120 are timed against cuBLAS; other GPUs keep torch
+def arch_rule(device_index: int):
+    """Whether ``bf16_linear`` runs a call on Triton on this GPU, as a function of its shape; None where only torch is timed."""
+    # NOTE: the kernels are plain Triton, but each rule comes from timings against cuBLAS on its own architecture
     if is_rocm():
-        return False
+        return None
     major, minor = torch.cuda.get_device_capability(device_index)
-    return major == 12 or (major, minor) == (8, 9)
+    if major == 12:
+        return sm12x_takes
+    if (major, minor) == (8, 6):
+        return sm86_takes
+    if (major, minor) == (8, 9):
+        return sm89_takes
+    return None
 
 
-@functools.cache
-def wide_n_at_low_m(device_index: int) -> bool:
-    """Whether up to 16 rows beat cuBLAS at any N: on sm_120, not on sm_89 where cuBLAS reads a wide weight as fast."""
-    return torch.cuda.get_device_capability(device_index)[0] == 12
+def triton_path_enabled(device_index: int) -> bool:
+    return arch_rule(device_index) is not None
 
 
 @functools.cache
@@ -199,17 +223,14 @@ def split_k_block_m(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None,
         and x.stride(2) == w.stride(2) == 1
         and (bias is None or (bias.dtype == torch.bfloat16 and bias.stride(0) == 1))
         and nb * max(x.stride(0), w.stride(0), out_stride0) < INT32_LIMIT
-        and triton_path_enabled(x.device.index)
+        and (rule := arch_rule(x.device.index)) is not None
     ):
         return 0
     block_m = 16 if m <= 16 else 32
     sms = num_sms(x.device.index)
     num_bm = nb * triton.cdiv(m, block_m)
     cfg = split_k_config(num_bm, w.shape[1], k, sms, max_split_k(block_m))
-    # every row block reads the whole weight; past one wave of programs cuBLAS is faster
-    if k <= SHORT_K or (k <= SHORT_K_LOW_M and m <= 32) or triton.cdiv(w.shape[1], cfg.bn) * num_bm * cfg.split <= sms or (m <= 16 and wide_n_at_low_m(x.device.index)):
-        return block_m
-    return 0
+    return block_m if rule(m, k, cfg, triton.cdiv(w.shape[1], cfg.bn) * num_bm * cfg.split, sms) else 0
 
 
 def launch_split_k_linear(x: torch.Tensor, w: torch.Tensor, bias: torch.Tensor | None, out: torch.Tensor, block_m: int) -> None:
