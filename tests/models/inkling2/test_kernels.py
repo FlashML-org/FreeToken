@@ -17,9 +17,9 @@ from freetoken.kernel.triton.inkling2 import (  # noqa: E402
     EPI_L2_CLIP,
     EPI_RESIDUAL,
     EPI_RMS_NORM,
-    _decode_split_caps,
     attn_res,
     decode_attention,
+    decode_bias,
     extend_attention,
     short_conv,
 )
@@ -143,13 +143,10 @@ def test_extend_attention_batches_requests(window, kv_format, splits):
         torch.testing.assert_close(out[lo:hi].float(), want.float(), atol=2e-2, rtol=2e-2)
 
 
-def _two_round_pairs():
-    """Fewest [33, 600] pairs to add to the 4-request decode batch so long full-layer requests take a second round of splits."""
-    for n in range(1, 256):
-        cap, short = _decode_split_caps(4 + 2 * n, HKV, None, torch.cuda.current_device())
-        if cap > short:
-            return n
-    raise AssertionError("no batch width takes two rounds of splits on this GPU")
+def wide_pairs():
+    """[33, 600] pairs that make the 4-request decode batch at least as wide as a wave of 4-warp stage 1 CTAs per KV head, so every full-layer request takes one split."""
+    props = torch.cuda.get_device_properties(DEV)
+    return -(-props.multi_processor_count * (props.max_threads_per_multi_processor // 128) // HKV // 2)
 
 
 @pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "int8_per_token_head"])
@@ -161,7 +158,7 @@ def test_decode_attention_splits_match_the_reference(window, kv_format, wide, ro
     torch.manual_seed(1)
     lens = [1, 290, 1500, 4000]
     if wide:
-        lens += [33, 600] * _two_round_pairs()
+        lens += [33, 600] * wide_pairs()
     q_lens = [min(rows, n) for n in lens]
     B, T = len(lens), sum(q_lens)
     slots, k_cache, v_cache, quant, k_rows, v_rows, _, _ = _paged(sum(lens), kv_format)
@@ -170,11 +167,14 @@ def test_decode_attention_splits_match_the_reference(window, kv_format, wide, ro
     qo_indptr = torch.tensor([0, *torch.tensor(q_lens).cumsum(0).tolist()], **i32)
     q = torch.randn(T, HQ, D, device=DEV).bfloat16()
     gate = torch.randn(T, HQ * D, device=DEV).bfloat16()
-    bias = torch.randn(T, HQ, E, device=DEV).bfloat16()
+    rel = torch.randn(T, HQ, 16, device=DEV).bfloat16()
+    rel_proj = (torch.randn(16, E, device=DEV) / 4).bfloat16()
+    bias = (rel.float() @ rel_proj.float()).bfloat16()
     sinks = torch.randn(T, HQ, device=DEV) + 6
     out = torch.empty(T, HQ * D, device=DEV, dtype=torch.bfloat16)
     multi = dict(qo_indptr=qo_indptr, max_q_len=rows) if rows > 1 else {}
-    decode_attention(q, k_cache, v_cache, gate, bias, sinks, indptr, slots, D**-0.5, window, E, out, **quant, **multi)
+    rows_bias = decode_bias(rel, rel_proj, indptr, window, **multi)
+    decode_attention(q, k_cache, v_cache, gate, rows_bias, sinks, indptr, slots, D**-0.5, window, E, out, **quant, **multi)
     # a request's rows are its newest keys
     pos = torch.cat([torch.arange(n - t, n, device=DEV) for n, t in zip(lens, q_lens)])
     for b in range(B):
@@ -188,7 +188,8 @@ def test_decode_attention_splits_match_the_reference(window, kv_format, wide, ro
     req = torch.repeat_interleave(torch.arange(B), torch.tensor(q_lens)).tolist()
     seen = torch.cat([slots[int(indptr[b]) : int(indptr[b]) + p + 1] for b, p in zip(req, pos.tolist())])
     single = torch.empty_like(out)
-    decode_attention(q, k_cache, v_cache, gate, bias, sinks, torch.cat([pos.new_zeros(1), (pos + 1).cumsum(0)]).int(), seen,
+    single_indptr = torch.cat([pos.new_zeros(1), (pos + 1).cumsum(0)]).int()
+    decode_attention(q, k_cache, v_cache, gate, decode_bias(rel, rel_proj, single_indptr, window), sinks, single_indptr, seen,
                      D**-0.5, window, E, single, **quant)
     torch.testing.assert_close(out.float(), single.float(), atol=2e-2, rtol=2e-2)
     if kv_format == "none":
