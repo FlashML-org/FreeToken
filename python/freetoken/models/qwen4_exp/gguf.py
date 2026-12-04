@@ -2,6 +2,7 @@
 
 The llama.cpp converter (conversion/qwen.py, conversion/qwen4exp.py) stores every zero-centred norm as ``w + 1``, ``A_log`` as ``-exp(A_log)``, the squeezed conv kernels, the indexer projection split into q and k, and the GDN value heads in tiled order (k-head minor). Row reorders are undone on the packed bytes; ``ssm_out`` keeps its tiled columns and the GDN layer permutes its input instead (``Qwen4ExpArgs.gdn_out_heads_tiled``).
 Files converted since 2026-10-25 store matrices that read the same input as one tensor (``_MERGED``); files converted before keep them split, and both load.
+The MTP layer is a ``nextn`` block after the decoder, in the trunk file or in an ``mtp-*.gguf`` sidecar.
 """
 
 from __future__ import annotations
@@ -15,15 +16,17 @@ import torch
 
 from freetoken.layers.quantization.ggml_types import is_quantized
 from freetoken.models.gguf.mmproj import find_mmproj, log_mmproj
-from freetoken.models.gguf.reader import GgufTensorInfo, gguf_tensor_index
-from freetoken.models.gguf.tensors import check_scales, float_tensor, fused, matrix
+from freetoken.models.gguf.reader import GgufTensorInfo, gguf_tensor_index, load_gguf_metadata
+from freetoken.models.gguf.tensors import check_scales, float_tensor, fused, matrix, matrix_columns
 from freetoken.models.qwen3_vl.gguf import gguf_mm_config, iter_mmproj_weights
 
 from .config import parse_config
 
 if TYPE_CHECKING:
+    from freetoken.layers.quantization import GGUFConfig
     from freetoken.models.config import ModelConfig
     from freetoken.models.gguf.config import GgufConfigShim
+    from freetoken.moe.expert_banks import ExpertBanks
 
 _ARCH = "qwen4exp"
 
@@ -81,6 +84,14 @@ _MERGED: dict[str, tuple[str, str]] = {
     "ssm_beta_alpha": ("ssm_beta", "ssm_alpha"),
 }
 _MERGED_INTO = {part: merged for merged, parts in _MERGED.items() for part in parts}
+# the MTP draft's layer reads the nextn block: the same leaves under mtp.layers.0, plus its own input and head projections
+_MTP_LAYER_RE = re.compile(r"^mtp\.layers\.0\.(.+)$")
+_MTP_LEAVES: dict[str, str] = {
+    "mtp.fc_embedding": "nextn.eh_proj",
+    "mtp.fc_hidden": "nextn.eh_proj",
+    "mtp.hyper_connection_mixer.input_mix_weight_down": "nextn.hc_head_down",
+    "mtp.hyper_connection_mixer.input_mix_weight_up": "nextn.hc_head_up",
+}
 
 
 def _block_tensors(blk: str, leaf: str, tensors: dict[str, int]) -> tuple[str, ...]:
@@ -92,10 +103,22 @@ def _block_tensors(blk: str, leaf: str, tensors: dict[str, int]) -> tuple[str, .
     return tuple(names)
 
 
+def _nextn_blk(tensors: dict[str, int]) -> str | None:
+    """The block whose ``nextn`` tensors the MTP draft reads (``blk.40``), or None in a file without them."""
+    return next((name.split(".nextn.")[0] for name in tensors if name.endswith(".nextn.eh_proj.weight")), None)
+
+
 def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
     """Checkpoint module name -> the GGUF tensors (without ``.weight``) that store it; empty for modules the GGUF has no matrix for."""
     if name in _TOP_LEAVES:
         return _TOP_LEAVES[name]
+    if name in _MTP_LEAVES or _MTP_LAYER_RE.match(name):
+        nextn = _nextn_blk(tensors)
+        if nextn is None:
+            return ()
+        if name in _MTP_LEAVES:
+            return (f"{nextn}.{_MTP_LEAVES[name]}",)
+        return _block_tensors(nextn, _MTP_LAYER_RE.match(name).group(1), tensors)
     m = _LAYER_RE.match(name)
     if m is None:
         return ()
@@ -223,7 +246,7 @@ def _iter_block(
     config: ModelConfig,
     layer_id: int,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """One decoder block (GDN or QSA, the MLP without routed experts, both hyper-connections, PLE) as ``{pre}.*`` entries."""
+    """One decoder block (GDN or QSA, the MLP without routed experts, both hyper-connections, PLE) as ``{pre}.*`` entries; the trunk loop and the nextn draft reader share it."""
     hidden = config.hidden_size
     args = config.qwen4_args
 
@@ -329,6 +352,7 @@ def iter_gguf_weights(
         yield from fused(f"model.hyper_connection_mixer.input_mix_weight_{proj}", [info], [matrix(info)], k)
     yield "model.hyper_connection_mixer.hc_norm.weight", _norm(index, "output_hc_norm")
 
+    # a nextn block after the decoder (block_count counts it) is the MTP draft's, read by iter_nextn_weights
     for layer in range(config.num_layers):
         yield from _iter_block(index, md, f"blk.{layer}", f"model.layers.{layer}", config, layer)
 
@@ -340,4 +364,61 @@ def ple_table_info(model_path: str) -> GgufTensorInfo:
     return gguf_tensor_index(model_path)["per_layer_token_embd.weight"]
 
 
-__all__ = ["gguf_mm_config", "iter_gguf_weights", "parse_gguf_config", "ple_table_info", "to_gguf"]
+# ----------------------------------------------------------------------------------------------
+# The MTP (nextn) block: in the trunk after the last decoder layer, or alone in an mtp-*.gguf sidecar
+# ----------------------------------------------------------------------------------------------
+
+def nextn_block_index(model_path: str) -> int:
+    """The block that carries the nextn tensors; parse_gguf_config subtracts the same count from block_count."""
+    md = load_gguf_metadata(model_path)
+    nextn = int(md.get(f"{_ARCH}.nextn_predict_layers", 0))
+    if nextn == 0:
+        raise ValueError(
+            f"{model_path}: no MTP (nextn) block to draft from: pass the model's mtp-*.gguf (or a Strata MTP pack) "
+            "with --speculative-draft-model-path"
+        )
+    if nextn > 1:
+        raise ValueError(f"{model_path}: {nextn} nextn layers, but the MTP draft reads exactly one")
+    return int(md[f"{_ARCH}.block_count"]) - nextn
+
+
+def iter_nextn_weights(model_path: str, config: ModelConfig) -> Iterator[tuple[str, torch.Tensor]]:
+    """The nextn block as Qwen4ExpMTPDraft names it (``config`` is the draft's); its routed experts load as resident banks (``nextn_expert_banks``)."""
+    blk = f"blk.{nextn_block_index(model_path)}"
+    index = gguf_tensor_index(model_path)
+    if f"{blk}.nextn.eh_proj.weight" not in index:
+        raise ValueError(f"{model_path}: {blk} has no nextn tensors")
+    hidden, args = config.hidden_size, config.qwen4_args
+    # eh_proj is cat([fc_embedding, fc_hidden], dim=1): input columns [0, H) and [H, 2H)
+    eh = _info(index, f"{blk}.nextn.eh_proj")
+    for i, name in enumerate(("fc_embedding", "fc_hidden")):
+        yield from fused(name, [eh], [matrix_columns(eh, i * hidden, (i + 1) * hidden)], hidden)
+    yield "pre_fc_norm_embedding.weight", _norm(index, f"{blk}.nextn.enorm")
+    yield "pre_fc_norm_hidden.weight", _norm(index, f"{blk}.nextn.hnorm")
+    for proj, k in (("down", hidden * args.hc_count), ("up", args.hc_lowrank)):
+        info = _info(index, f"{blk}.nextn.hc_head_{proj}")
+        yield from fused(f"hyper_connection_mixer.input_mix_weight_{proj}", [info], [matrix(info)], k)
+    yield "hyper_connection_mixer.hc_norm.weight", _norm(index, f"{blk}.nextn.hc_head_norm")
+    # the draft's one layer is QSA (layer id 0 of its config) and reads no PLE
+    yield from _iter_block(index, load_gguf_metadata(model_path), blk, "layers.0", config, 0)
+
+
+def nextn_expert_banks(model_path: str, device: torch.device) -> ExpertBanks:
+    """The nextn block's stacked experts as the draft's one resident ggml bank set."""
+    from freetoken.models.gguf.experts import load_gguf_expert_banks
+
+    return load_gguf_expert_banks(model_path, 1, first_layer=nextn_block_index(model_path), device=device)
+
+
+def nextn_quant(model_path: str) -> GGUFConfig:
+    """The draft's quant over its own file's tensor table: the trunk's for an in-file block, the sidecar's for an mtp-*.gguf at another ggml mix."""
+    from freetoken.models.gguf.config import GGUF_ARCH_TO_REGISTRY
+    from freetoken.models.register import checkpoint_quant_config, get_model_spec
+
+    return checkpoint_quant_config(model_path, SimpleNamespace(model_path=model_path), get_model_spec(GGUF_ARCH_TO_REGISTRY[_ARCH]))
+
+
+__all__ = [
+    "gguf_mm_config", "iter_gguf_weights", "iter_nextn_weights", "nextn_block_index", "nextn_expert_banks", "nextn_quant",
+    "parse_gguf_config", "ple_table_info", "to_gguf",
+]
