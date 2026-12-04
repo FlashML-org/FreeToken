@@ -40,7 +40,7 @@ def test_a_local_layer_reads_the_window_before_its_block(start):
         assert got == [int(table[row, q]) + 5 for q in range(max(0, p - window), p)], (row, p)
 
 
-_SCRIPT = r'''
+SCRIPT = r'''
 import json, sys
 import torch
 from freetoken.core import SamplingParams
@@ -142,7 +142,7 @@ print("RESULT " + json.dumps({"name": "cross_request", "hit": hit, "expect": len
 @pytest.fixture(scope="module")
 def results() -> dict:
     run = subprocess.run(
-        [sys.executable, "-c", _SCRIPT, CHECKPOINT],
+        [sys.executable, "-c", SCRIPT, CHECKPOINT],
         capture_output=True, text=True, timeout=1800, env={**os.environ, "PYTHONPATH": os.environ.get("PYTHONPATH", "")},
     )
     assert run.returncode == 0, run.stderr[-3000:]

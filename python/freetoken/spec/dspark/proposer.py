@@ -8,11 +8,13 @@ it only, so no lookahead key is needed.
 
 from __future__ import annotations
 
+import itertools
 from dataclasses import replace
 from typing import TYPE_CHECKING, ClassVar, List
 
 import torch
 
+from freetoken.engine.sample import make_device_tensor
 from freetoken.kernel.triton.attention import extend_paged_attention
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.utils import init_logger
@@ -208,9 +210,9 @@ class DSparkProposer(Proposer):
             )
         n = sink.buffer.shape[0]
         self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n])
-        last = torch.tensor([m for _, m in spans], pin_memory=True).cumsum(0) - 1
-        table = torch.tensor([row for row, _ in spans], pin_memory=True)
-        self.f_rnn[table.to(self.device, non_blocking=True)] = self.draft.f_rnn(sink.buffer[last.to(self.device, non_blocking=True)])
+        last = make_device_tensor(list(itertools.accumulate(m for _, m in spans)), torch.int64, self.device) - 1
+        table = make_device_tensor([row for row, _ in spans], torch.int64, self.device)
+        self.f_rnn[table] = self.draft.f_rnn(sink.buffer[last])
 
     def advance_context(self, n: int, bs: int, positions: torch.Tensor, out_loc: torch.Tensor, emitted: torch.Tensor, rows: torch.Tensor) -> None:
         """The first ``n`` verify rows' context K/V, and each of the ``bs`` requests' Markov context from its last accepted row."""
