@@ -10,6 +10,7 @@ back at the store, so they agree to fp32 rounding.
 
 from __future__ import annotations
 
+import os
 from typing import TYPE_CHECKING, Tuple
 
 import torch
@@ -21,9 +22,14 @@ from freetoken.kernel.triton.hc import (
     hc_silu,
 )
 from freetoken.layers import BaseOP, LinearReplicated
+from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
+from freetoken.utils.arch import get_rocm_gfx_arch
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
+
+
+_USE_RDNA4_DECODE = os.getenv("FREETOKEN_RDNA4_QWEN4_DECODE") in ("hc", "fast")
 
 
 def grouped_plus_one_rms_norm(
@@ -123,7 +129,21 @@ class GatedResidual(BaseOP):
     def _mix_kernel(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         lora, s = self._down(rn)
-        gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))
+        up = self.input_mix_weight_up
+        if (
+            _USE_RDNA4_DECODE
+            and self.hc_count == 4
+            and rn.shape == (1, 8192) and lora.shape == (1, 256)
+            and isinstance(up.quant_method, UnquantizedLinearMethod)
+            and up.bias is None and up.weight.shape == (8192, 256)
+            and rn.dtype == lora.dtype == up.weight.dtype == torch.bfloat16
+            and rn.is_contiguous() and lora.is_contiguous() and up.weight.is_contiguous()
+            and get_rocm_gfx_arch() == "gfx1201"
+        ):
+            from freetoken.kernel.triton.gfx1201_hc_decode import up_mix
+
+            return up_mix(lora, up.weight, rn), s
+        gate = up.forward(hc_silu(lora, self.hc_count))
         return hc_gate_mix(rn, gate, self.hc_count), s
 
     def _mix_torch(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:

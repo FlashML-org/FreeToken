@@ -7,6 +7,7 @@ The kernels are templates (:mod:`freetoken.kernel.triton.nvfp4_fused_moe`, :mod:
 from __future__ import annotations
 
 import functools
+import os
 import re
 from dataclasses import dataclass, replace
 from typing import Any, Dict, Tuple
@@ -25,8 +26,10 @@ from freetoken.kernel.triton.nvfp4_fused_moe import (
     _prefill_nvfp4_moe_kernel,
 )
 from freetoken.utils import init_logger
+from freetoken.utils.arch import get_rocm_gfx_arch
 
 logger = init_logger(__name__)
+_USE_RDNA4_DECODE = os.getenv("FREETOKEN_RDNA4_QWEN4_DECODE") == "fast"
 
 # Decode is captured into a CUDA graph, so the config must be fixed (no triton.autotune,
 # which benchmarks at run time). Tuned offline against the NVFP4 decode kernels.
@@ -117,6 +120,17 @@ def decode_gemm_marlin(
     block_n = _DECODE_MARLIN_DEEPK_BLOCK_N if deep_k else _DECODE_MARLIN_BLOCK_N
     block_kw = _DECODE_MARLIN_DEEPK_BLOCK_KW if deep_k else _DECODE_MARLIN_BLOCK_KW
     unroll = _DECODE_MARLIN_DEEPK_UNROLL if deep_k else _DECODE_MARLIN_UNROLL
+    warps = _DECODE_MARLIN_WARPS
+    if (
+        _USE_RDNA4_DECODE
+        and M == 1 and top_k == 8
+        and a.dtype == torch.bfloat16
+        and get_rocm_gfx_arch() == "gfx1201"
+    ):
+        if (N, K) == (1024, 2048) and not a_row_is_route:
+            block_n, block_kw, unroll, warps = 8, 64, 2, 8
+        elif (N, K) == (2048, 512) and a_row_is_route:
+            block_n, block_kw, unroll, warps = 16, 32, 1, 2
     # int64 activation loads need contiguous 16-bit rows that start 16-byte aligned
     a_wide = (
         a.dtype in (torch.bfloat16, torch.float16)
@@ -141,7 +155,7 @@ def decode_gemm_marlin(
         A_WIDE=a_wide,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         compute_type=_tl_dtype(c.dtype),
-        num_warps=_DECODE_MARLIN_WARPS,
+        num_warps=warps,
     )
 
 
