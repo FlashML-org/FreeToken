@@ -103,12 +103,11 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         t = view.tensors
         # the resident layer picks the split-K decode kernel by token count, not by phase
         decode = x.shape[0] <= MXFP4_DECODE_MAX_TOKENS if is_resident(layer) else not is_prefill
-        run = run_mxfp4_splitk_decode_experts if decode else run_mxfp4_prefill_experts_t
-        return run(
-            x, topk_weights, topk_ids,
-            t["gate_up"], t["gate_up_scale"], t["gate_up_bias"], t["down"], t["down_scale"], t["down_bias"],
-            top_k=layer.top_k, hidden_act_alpha=float(layer.alpha), swiglu_limit=layer.limit,
-        )
+        args = (x, topk_weights, topk_ids, t["gate_up"], t["gate_up_scale"], t["gate_up_bias"], t["down"], t["down_scale"], t["down_bias"])
+        options = dict(top_k=layer.top_k, hidden_act_alpha=float(layer.alpha), swiglu_limit=layer.limit)
+        if decode:
+            return run_mxfp4_splitk_decode_experts(*args, **options)
+        return run_mxfp4_prefill_experts_t(*args, **options, routed_experts=view.routed_experts)
 
 
 @register_method(QuantKind.MXFP4, LayerKind.MOE)

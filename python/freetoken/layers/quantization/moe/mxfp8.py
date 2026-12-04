@@ -57,7 +57,7 @@ class TritonMxfp8MoEKernel(MoEKernel):
         alpha, limit = float(layer.alpha), limit_or_inf(layer)
         if is_prefill:
             n = view.n if view.n is not None else layer.num_experts
-            return fused_experts_mxfp8(x, *banks, topk_weights, topk_ids, n, layer.activation, alpha, limit)
+            return fused_experts_mxfp8(x, *banks, topk_weights, topk_ids, n, layer.activation, alpha, limit, routed_experts=view.routed_experts)
         return fused_experts_decode_mxfp8(x, *banks, topk_weights, topk_ids, layer.activation, alpha, limit)
 
 

@@ -96,6 +96,10 @@ class ExpertView:
     alphas: tuple[torch.Tensor, torch.Tensor] | None = None
     routed: RoutedExperts | None = None
 
+    @property
+    def routed_experts(self) -> int | None:
+        return None if self.routed is None else self.routed.count
+
 
 def fused_piece(pieces: dict[str, torch.Tensor], role: str) -> torch.Tensor:
     """A gate_up-family piece, concatenating separate gate / up pieces along the row axis."""
