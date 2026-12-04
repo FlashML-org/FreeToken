@@ -65,7 +65,7 @@ _PLE_SHARD_RE = re.compile(
     r"\.ple\.ple_embedding\.ngram_embedding\.shard_(?P<shard>\d+)\.weight$"
 )
 _PLE_SCALE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight_scale"
-_SIDE_FILE_BYTES = 4 << 30
+_PLE_FILE_BYTES = 4 << 30  # ple-table-*.safetensors written by ftw_side_files
 
 # Zero-centered Qwen4ExpTextRMSNorm weights, loaded RAW: GroupedPlusOneRMSNorm / GemmaPlusOneRMSNorm
 # and the vendored grouped_gemma_rmsnorm all apply (1+w) at runtime in fp32, so folding the +1 into
@@ -464,7 +464,7 @@ def _write_side_tensors(
                 t = f.get_tensor(key)
                 batch[key] = t
                 size += t.numel() * t.element_size()
-                if size >= _SIDE_FILE_BYTES:
+                if size >= _PLE_FILE_BYTES:
                     flush()
     flush()
     return written
