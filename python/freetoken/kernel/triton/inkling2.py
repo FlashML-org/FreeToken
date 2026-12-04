@@ -679,6 +679,11 @@ def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
+@functools.cache
+def registers_per_sm(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).regs_per_multiprocessor
+
+
 def _pow2_floor(n: int) -> int:
     return 1 << (max(1, n).bit_length() - 1)
 
@@ -737,8 +742,8 @@ def decode_attention(
     warps = 4
     launch = {}
     if rows > 1 and not is_rocm():
-        # a multi-row tile wants more registers than fit _DECODE_CTAS_PER_SM CTAs per SM (64K registers, allocated per thread in steps of 8)
-        launch["maxnreg"] = 65536 // (_DECODE_CTAS_PER_SM * 32 * warps) // 8 * 8
+        # a multi-row tile wants more registers than fit _DECODE_CTAS_PER_SM CTAs per SM (allocated per thread in steps of 8)
+        launch["maxnreg"] = registers_per_sm(q.device.index) // (_DECODE_CTAS_PER_SM * 32 * warps) // 8 * 8
     _decode_attention_stage1[(B, Hkv, cap)](
         q, k_cache, v_cache, k_scale, v_scale, bias, kv_indptr, kv_indices, part_acc, part_ml, sm_scale * _LOG2E, cap, short,
         q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), v_cache.stride(0), v_cache.stride(1),
