@@ -236,7 +236,9 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
+        if any(tag in marker for tag in (
+            "qwen4_exp", "qwen4exp", "qwen3.8-flash", "qwen4_moe", "qwen4moe", "qwen4-35b-a3b"
+        )):
             return "qwen3_coder"
         if (
             "qwen3_5" in marker
@@ -285,6 +287,8 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
+        if any(tag in marker for tag in ("qwen4_moe", "qwen4moe", "qwen4-35b-a3b")):
+            return "qwen4"
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
@@ -688,13 +692,13 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
             "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
-            "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
+            "<think> for qwen3/qwen4/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
             "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )

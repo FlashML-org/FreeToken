@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next checkpoint reader (bf16, block-fp8, ModelOpt and llm-compressor exports).
+"""Qwen3.8-Flash-Next and Qwen4 checkpoint reader (bf16 and quantized exports).
 
 Three separate paths, because the checkpoint's three weight classes live in different places:
 
@@ -25,6 +25,7 @@ from freetoken.models.qwen3_vl.weight import rename_vl_prefix
 
 from freetoken.models.config import VISION_KEY_PREFIXES
 from freetoken.models.loader import drop_page_cache, iter_weight_files
+from freetoken.moe.expert_pieces import packed_expert_source_info
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
 )
@@ -256,21 +257,22 @@ def iter_weights(
     include_non_moe: bool,
     include_vision: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Yield the dense (non-expert) weights, prefix-stripped and fused to the model's buffers.
+    """Yield the requested weights, prefix-stripped and fused to the model's buffers.
 
-    Keys keep the checkpoint's module names below the stripped prefix, so the emitted set is the model's state dict minus the routed experts.
+    The non-expert keys match the model's state dict.
     Each Linear is read under the scheme the checkpoint's QuantConfig gives it, the same answer the model built its buffers from, so bf16, per-channel / per-tensor fp8, block-fp8, MXFP8 and NVFP4 projections in any mix land as the model's state dict.
     Fusions, per role: attention q|k|v -> ``qkv_proj``; GDN ``in_proj_{qkv,z,b,a}`` -> ``in_proj``, or ``in_proj_qkvz`` + ``in_proj_ba`` when qkv|z is quantized; shared-expert gate|up -> ``gate_up_proj``; each per-layer HC's ``input_mix_weight_down`` | ``block_inject_weight`` -> a zero-padded ``input_mix_weight_down_block_inject``.
-    ``include_moe_experts`` is accepted for the loader contract but never yields anything: the routed experts are NVFP4 and always come from the offload cache's expert reader.
+    Stacked BF16 experts use the generic bank reader. Quantized per-expert tensors use the family's expert readers.
     """
     if get_tp_info().size > 1:
         raise NotImplementedError("qwen4_exp weight loading supports TP=1 only")
-    if not include_non_moe:
+    if not (include_non_moe or include_moe_experts):
         return
 
     hf_config = cached_load_hf_config(model_path)
     spec = get_model_spec(hf_config.architectures[0])
     reader = _DenseReader(get_quant_config(), spec.packed_modules_mapping)
+    ple_constants = set()
     for file in tqdm(
         iter_weight_files(model_path),
         desc="Loading weights",
@@ -281,8 +283,16 @@ def iter_weights(
                 name = _rename(raw_name)
                 if name is None:
                     continue
+                if packed_expert_source_info(name) is not None:
+                    if include_moe_experts:
+                        yield name, f.get_tensor(raw_name)
+                    continue
+                if not include_non_moe:
+                    continue
                 if not include_vision and name.startswith(VISION_KEY_PREFIXES):
                     continue
+                if ".ple.ple_embedding." in name:
+                    ple_constants.add(name)
                 tensor = f.get_tensor(raw_name)
                 emitted = None if name.startswith(VISION_KEY_PREFIXES) else reader.add(name, tensor)
                 if emitted is None:
@@ -294,6 +304,27 @@ def iter_weights(
         lines = reader.missing()
         shown = "\n  ".join(lines[:8]) + (f"\n  ... {len(lines) - 8} more" if len(lines) > 8 else "")
         raise ValueError(f"checkpoint is missing tensors the quant config declares for {len(lines)} modules:\n  {shown}")
+
+    if include_non_moe and hf_config.model_type == "qwen4_moe":
+        from .config import parse_config
+        from .ple import derive_ngram_hash_constants
+
+        config = parse_config(hf_config)
+        args = config.qwen4_args
+        # The released checkpoints store the hash multipliers but omit the two
+        # per-head buffers that Transformers derives from the n-gram vocabulary.
+        for index, layer_id in enumerate(args.ple_layer_ids):
+            _, sizes, offsets = derive_ngram_hash_constants(
+                vocab_size=config.vocab_size,
+                ngram_size=args.ngram_size,
+                num_ngram_heads=args.num_ngram_heads,
+                ngram_vocab_size_base=args.ngram_vocab_size_base,
+                ple_layer_index=index,
+            )
+            for leaf, values in (("ngram_heads_vocab_sizes", sizes), ("ngram_heads_offsets", offsets)):
+                name = f"model.layers.{layer_id}.ple.ple_embedding.{leaf}"
+                if name not in ple_constants:
+                    yield name, torch.tensor(values, dtype=torch.int64, device=device)
 
 
 # routed experts: expert_pieces.iter_extra_layer_expert_pieces

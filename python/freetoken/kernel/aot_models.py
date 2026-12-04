@@ -210,6 +210,15 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
         arch_aliases=("Qwen4ExpGGUFForCausalLM",),
     ),
     AotModel(
+        name="Qwen/Qwen4-35B-A3B",
+        architecture="Qwen4MoeForConditionalGeneration",
+        hidden_size=2048,
+        kv_groups=((2, 256),),
+        top_k=8,
+        moe_intermediate_size=512,
+        expert_formats=("bf16", "fp8_block"),
+    ),
+    AotModel(
         name="google/gemma-4-26B-A4B-it",
         architecture="Gemma4ForConditionalGeneration",
         hidden_size=2816,

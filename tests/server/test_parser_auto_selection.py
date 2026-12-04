@@ -89,6 +89,10 @@ def test_qwen3_5_is_not_shadowed_by_the_generic_qwen_branch():
     assert _inferred("Qwen3MoeForCausalLM")[0] == "qwen25"
 
 
+def test_qwen4_moe_uses_xml_tools_and_qwen4_reasoning():
+    assert _inferred("Qwen4MoeForConditionalGeneration") == ("qwen3_coder", "qwen4")
+
+
 def test_deepseek_v41_is_not_shadowed_by_the_v4_branch():
     """V4.1's DSML leads every tag name with a space; the V4 arm (``"v4"`` is a substring of
     ``"v41"``) would hand it a tool parser that never sees a call."""

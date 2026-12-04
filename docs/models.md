@@ -24,6 +24,24 @@ for them; other checkpoints of the same architectures work too.
 | Inkling 2 Mini | [thinkingmachines/Inkling-2-Mini](https://huggingface.co/thinkingmachines/Inkling-2-Mini) |
 | Ripple-65B Preview | [ricursiveAI/Ripple-65B-Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview), [ricursiveAI/Ripple-65B-Preview-NVFP4](https://huggingface.co/ricursiveAI/Ripple-65B-Preview-NVFP4), [AtomicChat/Ripple-65B-Preview-GGUF](https://huggingface.co/AtomicChat/Ripple-65B-Preview-GGUF) |
 
+### Qwen4-35B-A3B
+
+FreeToken loads the official [FP8](https://huggingface.co/Qwen/Qwen4-35B-A3B-FP8)
+and [BF16](https://huggingface.co/Qwen/Qwen4-35B-A3B) safetensors checkpoints.
+The `qwen4` extra supplies the dependencies for the checkpoint's native Python tokenizer.
+From the FreeToken checkout:
+
+```bash
+uv pip install -e '.[accel,qwen4]'
+ft serve --model Qwen/Qwen4-35B-A3B-FP8
+```
+
+The PLE n-gram table takes about 19 GiB in FP8 or 38 GiB in BF16. The default
+`--ple-backend disk` reads rows on demand. `--ple-backend pinned` loads the table into pinned host RAM.
+FreeToken uses the checkpoint's image processor for image inputs. CPU verification covered the
+checkpoint headers, model geometry, tokenizer, and image preprocessing. Generating with the
+full checkpoint, including MTP, still needs GPU validation.
+
 ### GGUF
 
 `--model` takes a local `.gguf` file; for a split GGUF, pass its first file (`*-00001-of-0000N.gguf`) with the others beside it.

@@ -74,6 +74,9 @@ ft = "freetoken.cli:main"
 
 [project.optional-dependencies]
 dev = ["pytest>=6.0"]
+# The official HF Qwen4 tokenizer uses tiktoken. Transformers also checks its
+# lazy xgrammar import when loading the checkpoint's tokenizer module.
+qwen4 = ["tiktoken>=0.12,<1", "xgrammar>=0.2,<1"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install
 # `freetoken[accel]` for the full native fast path.

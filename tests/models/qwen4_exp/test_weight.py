@@ -16,6 +16,8 @@ from safetensors.torch import save_file
 
 from freetoken.distributed import set_tp_info, try_get_tp_info
 from freetoken.kernel.aot_models import SUPPORTED_MODELS, expert_bank_row_bytes
+from freetoken.layers.quantization import QuantKind
+from freetoken.models.qwen4_exp.config import parse_config
 from freetoken.models.qwen4_exp.weight import (
     _ZERO_CENTERED_NORM_SUFFIXES,
     _DenseReader,
@@ -24,7 +26,9 @@ from freetoken.models.qwen4_exp.weight import (
     nvfp4_expert_spec,
 )
 from freetoken.models.register import get_model_spec
+from freetoken.moe.expert_pieces import iter_expert_pieces
 from freetoken.moe.host_banks import HostBank, read_range_into
+from freetoken.utils import cached_load_hf_config
 
 from .common import LM, RADIXARK_NVFP4, hf_config, install_quant_config, meta_state_dict, mixed_precision_quant
 
@@ -393,6 +397,34 @@ def test_gdn_gated_norm_passes_through(loaded, checkpoint):
 def test_hash_constants_stay_int64(loaded):
     for leaf in ("layer_multipliers", "ngram_heads_offsets", "ngram_heads_vocab_sizes"):
         assert loaded[f"model.layers.0.ple.ple_embedding.{leaf}"].dtype is torch.int64
+
+
+def test_qwen4_bf16_routes_stacked_experts_and_restores_ple_buffers(tmp_path):
+    prefix = f"{LM}.layers.0"
+    gate_up = _bf16(E, 2 * I, H)
+    down = _bf16(E, H, I)
+    raw = {
+        f"{prefix}.mlp.experts.gate_up_proj": gate_up,
+        f"{prefix}.mlp.experts.down_proj": down,
+        f"{prefix}.ple.ple_embedding.layer_multipliers": torch.tensor([11, 17, 29]),
+    }
+    folder, _ = _write_checkpoint(tmp_path, raw, None)
+    cfg = _config_json(None)
+    cfg.update(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"])
+    cfg["text_config"].update(ngram_size=3, heads_per_ngram=2, ngram_vocab_size_base=5)
+    (tmp_path / "config.json").write_text(json.dumps(cfg))
+    install_quant_config(folder)
+    config = parse_config(cached_load_hf_config(folder))
+    [(layer, lo, hi, weights)] = iter_expert_pieces(folder, config, QuantKind.NONE)
+    assert (layer, lo, hi) == (0, 0, E)
+    torch.testing.assert_close(weights["gate_up"], gate_up)
+    torch.testing.assert_close(weights["down"], down)
+    dense = dict(iter_weights(folder, torch.device("cpu"), include_moe_experts=False, include_non_moe=True))
+    prefix = "model.layers.0.ple.ple_embedding"
+    assert set(dense) == {f"{prefix}.{key}" for key in ("layer_multipliers", "ngram_heads_vocab_sizes", "ngram_heads_offsets")}
+    torch.testing.assert_close(dense[f"{prefix}.layer_multipliers"], torch.tensor([11, 17, 29]))
+    torch.testing.assert_close(dense[f"{prefix}.ngram_heads_vocab_sizes"], torch.tensor([5, 7, 11, 13]))
+    torch.testing.assert_close(dense[f"{prefix}.ngram_heads_offsets"], torch.tensor([0, 5, 12, 23]))
 
 
 def test_load_ple_table_concatenates_shards_in_index_order(checkpoint):

@@ -20,6 +20,13 @@ def _stream(parser: ReasoningParser, chunks):
     return reasoning, content
 
 
+@pytest.mark.parametrize("kwargs", [{"enable_thinking": False}, {"reasoning_effort": "off"}])
+def test_qwen4_keeps_visible_output_when_the_template_prefills_empty_thinking(kwargs):
+    spec = GenSpec(messages=[], sampling_params=SimpleNamespace(), chat_template_kwargs=kwargs)
+    state = SimpleNamespace(config=SimpleNamespace(reasoning_parser="qwen4"))
+    assert _stream(_make_reasoning_parser(spec, state), ["The answer ", "is 42."]) == ("", "The answer is 42.")
+
+
 @pytest.mark.parametrize("kwargs", [{}, {"enable_thinking": True}, {"enable_thinking": False}])
 @pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "read"}}]])
 @pytest.mark.parametrize("family", ["flint", "ricursive"])

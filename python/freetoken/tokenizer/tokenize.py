@@ -57,6 +57,7 @@ class TokenizeManager:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
         self._dsv4_encoder = _load_dsv4_encoder_if_needed(tokenizer)
+        self._qwen4_tokenizer = type(tokenizer).__name__ == "Qwen4Tokenizer"
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -68,18 +69,18 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            prompt = self.render_prompt(msg)
-            # A jinja chat template owns every special token (HF's apply_chat_template
-            # tokenizes with add_special_tokens=False for the same reason): tokenizers
-            # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
-            # the template already rendered one. Raw-string prompts and the dsv4
-            # encoder path keep the default.
-            templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-            input_ids: torch.Tensor = (  # type: ignore
-                self.tokenizer.encode(
+            if self._qwen4_tokenizer and isinstance(msg.text, list):
+                messages, kwargs = self._prepare_chat(msg)
+                # The native encoder distinguishes literal text from protocol
+                # markers. Encoding its rendered string loses that distinction.
+                input_ids = self._qwen4_template(messages, msg.tools, kwargs, tokenize=True)
+            else:
+                prompt = self.render_prompt(msg)
+                # Templates already render their BOS where required.
+                templated = isinstance(msg.text, list) and self._dsv4_encoder is None
+                input_ids = self.tokenizer.encode(
                     prompt, return_tensors="pt", add_special_tokens=not templated
                 )
-            )
             input_ids = input_ids.view(-1).to(torch.int32)
             if msg.images:
                 if self.mm_processor is None:
@@ -108,6 +109,10 @@ class TokenizeManager:
         validation, count_tokens) must quantize identically."""
         if not isinstance(msg.text, list):
             return msg.text
+        messages, kwargs = self._prepare_chat(msg)
+        return self._render(messages, msg.tools, kwargs, images=msg.images)
+
+    def _prepare_chat(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         if kwargs.get("enable_thinking") is False:
             kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
@@ -120,7 +125,35 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return self._render(messages, msg.tools, kwargs, images=msg.images)
+        return messages, kwargs
+
+    def _qwen4_template(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        kwargs: dict[str, Any],
+        *,
+        tokenize: bool,
+    ) -> Any:
+        # Image bytes reach the tokenizer in request order. An unresolved tool
+        # result keeps its entire run in that same order in the Qwen4 encoder.
+        messages = [
+            {**message, "tool_call_id": None}
+            if message.get("role") == "tool"
+            and isinstance(message.get("content"), list)
+            and any(isinstance(part, dict) and part.get("type") == "image" for part in message["content"])
+            else message
+            for message in messages
+        ]
+        controls = {
+            key: kwargs[key]
+            for key in ("enable_thinking", "reasoning_effort", "preserve_thinking")
+            if key in kwargs
+        }
+        return self.tokenizer.apply_chat_template(
+            messages, tools=tools, add_generation_prompt=True, tokenize=tokenize,
+            return_tensors="pt" if tokenize else None, **controls,
+        )
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -148,6 +181,8 @@ class TokenizeManager:
             return _apply_dsv4_chat_encoder(
                 self._dsv4_encoder, messages, tools, chat_template_kwargs, images=images
             )
+        if self._qwen4_tokenizer:
+            return self._qwen4_template(messages, tools, chat_template_kwargs, tokenize=False)
         if any(m.get("role") == "developer" for m in messages):
             # OpenAI's "developer" is the newer spelling of "system". Templates that do not
             # name it drop it, raise on it, or render it as a role the model never saw.
@@ -205,6 +240,8 @@ class TokenizeManager:
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs.get("reasoning_effort")
+        if self._qwen4_tokenizer and raw == "off":
+            return chat_template_kwargs
         mapped = quantize_effort(raw, self.effort_profile())
         if mapped == raw:
             return chat_template_kwargs
