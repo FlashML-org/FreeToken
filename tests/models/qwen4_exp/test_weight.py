@@ -624,3 +624,193 @@ def test_checkpoint_disagreeing_with_its_quant_config_is_rejected(tmp_path, quan
     (tmp_path / "config.json").write_text(json.dumps(_config_json(quantization_config)))
     with pytest.raises(ValueError, match=match):
         _load(str(tmp_path))
+
+
+# =====================================================================================
+# llama.cpp qwen4exp GGUF files: shared-input tensors merged or split, and the nextn MTP
+# block in the trunk or in an mtp-*.gguf sidecar. One toy file per layout, tensors in the
+# released files' ggml type mix (Q8_0 stands in for the K-quants gguf-py cannot write).
+# =====================================================================================
+
+G_F32, G_BF16, G_Q8_0, G_Q5_K = 0, 30, 8, 13  # ggml types
+G_E, G_I = 4, 32  # routed experts and expert / shared-expert width: Q8_0 down rows need K % 32 == 0
+G_IH = 2  # indexer heads
+G_V = 256  # vocab
+G_PLE_DIM = 16  # embedding_length_per_layer_input: ple_embed_dim = 16 * (3 - 1) * 2 = 64
+G_NEXTN = 2  # the nextn block follows decoder blocks 0 (GDN + PLE) and 1 (QSA)
+
+
+def _g_kv(value) -> tuple[int, bytes]:
+    import struct
+
+    if isinstance(value, str):
+        return 8, struct.pack("<Q", len(value)) + value.encode()
+    if isinstance(value, float):
+        return 6, struct.pack("<f", value)
+    if isinstance(value, (list, tuple)):
+        # u64 when a value needs it: the PLE hash multipliers are 45-bit
+        wide = any(int(v) >= 1 << 32 for v in value)
+        fmt, vtype = ("<Q", 10) if wide else ("<I", 4)
+        return 9, struct.pack("<IQ", vtype, len(value)) + b"".join(struct.pack(fmt, int(v)) for v in value)
+    return 4, struct.pack("<I", int(value))
+
+
+def _g_write(path, kv: dict, tensors: dict[str, tuple[int, torch.Tensor]]) -> str:
+    """A minimal qwen4exp GGUF: header, the given KVs and tensors ``name -> (ggml type, torch-order tensor or packed rows)``."""
+    import struct
+
+    from freetoken.third_party.gguf import GGML_QUANT_SIZES, GGMLQuantizationType, quants
+
+    path.parent.mkdir(parents=True, exist_ok=True)
+    out = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv) + 1))
+    for name, (vtype, payload) in [("general.architecture", _g_kv("qwen4exp")), *((f"qwen4exp.{k}", _g_kv(v)) for k, v in kv.items())]:
+        out += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<I", vtype) + payload
+    data, infos = bytearray(), []
+    for name, (ggml_type, t) in tensors.items():
+        if t.dtype is torch.uint8:  # already packed rows: ne comes from the row count and the type's block geometry
+            block, size = GGML_QUANT_SIZES[GGMLQuantizationType(ggml_type)]
+            ne, raw = (t.shape[1] // size * block, t.shape[0]), t.numpy().tobytes()
+        elif ggml_type == G_F32:
+            ne, raw = tuple(reversed(t.shape)), t.float().numpy().tobytes()
+        elif ggml_type == G_BF16:
+            ne, raw = tuple(reversed(t.shape)), t.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+        else:
+            ne, raw = tuple(reversed(t.shape)), quants.quantize(t.float().numpy(), GGMLQuantizationType(ggml_type)).tobytes()
+        infos.append((name, ggml_type, ne, len(data)))
+        data += raw + b"\0" * (-len(raw) % 32)
+    for name, ggml_type, ne, offset in infos:
+        out += struct.pack("<Q", len(name)) + name.encode() + struct.pack("<I", len(ne))
+        out += b"".join(struct.pack("<Q", d) for d in ne) + struct.pack("<IQ", ggml_type, offset)
+    out += b"\0" * (-len(out) % 32)
+    path.write_bytes(bytes(out + data))
+    return str(path)
+
+
+def _g_metadata(nextn: bool, ple: bool = True) -> dict:
+    kv = {
+        "block_count": G_NEXTN + nextn, "context_length": 4096, "embedding_length": H,
+        "attention.head_count": QH, "attention.head_count_kv": KVH, "attention.key_length": AHD, "attention.value_length": AHD,
+        "rope.dimension_sections": [2, 3, 3, 0], "rope.freq_base": 10000000.0, "attention.layer_norm_rms_epsilon": 1e-6,
+        "expert_count": G_E, "expert_used_count": 2, "expert_feed_forward_length": G_I, "expert_shared_feed_forward_length": G_I,
+        "ssm.conv_kernel": 4, "ssm.state_size": HD, "ssm.group_count": KH, "ssm.time_step_rank": VH, "ssm.inner_size": VH * HD,
+        "full_attention_interval": 2, "rope.dimension_count": AHD // 4,
+        "hyper_connection.count": HC, "hyper_connection.low_rank": LR,
+        "attention.indexer.head_count": G_IH, "attention.indexer.key_length": IHD, "attention.indexer.top_k": 16,
+        "attention.compress_ratios": [0, 4] + [4] * nextn,
+    }
+    if nextn:
+        kv["nextn_predict_layers"] = 1
+    if ple:  # an MTP-only file carries no PLE keys
+        kv.update({
+            "ple.layers": [0], "ple.ngram_size": 3, "ple.heads_per_ngram": 2, "ple.conv_kernel": 4, "ple.eos_token_id": 7,
+            "embedding_length_per_layer_input": G_PLE_DIM, "ple.layer_multipliers": [23703573157769, 5, 7],
+            "ple.head_vocab_sizes": [11, 13, 17, 19], "ple.head_offsets": [0, 11, 24, 41],
+        })
+    return kv
+
+
+def _g_type(leaf: str, mix: str) -> int:
+    """The ggml type of a tensor leaf: ``ggml-org`` (Q4_K_M and mtp-Q8_0: hc and beta|alpha bf16), ``unsloth`` (UD-Q4_K_XL: those quantized too) or ``bf16`` (mtp-BF16)."""
+    if leaf.endswith(("norm", "ffn_gate_inp", "ffn_gate_inp_shexp", "ssm_a", "ssm_dt.bias", "ssm_conv1d")) or leaf.startswith("ple_norm_"):
+        return G_F32
+    if mix == "bf16" or leaf in ("token_embd", "output", "ple_conv1d") or leaf.startswith("indexer."):
+        return G_BF16
+    if leaf.startswith(("hc_", "output_hc_", "nextn.hc_head_", "ssm_beta", "ssm_alpha")):
+        return G_Q8_0 if mix == "unsloth" else G_BF16
+    return G_Q8_0
+
+
+def _g_block(blk: int, gdn: bool, ple: bool) -> dict[str, torch.Tensor]:
+    """One decoder block's GGUF tensors in torch order, the shared-input pairs split; norms already stored as ``w + 1``."""
+    t = {
+        "hc_attn_down": _bf16(LR, HCH), "hc_attn_inject": _bf16(HC, HCH), "hc_attn_up": _bf16(HCH, LR), "hc_attn_norm": _bf16(HCH) + 1,
+        "hc_ffn_down": _bf16(LR, HCH), "hc_ffn_inject": _bf16(HC, HCH), "hc_ffn_up": _bf16(HCH, LR), "hc_ffn_norm": _bf16(HCH) + 1,
+        "ffn_gate_inp": _bf16(G_E, H), "ffn_gate_inp_shexp": _bf16(H),
+        "ffn_gate_shexp": _bf16(G_I, H), "ffn_up_shexp": _bf16(G_I, H), "ffn_down_shexp": _bf16(H, G_I),
+        "ffn_gate_exps": _bf16(G_E, G_I, H), "ffn_up_exps": _bf16(G_E, G_I, H), "ffn_down_exps": _bf16(G_E, H, G_I),
+    }
+    if gdn:
+        t.update({
+            "attn_qkv": _bf16(2 * KH * HD + VH * HD, H), "attn_gate": _bf16(VH * HD, H),
+            "ssm_beta": _bf16(VH, H), "ssm_alpha": _bf16(VH, H), "ssm_conv1d": _bf16(2 * KH * HD + VH * HD, 4),
+            "ssm_a": -torch.rand(VH) - 0.5, "ssm_dt.bias": _bf16(VH), "ssm_norm": _bf16(HD), "ssm_out": _bf16(H, VH * HD),
+        })
+    else:
+        t.update({
+            "attn_q": _bf16(2 * QH * AHD, H), "attn_k": _bf16(KVH * AHD, H), "attn_v": _bf16(KVH * AHD, H),
+            "attn_output": _bf16(H, QH * AHD), "attn_q_norm": _bf16(AHD) + 1, "attn_k_norm": _bf16(AHD) + 1,
+            "indexer.q_proj": _bf16(G_IH * IHD, H), "indexer.k_proj": _bf16(IHD, H),
+            "indexer.q_norm": _bf16(IHD) + 1, "indexer.k_norm": _bf16(IHD) + 1,
+        })
+    if ple:
+        width = G_PLE_DIM * 2 * 2
+        t.update({
+            "ple_key": _bf16(HCH, width), "ple_value": _bf16(H, width), "ple_conv1d": _bf16(HCH, 4),
+            "ple_norm_key": _bf16(HCH) + 1, "ple_norm_query": _bf16(HCH) + 1, "ple_norm_conv": _bf16(HCH) + 1,
+        })
+    return {f"blk.{blk}.{leaf}": v for leaf, v in t.items()}
+
+
+def _g_trunk(seed: int) -> dict[str, torch.Tensor]:
+    torch.manual_seed(seed)
+    return {
+        "token_embd": _bf16(G_V, H), "output": _bf16(G_V, H),
+        "output_hc_down": _bf16(LR, HCH), "output_hc_up": _bf16(HCH, LR), "output_hc_norm": _bf16(HCH) + 1,
+        **_g_block(0, gdn=True, ple=True), **_g_block(1, gdn=False, ple=False),
+    }
+
+
+# llama.cpp _SHARED_INPUT_MERGES, rows [first | second]
+_G_MERGES = {"hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject"), "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject"),
+             "attn_qkv_gate": ("attn_qkv", "attn_gate"), "ssm_beta_alpha": ("ssm_beta", "ssm_alpha")}
+
+
+def _g_layout(tensors: dict[str, torch.Tensor], merged: bool, mix: str) -> dict[str, tuple[int, torch.Tensor]]:
+    """The GGUF tensor table: types by ``mix``, every shared-input pair concatenated into its merged tensor when ``merged``."""
+    tensors = dict(tensors)
+    if merged:
+        for name in [n for n in tensors if n.startswith("blk.")]:
+            blk, _, leaf = name.partition(".")[2].partition(".")
+            for into, (first, second) in _G_MERGES.items():
+                if leaf == first:
+                    tensors[f"blk.{blk}.{into}"] = torch.cat([tensors.pop(name), tensors.pop(f"blk.{blk}.{second}")])
+    out = {}
+    for name, t in tensors.items():
+        leaf = name.split(".", 2)[2] if name.startswith("blk.") else name
+        out[f"{name}.weight" if leaf not in ("ssm_a", "ssm_dt.bias") else name] = (_g_type(leaf, mix), t)
+    return out
+
+
+def _g_iter(path: str) -> dict[str, torch.Tensor]:
+    from freetoken.models.qwen4_exp.gguf import iter_gguf_weights
+
+    return {n: t.clone() for n, t in iter_gguf_weights(path, torch.device("cpu"), include_moe_experts=True, include_non_moe=True, include_vision=False)}
+
+
+@pytest.mark.parametrize("mix", ["ggml-org", "unsloth", "bf16"])
+def test_merged_shared_input_tensors_load_like_split_ones(tmp_path, mix):
+    """hc down|inject, GDN qkv|gate and beta|alpha written as one tensor each (llama.cpp since 2026-10-25) fill the same state dict as
+    the split tensors of an older file, and exactly the buffers the engine builds; the quant lookup names the merged tensor.
+    Red without the merged names in parse_gguf_config's layer guard, the hc / GDN readers or to_gguf."""
+    trunk = _g_trunk(seed=11)
+    split = _g_write(tmp_path / "split" / "m.gguf", _g_metadata(nextn=False), _g_layout(trunk, merged=False, mix=mix))
+    merged = _g_write(tmp_path / "merged" / "m.gguf", _g_metadata(nextn=False), _g_layout(trunk, merged=True, mix=mix))
+    from freetoken.models.gguf.reader import gguf_tensor_index
+
+    assert "blk.0.attn_qkv_gate.weight" in gguf_tensor_index(merged) and "blk.0.attn_qkv.weight" in gguf_tensor_index(split)
+    got = {path: _g_iter(path) for path in (split, merged)}
+    assert set(got[split]) == set(got[merged])
+    for name, tensor in got[split].items():
+        assert got[merged][name].dtype is tensor.dtype and torch.equal(got[merged][name], tensor), name
+    gdn = "model.layers.0.linear_attn"
+    if mix == "bf16":
+        assert got[merged][f"{gdn}.in_proj.weight"].dtype is torch.bfloat16
+    else:
+        assert got[merged][f"{gdn}.in_proj_qkvz.weight"].dtype is torch.uint8
+    for path in (split, merged):
+        state = meta_state_dict(path)
+        assert set(got[path]) == set(state), path
+        for name, tensor in got[path].items():
+            assert tensor.shape == state[name].shape, (path, name)
+            if tensor.dtype is torch.uint8:
+                assert state[name].dtype is torch.uint8, (path, name)

@@ -1,6 +1,7 @@
-"""Qwen3.8-Flash-Next from a llama.cpp ``qwen4exp`` GGUF: config from the GGUF metadata, tensor names, and the converter's transforms undone.
+"""Qwen3.8-Flash-Next and Qwen4-35B-A3B from a llama.cpp ``qwen4exp`` GGUF: config from the GGUF metadata, tensor names, and the converter's transforms undone.
 
 The llama.cpp converter (conversion/qwen.py, conversion/qwen4exp.py) stores every zero-centred norm as ``w + 1``, ``A_log`` as ``-exp(A_log)``, the squeezed conv kernels, the indexer projection split into q and k, and the GDN value heads in tiled order (k-head minor). Row reorders are undone on the packed bytes; ``ssm_out`` keeps its tiled columns and the GDN layer permutes its input instead (``Qwen4ExpArgs.gdn_out_heads_tiled``).
+Files converted since 2026-10-25 store matrices that read the same input as one tensor (``_MERGED``); files converted before keep them split, and both load.
 """
 
 from __future__ import annotations
@@ -73,6 +74,23 @@ _TOP_LEAVES: dict[str, tuple[str, ...]] = {
     "model.language_model.hyper_connection_mixer.input_mix_weight_up": ("output_hc_up",),
 }
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
+# llama.cpp _SHARED_INPUT_MERGES: merged tensor -> its two parts, concatenated along output rows
+_MERGED: dict[str, tuple[str, str]] = {
+    "hc_attn_down_inject": ("hc_attn_down", "hc_attn_inject"),
+    "hc_ffn_down_inject": ("hc_ffn_down", "hc_ffn_inject"),
+    "attn_qkv_gate": ("attn_qkv", "attn_gate"),
+    "ssm_beta_alpha": ("ssm_beta", "ssm_alpha"),
+}
+_MERGED_INTO = {part: merged for merged, parts in _MERGED.items() for part in parts}
+
+
+def _block_tensors(blk: str, leaf: str, tensors: dict[str, int]) -> tuple[str, ...]:
+    """The GGUF tensors (without ``.weight``) of one block's module leaf, naming the merged tensor when the file has it."""
+    names = []
+    for part in _LAYER_LEAVES.get(leaf, ()):
+        merged = _MERGED_INTO.get(part)
+        names.append(f"{blk}.{merged}" if merged and f"{blk}.{merged}.weight" in tensors else f"{blk}.{part}")
+    return tuple(names)
 
 
 def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
@@ -82,7 +100,7 @@ def to_gguf(name: str, tensors: dict[str, int]) -> tuple[str, ...]:
     m = _LAYER_RE.match(name)
     if m is None:
         return ()
-    return tuple(f"blk.{m.group(1)}.{leaf}" for leaf in _LAYER_LEAVES.get(m.group(2), ()))
+    return _block_tensors(f"blk.{m.group(1)}", m.group(2), tensors)
 
 
 def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
@@ -92,7 +110,7 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
     # the PLE row sources read no weight scale, so refuse one instead of serving the table unscaled
     if "per_layer_token_embd.scale" in index:
         raise NotImplementedError(f"{shim.model_path}: a PLE table with a weight scale (per_layer_token_embd.scale) is not supported")
-    if index and "blk.0.hc_attn_down.weight" not in index:
+    if index and "blk.0.hc_attn_down.weight" not in index and "blk.0.hc_attn_down_inject.weight" not in index:
         raise NotImplementedError(f"{shim.model_path}: no decoder layer tensors (blk.0.hc_attn_down), e.g. an MTP-only draft GGUF")
     md = shim.metadata
 
@@ -173,6 +191,113 @@ def _untile(t: torch.Tensor, num_k_heads: int, head_dim: int, dim: int = 0) -> t
     return t.index_select(dim, idx)
 
 
+def _info(index: dict[str, GgufTensorInfo], name: str) -> GgufTensorInfo:
+    return index[name if name in index else f"{name}.weight"]
+
+
+def _norm(index: dict[str, GgufTensorInfo], name: str) -> torch.Tensor:
+    return float_tensor(_info(index, name)).float() - 1.0
+
+
+def _pair(index: dict[str, GgufTensorInfo], blk: str, first: str, rows: tuple[int, int]) -> tuple[GgufTensorInfo, torch.Tensor, GgufTensorInfo, torch.Tensor]:
+    """``first`` and the leaf merged after it: (info, rows) of each, sliced from the merged tensor when the file has one.
+
+    A ggml row is quantized on its own, so a row slice of the packed bytes is exact."""
+    merged = _MERGED_INTO[first]
+    if f"{blk}.{merged}.weight" not in index:
+        a, b = _info(index, f"{blk}.{first}"), _info(index, f"{blk}.{_MERGED[merged][1]}")
+        return a, matrix(a), b, matrix(b)
+    info = _info(index, f"{blk}.{merged}")
+    packed = matrix(info)
+    if packed.shape[0] != sum(rows):
+        raise ValueError(f"{info.name}: {packed.shape[0]} rows, expected {rows[0]} + {rows[1]}")
+    return info, packed[: rows[0]], info, packed[rows[0] :]
+
+
+def _iter_block(
+    index: dict[str, GgufTensorInfo],
+    md: dict,
+    blk: str,
+    pre: str,
+    config: ModelConfig,
+    layer_id: int,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """One decoder block (GDN or QSA, the MLP without routed experts, both hyper-connections, PLE) as ``{pre}.*`` entries."""
+    hidden = config.hidden_size
+    args = config.qwen4_args
+
+    def t(name: str) -> GgufTensorInfo:
+        return _info(index, name)
+
+    def norm(name: str) -> torch.Tensor:
+        return _norm(index, name)
+
+    def hc(prefix: str, src: str) -> Iterator[tuple[str, torch.Tensor]]:
+        down, down_rows, inject, inject_rows = _pair(index, blk, f"{src}_down", (args.hc_lowrank, args.hc_count))
+        yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [down, inject], [down_rows, inject_rows],
+                         hidden * args.hc_count, pad_to=16)
+        up = t(f"{blk}.{src}_up")
+        yield from fused(f"{prefix}.input_mix_weight_up", [up], [matrix(up)], args.hc_lowrank)
+        yield f"{prefix}.hc_norm.weight", norm(f"{blk}.{src}_norm")
+
+    if config.is_linear_layer(layer_id):
+        g = config.linear_attention_group()
+        la = f"{pre}.linear_attn"
+        nk, dk = g.num_key_heads, g.key_head_dim
+        v_rows = g.num_value_heads * g.value_head_dim
+        v_start = 2 * nk * dk
+        qkv, qkv_rows, gate, z_rows = _pair(index, blk, "attn_qkv", (v_start + v_rows, v_rows))
+        qkv_rows = torch.cat([qkv_rows[:v_start], _untile(qkv_rows[v_start:], nk, g.value_head_dim)])
+        z_rows = _untile(z_rows, nk, g.value_head_dim)
+        beta_info, beta, alpha_info, alpha = _pair(index, blk, "ssm_beta", (g.num_value_heads, g.num_value_heads))
+        beta, alpha = _untile(beta, nk, 1), _untile(alpha, nk, 1)
+        if is_quantized(qkv.ggml_type) or is_quantized(gate.ggml_type):
+            yield from fused(f"{la}.in_proj_qkvz", [qkv, gate], [qkv_rows, z_rows], hidden)
+            yield from fused(f"{la}.in_proj_ba", [beta_info, alpha_info], [beta, alpha], hidden)
+        else:
+            yield from fused(f"{la}.in_proj", [qkv, gate, beta_info, alpha_info], [qkv_rows, z_rows, beta, alpha], hidden)
+        conv = float_tensor(t(f"{blk}.ssm_conv1d")).float()
+        conv = torch.cat([conv[:v_start], _untile(conv[v_start:], nk, g.value_head_dim)])
+        yield f"{la}.conv1d.weight", conv.unsqueeze(1)
+        yield f"{la}.dt_bias", _untile(float_tensor(t(f"{blk}.ssm_dt.bias")).float(), nk, 1)
+        yield f"{la}.A_log", _untile(torch.log(-float_tensor(t(f"{blk}.ssm_a")).float()), nk, 1)
+        yield f"{la}.norm.weight", float_tensor(t(f"{blk}.ssm_norm"))
+        yield from fused(f"{la}.out_proj", [t(f"{blk}.ssm_out")], [matrix(t(f"{blk}.ssm_out"))], v_rows)
+    else:
+        sa = f"{pre}.self_attn"
+        parts = [t(f"{blk}.attn_{p}") for p in ("q", "k", "v")]
+        yield from fused(f"{sa}.qkv_proj", parts, [matrix(p) for p in parts], hidden)
+        out = t(f"{blk}.attn_output")
+        yield from fused(f"{sa}.o_proj", [out], [matrix(out)], int(out.ne[0]))
+        yield f"{sa}.q_norm.weight", norm(f"{blk}.attn_q_norm")
+        yield f"{sa}.k_norm.weight", norm(f"{blk}.attn_k_norm")
+        iq, ik = t(f"{blk}.indexer.q_proj"), t(f"{blk}.indexer.k_proj")
+        yield from fused(f"{sa}.indexer.index_qk_proj", [iq, ik], [matrix(iq), matrix(ik)], hidden)
+        yield f"{sa}.indexer.q_layernorm.weight", norm(f"{blk}.indexer.q_norm")
+        yield f"{sa}.indexer.k_layernorm.weight", norm(f"{blk}.indexer.k_norm")
+
+    mlp = f"{pre}.mlp"
+    yield f"{mlp}.gate.weight", float_tensor(t(f"{blk}.ffn_gate_inp"))
+    sg, su, sd = (t(f"{blk}.ffn_{p}_shexp") for p in ("gate", "up", "down"))
+    yield from fused(f"{mlp}.shared_expert.gate_up_proj", [sg, su], [matrix(sg), matrix(su)], hidden)
+    yield from fused(f"{mlp}.shared_expert.down_proj", [sd], [matrix(sd)], config.shared_expert_intermediate_size)
+    yield f"{mlp}.shared_expert_gate.weight", float_tensor(t(f"{blk}.ffn_gate_inp_shexp")).reshape(1, -1)
+    yield from hc(f"{pre}.attn_hyper_connection", "hc_attn")
+    yield from hc(f"{pre}.mlp_hyper_connection", "hc_ffn")
+
+    if layer_id in args.ple_layer_ids:
+        ple = f"{pre}.ple"
+        for proj in ("key", "value"):
+            info = t(f"{blk}.ple_{proj}")
+            yield from fused(f"{ple}.{proj}_proj", [info], [matrix(info)], args.ple_embed_dim)
+        for n in ("key", "query", "conv"):
+            yield f"{ple}.norm_{n}.weight", norm(f"{blk}.ple_norm_{n}")
+        yield f"{ple}.conv1d.weight", float_tensor(t(f"{blk}.ple_conv1d")).float().unsqueeze(1)
+        yield f"{ple}.ple_embedding.layer_multipliers", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.layer_multipliers"]], dtype=torch.int64)
+        yield f"{ple}.ple_embedding.ngram_heads_vocab_sizes", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.head_vocab_sizes"]], dtype=torch.int64)
+        yield f"{ple}.ple_embedding.ngram_heads_offsets", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.head_offsets"]], dtype=torch.int64)
+
+
 def iter_gguf_weights(
     model_path: str,
     device: torch.device,
@@ -191,86 +316,20 @@ def iter_gguf_weights(
     log_mmproj(model_path, vision)
     index = gguf_tensor_index(model_path)
     md = cached_load_hf_config(model_path).metadata
-    g = config.linear_attention_group()
     hidden = config.hidden_size
 
     def t(name: str) -> GgufTensorInfo:
-        return index[name if name in index else f"{name}.weight"]
-
-    def norm(name: str) -> torch.Tensor:
-        return float_tensor(t(name)).float() - 1.0
-
-    def hc(prefix: str, src: str) -> Iterator[tuple[str, torch.Tensor]]:
-        down, inject, up = (t(f"{src}_{p}") for p in ("down", "inject", "up"))
-        yield from fused(f"{prefix}.input_mix_weight_down_block_inject", [down, inject], [matrix(down), matrix(inject)],
-                         hidden * config.qwen4_args.hc_count, pad_to=16)
-        yield from fused(f"{prefix}.input_mix_weight_up", [up], [matrix(up)], config.qwen4_args.hc_lowrank)
-        yield f"{prefix}.hc_norm.weight", norm(f"{src}_norm")
+        return _info(index, name)
 
     yield from fused("model.embed_tokens", [t("token_embd")], [matrix(t("token_embd"))], hidden)
     yield from fused("lm_head", [t("output")], [matrix(t("output"))], hidden)
     for proj, k in (("down", hidden * config.qwen4_args.hc_count), ("up", config.qwen4_args.hc_lowrank)):
         info = t(f"output_hc_{proj}")
         yield from fused(f"model.hyper_connection_mixer.input_mix_weight_{proj}", [info], [matrix(info)], k)
-    yield "model.hyper_connection_mixer.hc_norm.weight", norm("output_hc_norm")
+    yield "model.hyper_connection_mixer.hc_norm.weight", _norm(index, "output_hc_norm")
 
     for layer in range(config.num_layers):
-        blk, pre = f"blk.{layer}", f"model.layers.{layer}"
-        if config.is_linear_layer(layer):
-            la = f"{pre}.linear_attn"
-            nk, dk = g.num_key_heads, g.key_head_dim
-            qkv, gate = t(f"{blk}.attn_qkv"), t(f"{blk}.attn_gate")
-            qkv_rows = matrix(qkv)
-            v_start = 2 * nk * dk
-            qkv_rows = torch.cat([qkv_rows[:v_start], _untile(qkv_rows[v_start:], nk, g.value_head_dim)])
-            z_rows = _untile(matrix(gate), nk, g.value_head_dim)
-            beta_info, alpha_info = t(f"{blk}.ssm_beta"), t(f"{blk}.ssm_alpha")
-            beta, alpha = (_untile(matrix(i), nk, 1) for i in (beta_info, alpha_info))
-            if is_quantized(qkv.ggml_type) or is_quantized(gate.ggml_type):
-                yield from fused(f"{la}.in_proj_qkvz", [qkv, gate], [qkv_rows, z_rows], hidden)
-                yield from fused(f"{la}.in_proj_ba", [beta_info, alpha_info], [beta, alpha], hidden)
-            else:
-                yield from fused(f"{la}.in_proj", [qkv, gate, beta_info, alpha_info], [qkv_rows, z_rows, beta, alpha], hidden)
-            conv = float_tensor(t(f"{blk}.ssm_conv1d")).float()
-            conv = torch.cat([conv[:v_start], _untile(conv[v_start:], nk, g.value_head_dim)])
-            yield f"{la}.conv1d.weight", conv.unsqueeze(1)
-            yield f"{la}.dt_bias", _untile(float_tensor(t(f"{blk}.ssm_dt.bias")).float(), nk, 1)
-            yield f"{la}.A_log", _untile(torch.log(-float_tensor(t(f"{blk}.ssm_a")).float()), nk, 1)
-            yield f"{la}.norm.weight", float_tensor(t(f"{blk}.ssm_norm"))
-            yield from fused(f"{la}.out_proj", [t(f"{blk}.ssm_out")], [matrix(t(f"{blk}.ssm_out"))], g.num_value_heads * g.value_head_dim)
-        else:
-            sa = f"{pre}.self_attn"
-            parts = [t(f"{blk}.attn_{p}") for p in ("q", "k", "v")]
-            yield from fused(f"{sa}.qkv_proj", parts, [matrix(p) for p in parts], hidden)
-            out = t(f"{blk}.attn_output")
-            yield from fused(f"{sa}.o_proj", [out], [matrix(out)], int(out.ne[0]))
-            yield f"{sa}.q_norm.weight", norm(f"{blk}.attn_q_norm")
-            yield f"{sa}.k_norm.weight", norm(f"{blk}.attn_k_norm")
-            iq, ik = t(f"{blk}.indexer.q_proj"), t(f"{blk}.indexer.k_proj")
-            yield from fused(f"{sa}.indexer.index_qk_proj", [iq, ik], [matrix(iq), matrix(ik)], hidden)
-            yield f"{sa}.indexer.q_layernorm.weight", norm(f"{blk}.indexer.q_norm")
-            yield f"{sa}.indexer.k_layernorm.weight", norm(f"{blk}.indexer.k_norm")
-
-        mlp = f"{pre}.mlp"
-        yield f"{mlp}.gate.weight", float_tensor(t(f"{blk}.ffn_gate_inp"))
-        sg, su, sd = (t(f"{blk}.ffn_{p}_shexp") for p in ("gate", "up", "down"))
-        yield from fused(f"{mlp}.shared_expert.gate_up_proj", [sg, su], [matrix(sg), matrix(su)], hidden)
-        yield from fused(f"{mlp}.shared_expert.down_proj", [sd], [matrix(sd)], config.shared_expert_intermediate_size)
-        yield f"{mlp}.shared_expert_gate.weight", float_tensor(t(f"{blk}.ffn_gate_inp_shexp")).reshape(1, -1)
-        yield from hc(f"{pre}.attn_hyper_connection", f"{blk}.hc_attn")
-        yield from hc(f"{pre}.mlp_hyper_connection", f"{blk}.hc_ffn")
-
-        if layer in config.qwen4_args.ple_layer_ids:
-            ple = f"{pre}.ple"
-            for proj in ("key", "value"):
-                info = t(f"{blk}.ple_{proj}")
-                yield from fused(f"{ple}.{proj}_proj", [info], [matrix(info)], config.qwen4_args.ple_embed_dim)
-            for n in ("key", "query", "conv"):
-                yield f"{ple}.norm_{n}.weight", norm(f"{blk}.ple_norm_{n}")
-            yield f"{ple}.conv1d.weight", float_tensor(t(f"{blk}.ple_conv1d")).float().unsqueeze(1)
-            yield f"{ple}.ple_embedding.layer_multipliers", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.layer_multipliers"]], dtype=torch.int64)
-            yield f"{ple}.ple_embedding.ngram_heads_vocab_sizes", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.head_vocab_sizes"]], dtype=torch.int64)
-            yield f"{ple}.ple_embedding.ngram_heads_offsets", torch.tensor([int(x) for x in md[f"{_ARCH}.ple.head_offsets"]], dtype=torch.int64)
+        yield from _iter_block(index, md, f"blk.{layer}", f"model.layers.{layer}", config, layer)
 
     if vision:
         yield from iter_mmproj_weights(find_mmproj(model_path))
