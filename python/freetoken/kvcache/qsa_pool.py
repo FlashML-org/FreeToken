@@ -27,10 +27,10 @@ from typing import Sequence
 
 import torch
 
-from .format import NONE, KVFormat
+from .format import NONE, QSA_KV_FORMATS, KVFormat
 from .mha_pool import MHAKVCache
 
-# The index tiers are always 2-byte (compute dtype); spec_kv_bytes_per_token budgets the same.
+# The pending ring is always 2-byte (compute dtype); the compressed slab is 2-byte or e4m3 (qsa_index_bytes).
 _INDEX_DTYPE_BYTES = 2
 # t/h/w int32 rope position kept per KV slot on mrope models
 _ROPE_POS_BYTES = 3 * 4
@@ -45,6 +45,8 @@ class QSAKVCache(MHAKVCache):
     ``cmp_scratch_base`` on are the per-request-slot scratch sinks. ``slot`` is the sparse
     layer's order in the attention backend, same convention as BSAKVCache/DSAKVCache.
     """
+
+    kv_formats = QSA_KV_FORMATS
 
     @classmethod
     def ring_capacity_for(cls, index_ratio: int, num_speculative_tokens: int = 0) -> int:
@@ -68,6 +70,7 @@ class QSAKVCache(MHAKVCache):
         layer_ids: Sequence[int] | None = None,
         mrope: bool = False,
         kv_format: KVFormat = NONE,
+        index_fp8: bool = False,
     ) -> None:
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
@@ -81,11 +84,10 @@ class QSAKVCache(MHAKVCache):
             raise ValueError(
                 f"QSA needs ring_capacity ({ring_capacity}) >= index_ratio ({index_ratio})"
             )
-        # Index keys ride the compute dtype (the model's index_k is engine-dtype). The KV cost
-        # model budgets 2 bytes per token per index layer for the slab
-        # (base.spec_kv_bytes_per_token); keep the two in lockstep.
+        # The pending ring rides the compute dtype (the model's index_k is engine-dtype). The KV cost
+        # model budgets 2 bytes per ring element (kv_cost); keep the two in lockstep.
         assert dtype.itemsize == _INDEX_DTYPE_BYTES, (
-            f"QSA index slab budgets 2 bytes/token (spec_kv_bytes_per_token); got {dtype}"
+            f"QSA pending ring budgets 2 bytes per element (kv_cost); got {dtype}"
         )
         self._index_head_dim = index_head_dim
         self._num_index_layers = num_index_layers
@@ -93,6 +95,7 @@ class QSAKVCache(MHAKVCache):
         self._num_req_slots = num_req_slots
         self._ring_capacity = ring_capacity
         self._index_dtype = dtype
+        self._index_fp8 = index_fp8
         self._page_size = page_size
         self._mrope = mrope
         super().__init__(
@@ -124,7 +127,7 @@ class QSAKVCache(MHAKVCache):
             self._num_index_layers,
             self._cmp_scratch_base + self._num_req_slots,
             self._index_head_dim,
-            dtype=self._index_dtype,
+            dtype=torch.uint8 if self._index_fp8 else self._index_dtype,
             device=self._device,
         )
         self._pending_ring = torch.zeros(
@@ -175,10 +178,10 @@ class QSAKVCache(MHAKVCache):
                 continue
             per_token += spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
             if spec.attn_type is AttnType.QSA:
-                # One index-key row = all index layers at one position.
-                row = spec.index_head_dim * spec.num_index_layers * _INDEX_DTYPE_BYTES
+                # One index-key row = all index layers at one position; a request slot holds a ring and one scratch slab row.
+                row = spec.index_head_dim * spec.num_index_layers
                 ring = cls.ring_capacity_for(spec.index_ratio, getattr(config, "decode_rows_per_req", 1) - 1)
-                fixed += num_req_slots * row * (ring + 1)
+                fixed += num_req_slots * row * (ring * _INDEX_DTYPE_BYTES + qsa_index_bytes(config))
                 if config.model_config.model_is_mrope:
                     per_token += _ROPE_POS_BYTES
         return per_token * config.page_size, fixed, config.page_size, 0
@@ -192,13 +195,17 @@ class QSAKVCache(MHAKVCache):
             self._num_index_layers
             * self._cmp_scratch_base
             * self._index_head_dim
-            * self._index_dtype.itemsize
+            * self._cmp_k_buffer.element_size()
         )
         return kv + slab // tokens + (_ROPE_POS_BYTES if self._mrope else 0), swa
 
     def cmp_k_cache(self, slot: int) -> torch.Tensor:
-        """Compressed index keys of one sparse layer: ``[rows, index_head_dim]``."""
+        """Compressed index keys of one sparse layer: ``[rows, index_head_dim]``, e4m3 codes in uint8 when ``index_fp8``."""
         return self._cmp_k_buffer[slot]
+
+    @property
+    def index_fp8(self) -> bool:
+        return self._index_fp8
 
     def pending_ring(self, slot: int) -> torch.Tensor:
         """One sparse layer's pending ring: ``[num_req_slots, ring_capacity, index_head_dim]``."""
@@ -233,4 +240,9 @@ class QSAKVCache(MHAKVCache):
         return self._num_req_slots
 
 
-__all__ = ["QSAKVCache"]
+def qsa_index_bytes(config) -> int:
+    """Bytes per element of the compressed index-key slab."""
+    return 1 if getattr(config, "qsa_indexer_dtype", "auto") == "fp8" else _INDEX_DTYPE_BYTES
+
+
+__all__ = ["QSAKVCache", "qsa_index_bytes"]

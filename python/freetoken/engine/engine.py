@@ -36,7 +36,8 @@ from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
 from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
-from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
+from freetoken.kvcache.format import FP4_E4M3_B16, FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
+from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.kvcache.base import CacheRebuildRejected
 from freetoken.kvcache.cache_status import _supports_swa_ratio
 from freetoken.kvcache.linear_state_pool import (
@@ -242,10 +243,14 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 
 
 def _validate_kv_format(config, model_config) -> None:
+    pool_cls = resolve_pool_class(model_config)
+    if getattr(config, "qsa_indexer_dtype", "auto") != "auto" and pool_cls is not QSAKVCache:
+        raise ValueError(f"--qsa-indexer-dtype applies to QSA attention models; {model_config.model_type} has none")
     kv_format = getattr(config, "kv_format", NONE)
     if not kv_format.quantized:
         return
-    pool_cls = resolve_pool_class(model_config)
+    if kv_format is FP4_E4M3_B16 and model_config.model_type != "qwen4_moe":
+        raise ValueError(f"--kv-cache-dtype {kv_format.name} is only for qwen4_moe models, got {model_config.model_type}")
     if kv_format.name not in pool_cls.kv_formats:
         raise ValueError(f"--kv-cache-dtype {kv_format.name}: {pool_cls.__name__} only stores {sorted(pool_cls.kv_formats)}")
     if config.dtype != torch.bfloat16:
