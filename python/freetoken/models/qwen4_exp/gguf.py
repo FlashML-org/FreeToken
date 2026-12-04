@@ -27,12 +27,11 @@ if TYPE_CHECKING:
 
 _ARCH = "qwen4exp"
 
-# HF config fields the GGUF metadata does not carry (Qwen3.8-Flash-Next's own config.json values)
+# HF config fields the GGUF metadata does not carry (Qwen3.8-Flash-Next's own config.json values); the n-gram base comes from the file
 _FAMILY_DEFAULTS = dict(
     hidden_act="silu",
     output_gate_type="sigmoid",
     indexer_kv_heads=1,
-    ngram_vocab_size_base=20000000,
     make_ngram_vocab_size_divisible_by=128,
     split_ngram_parts=128,
     norm_topk_prob=True,
@@ -162,6 +161,8 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         ple_conv_kernel_size=int(kv("ple.conv_kernel")),
         ngram_size=int(kv("ple.ngram_size")),
         heads_per_ngram=int(kv("ple.heads_per_ngram")),
+        # the first head's size is the first prime at or above the base, so the dummy-weight path derives every head size from it
+        ngram_vocab_size_base=int(kv("ple.head_vocab_sizes")[0]),
         eos_token_id=int(kv("ple.eos_token_id")),
     )
     # with an mmproj, the id the image processor places; ple.image_token_id names the same token for text-only files
