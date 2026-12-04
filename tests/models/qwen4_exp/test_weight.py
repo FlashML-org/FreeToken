@@ -12,7 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from safetensors.torch import save_file
+from safetensors.torch import load_file, save_file
 
 from freetoken.distributed import set_tp_info, try_get_tp_info
 from freetoken.kernel.aot_models import SUPPORTED_MODELS, expert_bank_row_bytes
@@ -21,6 +21,7 @@ from freetoken.models.qwen4_exp.config import parse_config
 from freetoken.models.qwen4_exp.weight import (
     _ZERO_CENTERED_NORM_SUFFIXES,
     _DenseReader,
+    ftw_side_files,
     iter_weights,
     load_ple_table,
     nvfp4_expert_spec,
@@ -425,6 +426,33 @@ def test_qwen4_bf16_routes_stacked_experts_and_restores_ple_buffers(tmp_path):
     torch.testing.assert_close(dense[f"{prefix}.layer_multipliers"], torch.tensor([11, 17, 29]))
     torch.testing.assert_close(dense[f"{prefix}.ngram_heads_vocab_sizes"], torch.tensor([5, 7, 11, 13]))
     torch.testing.assert_close(dense[f"{prefix}.ngram_heads_offsets"], torch.tensor([0, 5, 12, 23]))
+
+
+def test_qwen4_ftw_side_files_keep_native_mtp_weights_and_scales(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    out = tmp_path / "ftw"
+    out.mkdir()
+    expert = "mtp.layers.0.mlp.experts.0.gate_proj"
+    draft = {
+        "mtp.fc_embedding.weight": _bf16(H, H),
+        f"{expert}.weight": torch.full((128, 128), 0.5).to(torch.float8_e4m3fn),
+        f"{expert}.weight_scale_inv": torch.tensor([[0.125]]),
+    }
+    path, raw = _write_checkpoint(source, {**draft, "lm_head.weight": _bf16(H, H)}, FP8_DENSE_QUANT)
+    config_path = source / "config.json"
+    config = json.loads(config_path.read_text())
+    config.update(model_type="qwen4_moe", architectures=["Qwen4MoeForConditionalGeneration"])
+    config_path.write_text(json.dumps(config))
+
+    copied = {}
+    for name in ftw_side_files(path, str(out)):
+        copied.update(load_file(out / name))
+    assert set(copied) == set(raw) - {"lm_head.weight"}
+    for name, tensor in copied.items():
+        original = raw[name]
+        assert (tensor.shape, tensor.dtype) == (original.shape, original.dtype)
+        assert torch.equal(tensor.view(torch.uint8), original.view(torch.uint8))
 
 
 def test_load_ple_table_concatenates_shards_in_index_order(checkpoint):

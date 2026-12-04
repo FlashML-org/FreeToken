@@ -16,7 +16,7 @@ import os
 import re
 import struct
 from dataclasses import dataclass
-from typing import Iterator
+from typing import Callable, Iterator
 
 import safetensors
 import torch
@@ -24,7 +24,7 @@ from freetoken.distributed import get_tp_info
 from freetoken.models.qwen3_vl.weight import rename_vl_prefix
 
 from freetoken.models.config import VISION_KEY_PREFIXES
-from freetoken.models.loader import drop_page_cache, iter_weight_files
+from freetoken.models.loader import drop_page_cache, iter_weight_files, safetensors_weight_map
 from freetoken.moe.expert_pieces import packed_expert_source_info
 from freetoken.models.nvfp4_banks import (
     Nvfp4ExpertSourceSpec,
@@ -65,7 +65,7 @@ _PLE_SHARD_RE = re.compile(
     r"\.ple\.ple_embedding\.ngram_embedding\.shard_(?P<shard>\d+)\.weight$"
 )
 _PLE_SCALE_SUFFIX = ".ple.ple_embedding.ngram_embedding.weight_scale"
-_PLE_FILE_BYTES = 4 << 30  # ple-table-*.safetensors written by ftw_side_files
+_SIDE_FILE_BYTES = 4 << 30
 
 # Zero-centered Qwen4ExpTextRMSNorm weights, loaded RAW: GroupedPlusOneRMSNorm / GemmaPlusOneRMSNorm
 # and the vendored grouped_gemma_rmsnorm all apply (1+w) at runtime in fp32, so folding the +1 into
@@ -421,12 +421,29 @@ def _ple_table_files(folder: str) -> list[str]:
 
 
 def ftw_side_files(model_path: str, out_dir: str) -> list[str]:
-    """Write the PLE n-gram table tensors, and only those, into ``ple-table-*.safetensors`` next to an FTW checkpoint.
+    """Keep tensors read directly from safetensors beside the FTW entries."""
+    folder = download_hf_weight(model_path)
+    written = _write_side_tensors(
+        _ple_table_files(folder), out_dir, "ple-table", lambda key: _PLE_TABLE_INFIX in key
+    )
+    if cached_load_hf_config(model_path).model_type == "qwen4_moe":
+        # The MTP loader reads its own unmerged tensors, including the expert
+        # scales. The target's FTW entries intentionally exclude the draft.
+        mtp_files = {
+            shard for key, shard in safetensors_weight_map(folder).items() if key.startswith("mtp.")
+        }
+        written.extend(_write_side_tensors(
+            [os.path.join(folder, shard) for shard in sorted(mtp_files)],
+            out_dir, "mtp", lambda key: key.startswith("mtp."),
+        ))
+    return written
 
-    The table is served from safetensors files in the checkpoint dir (see load_ple_table), not from FTW entries."""
+
+def _write_side_tensors(
+    paths: list[str], out_dir: str, prefix: str, keep: Callable[[str], bool]
+) -> list[str]:
     from safetensors.torch import save_file
 
-    folder = download_hf_weight(model_path)
     written: list[str] = []
     batch: dict[str, torch.Tensor] = {}
     size = 0
@@ -434,20 +451,20 @@ def ftw_side_files(model_path: str, out_dir: str) -> list[str]:
     def flush():
         nonlocal batch, size
         if batch:
-            name = f"ple-table-{len(written):05d}.safetensors"
+            name = f"{prefix}-{len(written):05d}.safetensors"
             save_file(batch, os.path.join(out_dir, name))
             written.append(name)
             batch, size = {}, 0
 
-    for path in _ple_table_files(folder):
+    for path in paths:
         with safetensors.safe_open(path, framework="pt", device="cpu") as f:
             for key in f.keys():
-                if _PLE_TABLE_INFIX not in key:
+                if not keep(key):
                     continue
                 t = f.get_tensor(key)
                 batch[key] = t
                 size += t.numel() * t.element_size()
-                if size >= _PLE_FILE_BYTES:
+                if size >= _SIDE_FILE_BYTES:
                     flush()
     flush()
     return written
