@@ -142,7 +142,7 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         num_speculative_tokens=getattr(config, "decode_rows_per_req", 1) - 1,
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
-        qsa_index_fp8=getattr(config, "qsa_indexer_dtype", "auto") == "fp8",
+        qsa_index_fp8=getattr(config, "indexer_kv_dtype", "auto") == "fp8",
     )
 
 

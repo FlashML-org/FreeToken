@@ -242,7 +242,7 @@ class QSAKVCache(MHAKVCache):
 
 def qsa_index_bytes(config) -> int:
     """Bytes per element of the compressed index-key slab."""
-    return 1 if getattr(config, "qsa_indexer_dtype", "auto") == "fp8" else _INDEX_DTYPE_BYTES
+    return 1 if getattr(config, "indexer_kv_dtype", "auto") == "fp8" else _INDEX_DTYPE_BYTES
 
 
 __all__ = ["QSAKVCache", "qsa_index_bytes"]

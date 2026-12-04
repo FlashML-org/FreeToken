@@ -244,8 +244,8 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 
 def _validate_kv_format(config, model_config) -> None:
     pool_cls = resolve_pool_class(model_config)
-    if getattr(config, "qsa_indexer_dtype", "auto") != "auto" and pool_cls is not QSAKVCache:
-        raise ValueError(f"--qsa-indexer-dtype applies to QSA attention models; {model_config.model_type} has none")
+    if getattr(config, "indexer_kv_dtype", "auto") != "auto" and pool_cls is not QSAKVCache:
+        raise ValueError(f"--indexer-kv-dtype applies to QSA attention models; {model_config.model_type} has none")
     kv_format = getattr(config, "kv_format", NONE)
     if not kv_format.quantized:
         return
