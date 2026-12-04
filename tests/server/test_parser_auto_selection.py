@@ -91,6 +91,7 @@ def test_qwen3_5_is_not_shadowed_by_the_generic_qwen_branch():
 
 def test_qwen4_moe_uses_xml_tools_and_qwen4_reasoning():
     assert _inferred("Qwen4MoeForConditionalGeneration") == ("qwen3_coder", "qwen4")
+    assert _inferred("LlamaForCausalLM", "/models/qwen4-35b-a3b/llama") == _inferred("LlamaForCausalLM")
 
 
 def test_deepseek_v41_is_not_shadowed_by_the_v4_branch():

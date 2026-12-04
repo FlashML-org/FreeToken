@@ -3,7 +3,7 @@
 Three separate paths, because the checkpoint's three weight classes live in different places:
 
 * :func:`iter_weights` -- every dense (non-expert) tensor, with the ``model.language_model.`` prefix stripped and fused where the model expects one buffer. See ``_DenseReader``.
-* :func:`load_ple_table` -- the n-gram table (47.7 GiB fp8 or 95.4 GiB bf16), 128 checkpoint shards concatenated into one pinned :class:`HostBank`.
+* :func:`load_ple_table` -- the n-gram table (Qwen3.8: 47.7 GiB fp8 or 95.4 GiB bf16), 128 tensor blocks concatenated into one pinned :class:`HostBank`.
 * :func:`nvfp4_expert_spec` -- how the routed NVFP4 experts are named under the checkpoint's dialect, for the offload cache's expert reader.
 
 Dropped: ``mtp.*`` (speculative head, read by :func:`iter_mtp_weights`); ``model.visual.*`` is kept only when the model built the tower.
@@ -477,9 +477,8 @@ def load_ple_table(model_path: str, qwen4_args, *, pin: bool = True,
     """Concatenate the checkpoint's ``ngram_embedding.shard_<i>`` tensors into one pinned host bank.
 
     The checkpoint splits the table into ``split_ngram_parts`` equal row blocks named by shard
-    index and scattered over the ``model-plefp8-*`` shards in header (lexicographic) order, so the
-    bank is filled shard by shard at ``shard_index * rows_per_shard``. Each read is O_DIRECT: the
-    table is ~47.7 GiB (fp8) and must not also sit in the page cache while the bank holds the same bytes.
+    index and scattered over safetensors files. The bank is filled at ``shard_index * rows_per_shard``.
+    Each read is O_DIRECT: the table must not also sit in the page cache while the bank holds the same bytes.
     An fp8 table needs the checkpoint's scalar ``weight_scale``; a bf16 table without one is unscaled.
     """
     folder = download_hf_weight(model_path)

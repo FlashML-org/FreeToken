@@ -1,5 +1,6 @@
 import copy
 import functools
+import hashlib
 import json
 import os
 from typing import Any, FrozenSet, Mapping
@@ -37,11 +38,21 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
 
         return load_gguf_tokenizer(gguf_src)
     tokenizer_config = get_tokenizer_config(model_path)
-    auto_map = tokenizer_config.get("auto_map")
-    if tokenizer_config.get("tokenizer_class") == "Qwen4Tokenizer" and isinstance(auto_map, dict) and (
-        auto_map.get("AutoTokenizer") == ["tokenization_qwen4.Qwen4Tokenizer", None]
-    ):
-        return AutoTokenizer.from_pretrained(model_path, trust_remote_code=True)
+    if tokenizer_config.get("tokenizer_class") == "Qwen4Tokenizer":
+        from transformers.dynamic_module_utils import get_class_from_dynamic_module
+
+        # Validate both modules before importing the checkpoint's Python, including for offline FTW copies.
+        hashes = {
+            "tokenization_qwen4.py": "ce4252e2cbc736892abbb28b20270c3aa72246c42699367d926de1128e6eaa18",
+            "encoding_qwen4.py": "65b904c1196040fce39387469b9c94a80d005a031eef441fdcdc282f2ee50ad7",
+        }
+        folder = model_path if os.path.isdir(model_path) else snapshot_download(model_path, allow_patterns=list(hashes))
+        for name, digest in hashes.items():
+            with open(os.path.join(folder, name), "rb") as source:
+                if hashlib.sha256(source.read()).hexdigest() != digest:
+                    raise ValueError(f"Unrecognized Qwen4 tokenizer code in {name}")
+        cls = get_class_from_dynamic_module("tokenization_qwen4.Qwen4Tokenizer", folder)
+        return cls.from_pretrained(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path)
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):

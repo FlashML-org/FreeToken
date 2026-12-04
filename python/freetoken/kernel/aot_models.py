@@ -211,7 +211,7 @@ SUPPORTED_MODELS: tuple[AotModel, ...] = (
     ),
     AotModel(
         name="Qwen/Qwen4-35B-A3B",
-        architecture="Qwen4MoeForConditionalGeneration",
+        architecture="Qwen4ExpForConditionalGeneration",
         hidden_size=2048,
         kv_groups=((2, 256),),
         top_k=8,

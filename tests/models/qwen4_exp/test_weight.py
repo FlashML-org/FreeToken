@@ -538,7 +538,7 @@ def test_read_range_into_rejects_a_short_destination(blob):
 
 def test_aot_entry_carries_the_checkpoint_geometry():
     entry = next(m for m in SUPPORTED_MODELS
-                 if m.architecture == "Qwen4ExpForConditionalGeneration")
+                 if m.name == "RadixArk/Qwen3.8-Flash-Next-NVFP4")
     assert (entry.hidden_size, entry.moe_intermediate_size, entry.top_k) == (2560, 640, 10)
     assert entry.kv_groups == ((2, 256),)
     rows = expert_bank_row_bytes("nvfp4", entry.hidden_size, entry.moe_intermediate_size)

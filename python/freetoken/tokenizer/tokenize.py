@@ -69,8 +69,11 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
+            images = msg.images
             if self._qwen4_tokenizer and isinstance(msg.text, list):
                 messages, kwargs = self._prepare_chat(msg)
+                if images and len(images) > 1:
+                    images = self._qwen4_image_order(messages, images)
                 # The native encoder distinguishes literal text from protocol
                 # markers. Encoding its rendered string loses that distinction.
                 input_ids = self._qwen4_template(messages, msg.tools, kwargs, tokenize=True)
@@ -86,10 +89,10 @@ class TokenizeManager:
                     prompt, return_tensors="pt", add_special_tokens=not templated
                 )
             input_ids = input_ids.view(-1).to(torch.int32)
-            if msg.images:
+            if images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
-                mm = self.mm_processor.apply(input_ids, msg.images)
+                mm = self.mm_processor.apply(input_ids, images)
                 results.append(
                     UserMsg(
                         uid=msg.uid,
@@ -131,6 +134,21 @@ class TokenizeManager:
                 messages = normalize_inline_system(messages, mode)
         return messages, kwargs
 
+    def _qwen4_image_order(self, messages: list[dict], images: list[bytes]) -> list[bytes]:
+        # The native encoder sorts parallel tool results by call ID. Apply its order to their images too.
+        def image_parts(turns):
+            for message in turns:
+                content = message.get("content")
+                if isinstance(content, list):
+                    yield from (part for part in content if isinstance(part, dict) and part.get("type") == "image")
+
+        tagged = deepcopy(messages)
+        for part, image in zip(image_parts(tagged), images, strict=True):
+            part["image_bytes"] = image
+        module = importlib.import_module(type(self.tokenizer).__module__)
+        ordered = module.Qwen4ChatEncoder(self.tokenizer).normalize_messages(tagged)
+        return [part["image_bytes"] for part in image_parts(ordered)]
+
     def _qwen4_template(
         self,
         messages: list[dict[str, Any]],
@@ -139,16 +157,6 @@ class TokenizeManager:
         *,
         tokenize: bool,
     ) -> Any:
-        # Image bytes reach the tokenizer in request order. An unresolved tool
-        # result keeps its entire run in that same order in the Qwen4 encoder.
-        messages = [
-            {**message, "tool_call_id": None}
-            if message.get("role") == "tool"
-            and isinstance(message.get("content"), list)
-            and any(isinstance(part, dict) and part.get("type") == "image" for part in message["content"])
-            else message
-            for message in messages
-        ]
         controls = {
             key: kwargs[key]
             for key in ("enable_thinking", "reasoning_effort", "preserve_thinking")

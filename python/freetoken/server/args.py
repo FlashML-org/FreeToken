@@ -200,7 +200,9 @@ def parse_args(
 
         return gpu_arg(value)
 
-    def _infer_tool_call_parser(model_path: str) -> str:
+    qwen4_moe_tags = ("qwen4_moe", "qwen4moe", "qwen4-35b-a3b")
+
+    def _parser_markers(model_path: str) -> tuple[str, str]:
         try:
             from freetoken.utils import cached_load_hf_config
 
@@ -216,9 +218,14 @@ def parse_args(
             " ".join(str(v) for v in cfg.get("architectures", []) or []),
             " ".join(str(v) for v in text_cfg.get("architectures", []) or []),
         ]
-        marker = " ".join(candidates).lower()
+        return " ".join(candidates[1:]).strip().lower(), " ".join(candidates).lower()
+
+    def _infer_tool_call_parser(model_path: str) -> str:
+        config_marker, marker = _parser_markers(model_path)
+        if any(tag in (config_marker or marker) for tag in qwen4_moe_tags):
+            return "qwen3_coder"
         # off the checkpoint only: the HF org name ricursiveAI would match other models' paths
-        if "ricursive" in " ".join(candidates[1:]).lower():
+        if "ricursive" in config_marker:
             return "ricursive"
         if "flint" in marker:
             return "glm47"
@@ -236,9 +243,7 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if any(tag in marker for tag in (
-            "qwen4_exp", "qwen4exp", "qwen3.8-flash", "qwen4_moe", "qwen4moe", "qwen4-35b-a3b"
-        )):
+        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3_coder"
         if (
             "qwen3_5" in marker
@@ -246,7 +251,7 @@ def parse_args(
             or ("qwen3" in marker and "coder" in marker)
         ):
             return "qwen3_coder"
-        if "qwen" in marker:
+        if "qwen" in (config_marker or marker):
             return "qwen25"
         if "deepseek_v41" in marker or "deepseekv41" in marker:
             return "deepseekv41"
@@ -261,23 +266,10 @@ def parse_args(
         return "llama3"
 
     def _infer_reasoning_parser(model_path: str) -> str | None:
-        try:
-            from freetoken.utils import cached_load_hf_config
-
-            cfg = cached_load_hf_config(model_path).to_dict()
-        except Exception:
-            cfg = {}
-
-        text_cfg = cfg.get("text_config") or {}
-        candidates = [
-            model_path,
-            str(cfg.get("model_type", "")),
-            str(text_cfg.get("model_type", "")),
-            " ".join(str(v) for v in cfg.get("architectures", []) or []),
-            " ".join(str(v) for v in text_cfg.get("architectures", []) or []),
-        ]
-        marker = " ".join(candidates).lower()
-        if "ricursive" in " ".join(candidates[1:]).lower():
+        config_marker, marker = _parser_markers(model_path)
+        if any(tag in (config_marker or marker) for tag in qwen4_moe_tags):
+            return "qwen4"
+        if "ricursive" in config_marker:
             return "ricursive"
         if "flint" in marker:
             return "flint"
@@ -287,8 +279,6 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if any(tag in marker for tag in ("qwen4_moe", "qwen4moe", "qwen4-35b-a3b")):
-            return "qwen4"
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:

@@ -378,15 +378,6 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
     ),
-    "Qwen4MoeForConditionalGeneration": ModelSpec(
-        "freetoken.models.qwen4_exp",
-        "Qwen4ExpForConditionalGeneration",
-        checkpoint_roots=_QWEN_VL_ROOTS,
-        mm_processor=_QWEN_VL_PROCESSOR,
-        encoders=_QWEN_VL_ENCODERS,
-        packed_modules_mapping=_QWEN4_EXP_PACKED,
-        spec_drafts=_QWEN4_EXP_DRAFTS,
-    ),
     # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
     "Qwen4ExpGGUFForCausalLM": ModelSpec(
         "freetoken.models.qwen4_exp",
@@ -584,6 +575,8 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
 
 
 def get_model_spec(model_architecture: str) -> ModelSpec:
+    if model_architecture == "Qwen4MoeForConditionalGeneration":
+        model_architecture = "Qwen4ExpForConditionalGeneration"
     try:
         return _MODEL_REGISTRY[model_architecture]
     except KeyError as exc:

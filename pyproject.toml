@@ -63,7 +63,6 @@ dependencies = [
     # runtime-specific wheel selected by the PyTorch distribution.
     "triton>=3.6,<3.9; platform_system == 'Linux'",
     "uvicorn>=0.30,<1",
-    # Transformers checks this import when loading Qwen4's tokenizer module.
     "xgrammar>=0.2,<1",
 ]
 
