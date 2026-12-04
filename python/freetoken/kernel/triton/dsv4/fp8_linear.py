@@ -378,6 +378,7 @@ def _splitk_reduce_kernel(part_ptr, out_ptr, M, N, SPLIT_K: tl.constexpr,
 _GEMV_BLOCK_N = 32
 _GEMV_NARROW_BLOCK_N = 8
 _SWEPT_ARCHS = ("gfx1201",)
+_CUDA_SM120_GEMV_ROWS = 2  # RTX 5090: the GEMV wins at 2 rows; at 3-4 rows it loses on some projections
 
 
 @functools.lru_cache(maxsize=None)
@@ -388,6 +389,16 @@ def _is_gfx1201(device_index: int) -> bool:
 
 def _dev_index(device: torch.device) -> int:
     return device.index if device.index is not None else torch.cuda.current_device()
+
+
+@functools.lru_cache(maxsize=None)
+def _decode_gemv_rows(device_index: int) -> int:
+    """Most rows a decode batch may have and still take the GEMV instead of the tensor-core GEMM."""
+    if _is_gfx1201(device_index):
+        return GEMV_CHUNK_MAX_ROWS
+    if torch.version.hip is None and torch.cuda.get_device_capability(device_index) == (12, 0):
+        return _CUDA_SM120_GEMV_ROWS
+    return 1
 
 
 def _gemv_cfg(N: int, K: int, slab: int, sm_count: int, M: int = 1, swept: bool = False) -> tuple[int, int, int, int]:
@@ -516,7 +527,7 @@ def block_fp8_linear(
 
     x2d = x.reshape(-1, K)
     rows = x2d.shape[0]
-    if rows <= (GEMV_CHUNK_MAX_ROWS if _is_gfx1201(_dev_index(x.device)) else 1):
+    if rows <= _decode_gemv_rows(_dev_index(x.device)):
         # decode: one kernel quantizes the activation rows and streams the weight once (per GEMV_MAX_M rows)
         x2d = x2d.contiguous()
         if rows <= GEMV_MAX_M:
