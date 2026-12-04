@@ -1,4 +1,4 @@
-"""Qwen3.8-Flash-Next and Qwen4 checkpoint reader (bf16 and quantized exports).
+"""Qwen3.8-Flash-Next and Qwen4 checkpoint reader (bf16, block-fp8, ModelOpt and llm-compressor exports).
 
 Three separate paths, because the checkpoint's three weight classes live in different places:
 
