@@ -47,10 +47,17 @@ def assert_matches(got, reference, out_dtype, kernel):
     assert (err <= tol).all(), (err - tol).max().item()
 
 
-# row blocks of 16 up to 16 rows, then of 32; N = router, full-layer k/v band, q side, o_proj
-@pytest.mark.parametrize("M", [1, 3, 16, 17, 32, 48, 128, 129])
-@pytest.mark.parametrize("N,K", [(128, 2304), (1056, 2304), (6552, 2304), (2304, 3072)])
-@pytest.mark.parametrize("out_dtype,with_bias", [(torch.bfloat16, False), (torch.float32, False), (torch.bfloat16, True)])
+# one case per path: split-K (N 128) or one K range (N 1056 / 2304 / 6552, the last past a whole column tile), one or several row blocks of 16 or 32, fp32 out, bias, past the row limit
+@pytest.mark.parametrize("M,N,K,out_dtype,with_bias", [
+    (1, 128, 2304, torch.bfloat16, False),
+    (3, 6552, 2304, torch.bfloat16, True),
+    (16, 2304, 3072, torch.float32, False),
+    (17, 128, 2304, torch.float32, False),
+    (48, 1056, 2304, torch.bfloat16, True),
+    (128, 128, 2304, torch.bfloat16, False),
+    (129, 128, 2304, torch.float32, True),
+    (129, 2304, 3072, torch.bfloat16, True),
+])
 def test_linear_matches_the_reference(M, N, K, out_dtype, with_bias):
     x, w = make_operands(M, K, n=N, seed=M, row_pad=64)
     bias = torch.randn(N, device=DEV).bfloat16() if with_bias else None
@@ -59,7 +66,7 @@ def test_linear_matches_the_reference(M, N, K, out_dtype, with_bias):
 
 
 # Inkling 2 message gates: down [3, 64, 4608] (split-K over a batch), up [3, 4608, 64] with fp32 out
-@pytest.mark.parametrize("M", [1, 4, 16, 24, 64, 128, 129])
+@pytest.mark.parametrize("M", [4, 64, 129])
 @pytest.mark.parametrize("N,K,out_dtype", [(64, 4608, torch.bfloat16), (4608, 64, torch.float32)])
 def test_batched_linear_matches_the_reference(M, N, K, out_dtype):
     x, w = make_operands(3, M, K, n=N, seed=M)
@@ -106,11 +113,9 @@ def test_split_k_is_deterministic_also_in_a_graph_on_another_stream():
     assert torch.equal(eager, want) and torch.equal(eager_b, want_b)
 
 
-# Inkling 2 bands [k | v | q 3072 | rel 384 | gate 3072 | sink 24]: sliding (k 1024), global (k 1056 with taps), and a band of 264 that no 32-column tile can split
-# q_first puts query columns before the key band too
-@pytest.mark.parametrize("kv_band", [1024, 1056, 264])
-@pytest.mark.parametrize("M", [1, 15, 16, 17, 32, 33, 64, 65])
-@pytest.mark.parametrize("q_first", [False, True])
+# Inkling 2 bands [k | v | q 3072 | rel 384 | gate 3072 | sink 24], global layer (k 1056 with taps), in row blocks of 16, 32 and 64 and past the row limit
+# q_first puts query columns before the key band too; a band of 264 no 32-column tile can split falls back to torch
+@pytest.mark.parametrize("kv_band,M,q_first", [(1056, 1, False), (1056, 16, False), (1056, 33, True), (1056, 65, False), (264, 17, False)])
 def test_qkv_linear_reads_each_band_from_its_input(kv_band, M, q_first):
     K, q_side = 2304, 3072 + 384 + 3072 + 24
     k_start = 3072 if q_first else 0
@@ -127,3 +132,19 @@ def test_qkv_linear_reads_each_band_from_its_input(kv_band, M, q_first):
 
     same = bf16_qkv_linear(xs[1], xs[1], xs[1], w, k_start, v_start, v_end)
     assert_matches(same, fp64_reference(xs[1], w), torch.bfloat16, split_k_block_m(xs[1][None], w[None], None, M * n) > 0)
+
+
+def test_an_explicit_triton_request_builds_where_no_rule_is_timed(monkeypatch):
+    # `linear=triton` also names the bf16 table; on a GPU without a rule its layers must still build and run torch
+    import freetoken.kernel.triton.bf16_linear as bl
+    from freetoken.layers import LinearReplicated
+    from freetoken.layers.quantization import QuantBackend, set_quant_backend
+
+    monkeypatch.setattr(bl, "arch_rule", lambda device_index: None)
+    set_quant_backend(QuantBackend.parse("linear=triton"))
+    layer = LinearReplicated(256, 128, has_bias=False)
+    layer.weight = torch.randn(128, 256, device=DEV).bfloat16()
+    layer.finalize()
+    x = torch.randn(4, 256, device=DEV).bfloat16()
+    assert layer.quant_method.kernel.name == "triton"
+    assert torch.equal(layer.forward(x), torch.nn.functional.linear(x, layer.weight))

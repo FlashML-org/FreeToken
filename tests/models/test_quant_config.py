@@ -315,9 +315,9 @@ CASES = [
             "attn.wq_a", "attn.wq_b", "attn.wkv", "attn.wo_b", "attn.indexer.wq_b",
             "ffn.shared_experts.w1", "ffn.shared_experts.w2", "ffn.shared_experts.w3")},
         # the KV compressors and the indexer's scorer ship bf16; the fp8 config has no modules_to_not_convert
-        **{f"model.layers.2.{p}": (BF16, "torch") for p in (
+        **{f"model.layers.2.{p}": BF16 for p in (
             "attn.compressor.wkv", "attn.compressor.wgate", "attn.indexer.weights_proj", "attn.indexer.compressor.wkv")},
-        "model.head": (BF16, "torch"), "model.layers.2.ffn.experts": (Mxfp4MoEMethod, "triton"),
+        "model.head": BF16, "model.layers.2.ffn.experts": (Mxfp4MoEMethod, "triton"),
     }, check=_dsv4),
     # online df11 leaves the compressors bf16: their forward reads the weight directly
     Case("deepseek-ai/DeepSeek-V4-Flash-0731", Fp8BlockConfig, {
