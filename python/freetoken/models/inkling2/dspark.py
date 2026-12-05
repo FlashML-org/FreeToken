@@ -199,10 +199,10 @@ class Inkling2DSparkLayer(BaseOP):
 class Inkling2DSparkTensor(BaseOP):
     """A checkpoint weight, and bias, that the Markov head reads in its own precision rather than through a linear method."""
 
-    def __init__(self, *shape: int, bias: int | None = None) -> None:
+    def __init__(self, *shape: int, bias_size: int | None = None) -> None:
         self.weight = torch.empty(*shape)
-        if bias is not None:
-            self.bias = torch.empty(bias)
+        if bias_size is not None:
+            self.bias = torch.empty(bias_size)
 
 
 @dataclass
@@ -229,17 +229,17 @@ class Inkling2DSparkMarkovHead(BaseOP):
         self.rank = r
         self.dflare_norm = RMSNorm(H, c.rms_norm_eps)
         self.markov_w1 = Inkling2DSparkTensor(markov_rows, r)
-        self.rnn_proj = Inkling2DSparkTensor(3 * r, 2 * r + 2 * H, bias=3 * r)
-        self.hidden_out = Inkling2DSparkTensor(H, r, bias=H)
+        self.rnn_proj = Inkling2DSparkTensor(3 * r, 2 * r + 2 * H, bias_size=3 * r)
+        self.hidden_out = Inkling2DSparkTensor(H, r, bias_size=H)
 
     @torch.no_grad()
-    def fold(self, lm_head: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def fold(self, lm_head_weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """``hidden_out`` folded into the LM head rows in fp64."""
-        weight = torch.empty(lm_head.shape[0], self.rank, dtype=lm_head.dtype, device=lm_head.device)
-        bias = torch.empty(lm_head.shape[0], dtype=lm_head.dtype, device=lm_head.device)
+        weight = torch.empty(lm_head_weight.shape[0], self.rank, dtype=lm_head_weight.dtype, device=lm_head_weight.device)
+        bias = torch.empty(lm_head_weight.shape[0], dtype=lm_head_weight.dtype, device=lm_head_weight.device)
         proj, b = self.hidden_out.weight.double(), self.hidden_out.bias.double()
-        for lo in range(0, lm_head.shape[0], 8192):
-            rows = lm_head[lo : lo + 8192].double()
+        for lo in range(0, lm_head_weight.shape[0], 8192):
+            rows = lm_head_weight[lo : lo + 8192].double()
             weight[lo : lo + 8192] = rows @ proj
             bias[lo : lo + 8192] = rows @ b
         return weight, bias
