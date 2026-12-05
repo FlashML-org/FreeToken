@@ -188,12 +188,6 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 )
         return self._index_cos_sin
 
-    def _index_rope_rows(self, positions: torch.Tensor) -> torch.Tensor:
-        """Per-token indexer cos/sin rows for [3, n] mrope positions."""
-        from freetoken.layers.rotary import mrope_cos_sin_rows
-
-        return mrope_cos_sin_rows(self._index_rope_cache(), positions, self._section_table)
-
     # ----- metadata -----------------------------------------------------------------------
     def prepare_metadata(self, batch: Batch) -> None:
         reqs = batch.padded_reqs if hasattr(batch, "padded_reqs") else batch.reqs
@@ -326,36 +320,26 @@ class QSASparseAttnBackend(BaseAttnBackend):
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
         """Per-token slab row and ring row for this forward; the other QSA layers reuse it
         (it is layer-invariant). Pure device arithmetic: no host sync, graph-capturable."""
+        from freetoken.kernel.triton.qsa import qsa_plan_index_writes
+
         md.positions = batch.positions
-        out_loc = batch.out_loc.to(torch.int64)
-        positions = batch.positions.to(torch.int64)
-        if self._section_table is not None:
-            rope_positions = batch.get_attn_positions()
-            if rope_positions.dim() == 1:
-                rope_positions = rope_positions.unsqueeze(0).expand(3, -1)
-            rope_positions = rope_positions.to(torch.int32)
-            self.kvcache.rope_positions.index_copy_(0, out_loc, rope_positions.t().contiguous())
-            # groups are ratio-aligned within a page, so the group start is the slot rounded down
-            first_pos = self.kvcache.rope_positions.index_select(0, out_loc - out_loc % self.ratio).t()
-            md.rope_rows = torch.arange(out_loc.numel(), dtype=torch.int32, device=self.device)
-            md.q_rope_cache = self._index_rope_rows(rope_positions)
-            md.k_rope_cache = self._index_rope_rows(first_pos)
-        rows = torch.arange(out_loc.numel(), device=self.device)
-        req = md.token_to_req.to(torch.int64)
-        slots = md.ring_slots.to(torch.int64).index_select(0, req)
-        # out_loc % page_size == position % page_size and index_ratio divides page_size, so a
-        # group closes exactly on out_loc % index_ratio == index_ratio - 1.
-        closing = out_loc % self.ratio == self.ratio - 1
-        scratch = self.kvcache.cmp_scratch_base + slots
-        md.cmp_rows = torch.where(closing, out_loc // self.ratio, scratch).to(torch.int32)
-        # Only the last ring_capacity rows of a request survive to the next forward; the rest
-        # are masked off instead of dumped somewhere (vLLM rule).
-        ends = md.cu_seqlens.to(torch.int64).index_select(0, req + 1)
-        keep = rows >= ends - self.ring_capacity
-        ring_row = slots * self.ring_capacity + positions % self.ring_capacity
-        md.ring_rows = torch.where(keep, ring_row, torch.full_like(ring_row, -1)).to(
-            torch.int32
+        mrope = self._section_table is not None
+        md.cmp_rows, md.ring_rows, rope_rows, q_rope, k_rope = qsa_plan_index_writes(
+            batch.out_loc,
+            batch.positions,
+            md.token_to_req,
+            md.ring_slots,
+            md.cu_seqlens,
+            self.ratio,
+            self.ring_capacity,
+            self.kvcache.cmp_scratch_base,
+            rope_positions=batch.get_attn_positions() if mrope else None,
+            slot_positions=self.kvcache.rope_positions if mrope else None,
+            cos_sin=self._index_rope_cache() if mrope else None,
+            section_table=self._section_table,
         )
+        if mrope:
+            md.rope_rows, md.q_rope_cache, md.k_rope_cache = rope_rows, q_rope, k_rope
 
     def _update_index_cache(self, index, md: QSASparseMetadata, slot: int) -> None:
         """Compress each closing group into the slab, then refresh the pending ring."""
