@@ -251,18 +251,18 @@ class DSparkProposer(Proposer):
         full_indptr = torch.cat([rows.to(torch.int32) * width, p.new_zeros(1)])
         full_indices = table.view(-1)
         local_indptr, local_indices, n_local = window_context(table, rows, starts, c.window, kv.translate_loc_from_full_to_swa)
+        # every row of a block attends to the whole block
+        local_ends, full_ends = ((prefix + block).repeat_interleave(block) for prefix in (n_local, p))
 
         def attend(layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
             kv_layer = self.kv_base + layer
             local = layer in c.local_layers
-            prefix = n_local if local else p
             Hkv, D = c.num_kv_heads, c.head_dim
             return extend_paged_attention(
                 q, kv.k_cache(kv_layer).view(-1, Hkv, D), kv.v_cache(kv_layer).view(-1, Hkv, D),
                 qo_indptr, local_indptr if local else full_indptr, local_indices if local else full_indices,
-                prefix, block, D**-0.5, k_extend=k, v_extend=v,
-                # every row of a block attends to the whole block
-                block_ends=(prefix + block).repeat_interleave(block),
+                n_local if local else p, block, D**-0.5, k_extend=k, v_extend=v,
+                block_ends=local_ends if local else full_ends,
                 kv_format=kv.kv_format, k_scale=kv.k_scale(kv_layer), v_scale=kv.v_scale(kv_layer),
             )
 
