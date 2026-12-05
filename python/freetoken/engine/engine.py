@@ -18,7 +18,6 @@ from freetoken.distributed import (
     ParallelState,
     TorchDistributedImpl,
     create_pynccl_impl,
-    destroy_distributed,
     destroy_parallel_state,
     get_parallel,
     set_parallel_state,
@@ -1644,7 +1643,6 @@ class Engine:
         self.graph_runner.destroy_cuda_graphs()
         destroy_parallel_state()
         torch.distributed.destroy_process_group()
-        destroy_distributed()
 
 
 def _profile_gpu(index: "int | None" = None) -> Tuple[str | None, str | None]:
