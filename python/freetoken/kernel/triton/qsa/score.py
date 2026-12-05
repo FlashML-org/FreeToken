@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import functools
 import math
 
 import torch
@@ -12,6 +13,14 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
+
+
+_PROGRAMS_PER_SM = 64
+
+
+@functools.cache
+def _sm_count(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 @triton.jit
@@ -75,12 +84,10 @@ def _qsa_mqa_paged_kernel(
     )
     if tl.program_id(1) == 0:
         tl.store(visible_blocks_ptr + row, visible)
-    tile_start = tl.program_id(1) * TILES_PER_PROG
     # Top-k is bounded by visible_blocks, so columns beyond it need no value.
-    if tile_start * BLOCK_N >= visible:
+    num_tiles = tl.minimum(tl.cdiv(visible, BLOCK_N), tl.cdiv(num_columns, BLOCK_N))
+    if tl.program_id(1) * TILES_PER_PROG >= num_tiles:
         return
-    tile_end = tl.minimum(tile_start + TILES_PER_PROG, tl.cdiv(visible, BLOCK_N))
-    tile_end = tl.minimum(tile_end, tl.cdiv(num_columns, BLOCK_N))
 
     # Pad the small head axis to a tensor-core-compatible N dimension.
     query = tl.load(
@@ -95,40 +102,43 @@ def _qsa_mqa_paged_kernel(
         # e4m3 products are exact in fp32, so the bf16 dot gives the fp8 x fp8 scores on every GPU
         query = _e4m3_to_bf16(query)
     column_offsets = tl.arange(0, BLOCK_N)
-    for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
-        columns = tile * BLOCK_N + column_offsets
-        live = columns < visible
-        logical_page = tl.minimum(columns // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
-        page_offset = columns % PAGE_SIZE
-        physical_page = tl.load(
-            page_table_ptr
-            + safe_request * stride_table_req
-            + logical_page * stride_table_page,
-            mask=live,
-            other=-1,
-        )
-        page_valid = live & (physical_page >= 0) & (physical_page < num_pages)
-        # physical_page * block stride can overflow int32 for large caches.
-        safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
-        keys = tl.load(
-            k_cache_ptr
-            + safe_physical_page[:, None] * stride_cache_block
-            + page_offset[:, None] * stride_cache_token
-            + dims[None, :] * stride_cache_dim,
-            mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
-            other=0,
-            eviction_policy="evict_first",
-        )
-        if FP8:
-            keys = _e4m3_to_bf16(keys)
-        scores = tl.dot(keys, query, out_dtype=tl.float32)
-        scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
-        score = tl.sum(scores, axis=1) / score_divisor
-        tl.store(
-            logits_ptr + row * stride_logits_row + columns,
-            tl.where(page_valid, score, -float("inf")),
-            mask=live & (columns < num_columns),
-        )
+    for chunk in range(tl.program_id(1), tl.cdiv(num_tiles, TILES_PER_PROG), tl.num_programs(1)):
+        tile_start = chunk * TILES_PER_PROG
+        tile_end = tl.minimum(tile_start + TILES_PER_PROG, num_tiles)
+        for tile in tl.range(tile_start, tile_end, num_stages=STAGES):
+            columns = tile * BLOCK_N + column_offsets
+            live = columns < visible
+            logical_page = tl.minimum(columns // PAGE_SIZE, PAGE_TABLE_WIDTH - 1)
+            page_offset = columns % PAGE_SIZE
+            physical_page = tl.load(
+                page_table_ptr
+                + safe_request * stride_table_req
+                + logical_page * stride_table_page,
+                mask=live,
+                other=-1,
+            )
+            page_valid = live & (physical_page >= 0) & (physical_page < num_pages)
+            # physical_page * block stride can overflow int32 for large caches.
+            safe_physical_page = tl.maximum(physical_page, 0).to(tl.int64)
+            keys = tl.load(
+                k_cache_ptr
+                + safe_physical_page[:, None] * stride_cache_block
+                + page_offset[:, None] * stride_cache_token
+                + dims[None, :] * stride_cache_dim,
+                mask=page_valid[:, None] & (dims[None, :] < HEAD_DIM),
+                other=0,
+                eviction_policy="evict_first",
+            )
+            if FP8:
+                keys = _e4m3_to_bf16(keys)
+            scores = tl.dot(keys, query, out_dtype=tl.float32)
+            scores = tl.where(heads[None, :] < NUM_HEADS, tl.maximum(scores, 0.0), 0.0)
+            score = tl.sum(scores, axis=1) / score_divisor
+            tl.store(
+                logits_ptr + row * stride_logits_row + columns,
+                tl.where(page_valid, score, -float("inf")),
+                mask=live & (columns < num_columns),
+            )
 
 
 def qsa_mqa_paged(
@@ -164,9 +174,10 @@ def qsa_mqa_paged(
     MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
     # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
     tiles_per_program = 1 if q.shape[0] <= 32 else 8
-    _qsa_mqa_paged_kernel[
-        (q.shape[0], triton.cdiv(columns, BLOCK_N * tiles_per_program))
-    ](
+    # The column axis is sized for the longest context: cap the programs at 64 per SM in total and let each one stride over the chunks.
+    chunks = triton.cdiv(columns, BLOCK_N * tiles_per_program)
+    programs = min(chunks, triton.cdiv(_PROGRAMS_PER_SM * _sm_count(q.device.index), q.shape[0]))
+    _qsa_mqa_paged_kernel[(q.shape[0], programs)](
         q,
         k_cache,
         page_table,
