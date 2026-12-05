@@ -9,13 +9,13 @@ from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
 
-_shared_streams: dict[int, torch.cuda.Stream] = {}
+_side_streams: dict[int, torch.cuda.Stream] = {}
 
 
-def _shared_stream(device: torch.device) -> torch.cuda.Stream:
-    stream = _shared_streams.get(device.index)
+def side_stream(device: torch.device) -> torch.cuda.Stream:
+    stream = _side_streams.get(device.index)
     if stream is None:
-        stream = _shared_streams[device.index] = torch.cuda.Stream(device=device)
+        stream = _side_streams[device.index] = torch.cuda.Stream(device=device)
     return stream
 
 
@@ -39,7 +39,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
     def _forward_overlapped(self, hidden_states: torch.Tensor) -> torch.Tensor:
         main = torch.cuda.current_stream()
-        side = _shared_stream(hidden_states.device)
+        side = side_stream(hidden_states.device)
         side.wait_stream(main)
         # the routed experts get their own copy: they may write into it while the side stream reads hidden_states
         routed_input = hidden_states.clone()
@@ -52,4 +52,4 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         return shared_gate_mul_add(routed, shared, gate)
 
 
-__all__ = ["Qwen4ExpMoE"]
+__all__ = ["Qwen4ExpMoE", "side_stream"]
