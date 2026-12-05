@@ -10,9 +10,14 @@ from triton.experimental.gluon.language._layouts import (
 
 
 @gluon.jit
-def bf16x2_mul(a, b):
-    # sm_90+; sm_80-89 need fma.rn.bf16x2 with a -0.0 addend
-    return gl.inline_asm_elementwise("mul.rn.bf16x2 $0, $1, $2;", "=r,r,r", [a, b], gl.uint32, True, 1)
+def bf16x2_mul(a, b, NATIVE_BF16_MUL: gl.constexpr = True):
+    if NATIVE_BF16_MUL:
+        return gl.inline_asm_elementwise("mul.rn.bf16x2 $0, $1, $2;", "=r,r,r", [a, b], gl.uint32, True, 1)
+    # sm_80-89 lack mul.rn.bf16x2; fma with -0.0 gives the identical product
+    return gl.inline_asm_elementwise(
+        "{ .reg .b32 z; mov.b32 z, 0x80008000; fma.rn.bf16x2 $0, $1, $2, z; }",
+        "=r,r,r", [a, b], gl.uint32, True, 1,
+    )
 
 
 @gluon.jit
@@ -30,7 +35,7 @@ def scale_bf16x2(s):
 
 
 @gluon.jit
-def e2m1x8_bf16x2(q, s2):
+def e2m1x8_bf16x2(q, s2, NATIVE_BF16_MUL: gl.constexpr = True):
     """8 e2m1 codes in a uint32 -> 4 bf16x2 words in k order, each value times the bf16x2 scale s2 and 2^-126."""
     # each 16-bit half's top nibble lands in a bf16 as sign + exponent/mantissa bits, a value of e2m1 * 2^-126
     o0 = (q & 0x80008000) | ((q >> 6) & 0x01C001C0)
@@ -41,10 +46,10 @@ def e2m1x8_bf16x2(q, s2):
     q3 = q << 12
     o3 = (q3 & 0x80008000) | ((q3 >> 6) & 0x01C001C0)
     # o0..o3 hold the k pairs (3, 7), (2, 6), (1, 5), (0, 4)
-    w0 = bf16x2_mul(prmt(o3, o2, 0x5410), s2)
-    w1 = bf16x2_mul(prmt(o1, o0, 0x5410), s2)
-    w2 = bf16x2_mul(prmt(o3, o2, 0x7632), s2)
-    w3 = bf16x2_mul(prmt(o1, o0, 0x7632), s2)
+    w0 = bf16x2_mul(prmt(o3, o2, 0x5410), s2, NATIVE_BF16_MUL)
+    w1 = bf16x2_mul(prmt(o1, o0, 0x5410), s2, NATIVE_BF16_MUL)
+    w2 = bf16x2_mul(prmt(o3, o2, 0x7632), s2, NATIVE_BF16_MUL)
+    w3 = bf16x2_mul(prmt(o1, o0, 0x7632), s2, NATIVE_BF16_MUL)
     return w0, w1, w2, w3
 
 
