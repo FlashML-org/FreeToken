@@ -194,7 +194,9 @@ def parse_gguf_config(shim: GgufConfigShim) -> ModelConfig:
         image_token_id = md.get(f"{_ARCH}.ple.image_token_id")
     hf_like = SimpleNamespace(
         text_config=text,
-        model_type="qwen4_exp",
+        # the HF model_type of the same model: llama.cpp writes pre qwen4 for Qwen4's vocabulary (Qwen3.8-Flash-Next: qwen35),
+        # a family trait, where the n-gram base (1e7 vs 2e7) is a per-size hyperparameter
+        model_type="qwen4_moe" if md.get("tokenizer.ggml.pre") == "qwen4" else "qwen4_exp",
         architectures=list(shim.architectures),
         image_token_id=None if image_token_id is None else int(image_token_id),
         vision_config=getattr(shim, "vision_config", None),
