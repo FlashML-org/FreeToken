@@ -211,12 +211,13 @@ class QSASparseAttnBackend(BaseAttnBackend):
         batch.attn_metadata = md
         if not is_decode:
             table_idx = torch.tensor([r.table_idx for r in reqs], **_CPU_PINNED)
-            token_to_req = torch.repeat_interleave(
-                torch.arange(len(reqs), dtype=torch.int32),
-                torch.tensor(seqlens_q, dtype=torch.int32),
-            ).pin_memory()
             md.cu_seqlens = qo_indptr.to(self.device, non_blocking=True)
-            md.token_to_req = token_to_req.to(self.device, non_blocking=True)
+            # on device: a CPU repeat_interleave over 2+ requests starts the OpenMP pool on every verify step
+            md.token_to_req = torch.repeat_interleave(
+                torch.arange(len(reqs), dtype=torch.int32, device=self.device),
+                md.cu_seqlens.diff(),
+                output_size=sum(seqlens_q),
+            )
             md.seq_lens = kv_len.to(self.device, non_blocking=True)
             md.ring_slots = table_idx.to(self.device, non_blocking=True)
             md.block_table = self._block_table(md.ring_slots.to(torch.int64))
