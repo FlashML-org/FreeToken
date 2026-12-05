@@ -66,6 +66,7 @@ checkpoint is set:
 | `FREETOKEN_INLINE_GLM_MODEL` | `tokenizer/test_tokenize.py` - local GLM-5.3 tokenizer/template; inline-system preserve policy, prefix stability and reasoning retention (no weights loaded) |
 | `FREETOKEN_INLINE_QWEN_MODEL` | `tokenizer/test_tokenize.py` - local Qwen3.6 tokenizer/template; inline-system fold policy, prefix stability and reasoning retention (no weights loaded) |
 | `FREETOKEN_MUSE_MODEL`     | `models/test_muse_glimmer_vision.py`, `tokenizer/test_mm_tokenize.py`, `tokenizer/test_tokenize.py` - local Muse-Glimmer-30B checkpoint (vision tests; tokenizer-only inline-system regressions) |
+| `FREETOKEN_QWEN4_MODEL`    | `tokenizer/test_tokenize.py` — local Qwen4-35B-A3B tokenizer files (`encoding_qwen4.py`, `tokenization_qwen4.py`, `tiktoken.model`, `tokenizer-compat/`); no model weights or GPU are needed for chat token-ID parity |
 | `FREETOKEN_QWEN4_GGUF`     | `models/qwen4_exp/test_weight.py` — local Qwen4-35B-A3B `qwen4exp` GGUF; with `FREETOKEN_QWEN4_MODEL` (a Qwen4-35B-A3B folder holding `tokenizer-compat/`), the GGUF tokenizer must give that `tokenizer.json`'s ids |
 | `FREETOKEN_MINIMAX_M3_MODEL` | `tokenizer/test_mm_tokenize.py` — local MiniMax-M3 checkpoint (start/end expansion, token budget) |
 | `FREETOKEN_TEST_MOE_CACHE_SIZE` | `e2e/test_aime.py` — >0 switches to the offload MoE backend with this cache size |
