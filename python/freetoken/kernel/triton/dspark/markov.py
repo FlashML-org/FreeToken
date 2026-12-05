@@ -9,6 +9,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
+from freetoken.kernel.triton.bf16_linear import pdl_enabled
+
 NO_INDEX = tl.constexpr(2147483647)
 LOGITS_BLOCK = 1024
 # the folded bias GEMV: tl.dot needs 16 rows, and narrow vocab blocks spread the weight reads over the SMs
@@ -23,8 +25,11 @@ def round_to(x, DTYPE: tl.constexpr):
 
 
 @triton.jit
-def markov_gate_kernel(proj_ptr, context_ptr, context_stride, state_ptr, state_stride, latent_ptr, RANK: tl.constexpr):
+def markov_gate_kernel(proj_ptr, context_ptr, context_stride, state_ptr, state_stride, latent_ptr, RANK: tl.constexpr, PDL_TRIGGER: tl.constexpr):
     row = tl.program_id(0).to(tl.int64)
+    if PDL_TRIGGER:
+        # the fold kernel launches now and prefetches its weight while this grid runs
+        tl.extra.cuda.gdc_launch_dependents()
     c = tl.arange(0, RANK)
     dtype = latent_ptr.dtype.element_ty
     proj = proj_ptr + row * 3 * RANK + c
@@ -52,8 +57,22 @@ def markov_gate(proj: torch.Tensor, context: torch.Tensor, state: torch.Tensor, 
     latent = torch.empty(bs, rank, dtype=dtype, device=state.device)
     if bs:
         # NOTE: no fp fusion, so every product rounds like the torch ops this matches bit for bit
-        markov_gate_kernel[(bs,)](proj, context, context.stride(0), state, state.stride(0), latent, RANK=rank, num_warps=1, enable_fp_fusion=False)
+        markov_gate_kernel[(bs,)](
+            proj, context, context.stride(0), state, state.stride(0), latent, RANK=rank, PDL_TRIGGER=pdl_enabled(), num_warps=1, enable_fp_fusion=False,
+        )
     return latent
+
+
+@triton.jit
+def load_fold_tile(fold_weight_ptr, i, i_ok, r0, resident, RANK: tl.constexpr, BLOCK_R: tl.constexpr):
+    k = r0 + tl.arange(0, BLOCK_R)
+    w_ptr = fold_weight_ptr + i[None, :].to(tl.int64) * RANK + k[:, None]
+    # the first blocks stay in L2 for the next step, the rest stream through it
+    if resident:
+        w = tl.load(w_ptr, mask=i_ok[None, :], other=0.0, eviction_policy="evict_last")
+    else:
+        w = tl.load(w_ptr, mask=i_ok[None, :], other=0.0, eviction_policy="evict_first")
+    return w
 
 
 @triton.jit
@@ -61,7 +80,7 @@ def markov_logits_kernel(
     base_ptr, base_stride, bias_ptr, bias_stride, latent_ptr, latent_stride, fold_weight_ptr, fold_bias_ptr,
     out_ptr, out_stride, part_val_ptr, part_idx_ptr, num_rows, vocab, num_parts, resident_parts, inv_softcap, softcap,
     RANK: tl.constexpr, ROW_TILE: tl.constexpr, BLOCK: tl.constexpr, BLOCK_R: tl.constexpr,
-    FOLD: tl.constexpr, STORE: tl.constexpr, SELECT: tl.constexpr,
+    FOLD: tl.constexpr, STORE: tl.constexpr, SELECT: tl.constexpr, PDL_WAIT: tl.constexpr, PDL_TRIGGER: tl.constexpr,
 ):
     part = tl.program_id(0)
     i = part * BLOCK + tl.arange(0, BLOCK)
@@ -72,18 +91,25 @@ def markov_logits_kernel(
     mask = r_ok[:, None] & i_ok[None, :]
     dtype = base_ptr.dtype.element_ty
     if FOLD:
+        resident = part < resident_parts
+        w_first = load_fold_tile(fold_weight_ptr, i, i_ok, 0, resident, RANK, BLOCK_R)
+        fold_bias = tl.load(fold_bias_ptr + i, mask=i_ok, other=0.0).to(tl.float32)
+    if PDL_WAIT:
+        # NOTE: only the load-time fold tables above may be read before the wait; the latent, base and bias come from earlier kernels
+        tl.extra.cuda.gdc_wait()
+    if PDL_TRIGGER:
+        tl.extra.cuda.gdc_launch_dependents()
+    if FOLD:
         acc = tl.zeros((ROW_TILE, BLOCK), dtype=tl.float32)
         for r0 in tl.static_range(0, RANK, BLOCK_R):
             k = r0 + tl.arange(0, BLOCK_R)
             latent = tl.load(latent_ptr + rows[:, None] * latent_stride + k[None, :], mask=r_ok[:, None], other=0.0)
-            w_ptr = fold_weight_ptr + i[None, :].to(tl.int64) * RANK + k[:, None]
-            # the first blocks stay in L2 for the next step, the rest stream through it
-            if part < resident_parts:
-                w = tl.load(w_ptr, mask=i_ok[None, :], other=0.0, eviction_policy="evict_last")
+            if r0 == 0:
+                w = w_first
             else:
-                w = tl.load(w_ptr, mask=i_ok[None, :], other=0.0, eviction_policy="evict_first")
+                w = load_fold_tile(fold_weight_ptr, i, i_ok, r0, resident, RANK, BLOCK_R)
             acc = tl.dot(latent, w, acc)
-        bias = round_to(acc + tl.load(fold_bias_ptr + i, mask=i_ok, other=0.0).to(tl.float32)[None, :], dtype)
+        bias = round_to(acc + fold_bias[None, :], dtype)
     else:
         bias = tl.load(bias_ptr + rows[:, None] * bias_stride + i[None, :], mask=mask, other=0.0).to(tl.float32)
     x = round_to(tl.load(base_ptr + rows[:, None] * base_stride + i[None, :], mask=mask, other=0.0).to(tl.float32) + bias, dtype)
@@ -138,7 +164,8 @@ def markov_logits(base: torch.Tensor, bias: torch.Tensor, softcap: float) -> tor
         markov_logits_kernel[(triton.cdiv(vocab, LOGITS_BLOCK), bs)](
             base, base.stride(0), bias, bias.stride(0), base, 0, base, base,
             out, out.stride(0), out, out, bs, vocab, 1, 0, inverse_softcap(softcap), softcap,
-            RANK=1, ROW_TILE=1, BLOCK=LOGITS_BLOCK, BLOCK_R=1, FOLD=False, STORE=True, SELECT=False, num_warps=4, enable_fp_fusion=False,
+            RANK=1, ROW_TILE=1, BLOCK=LOGITS_BLOCK, BLOCK_R=1, FOLD=False, STORE=True, SELECT=False, PDL_WAIT=False, PDL_TRIGGER=False,
+            num_warps=4, enable_fp_fusion=False,
         )
     return out
 
@@ -158,6 +185,8 @@ def markov_argmax(
     if bs == 0:
         return
     inv = inverse_softcap(softcap)
+    pdl = pdl_enabled()
+    # NOTE: launch as a programmatic dependent only behind a kernel that triggers early (markov_gate); behind cuBLAS it measured slower
     if fold_in_kernel(fold_weight):
         block, row_tile = FOLD_BLOCK, FOLD_ROW_TILE
         parts = triton.cdiv(vocab, block)
@@ -168,7 +197,7 @@ def markov_argmax(
             base, base.stride(0), base, 0, latent, latent.stride(0), fold_weight, fold_bias,
             base, 0, part_val, part_idx, bs, vocab, parts, resident, inv, softcap,
             RANK=rank, ROW_TILE=row_tile, BLOCK=block, BLOCK_R=FOLD_BLOCK_R, FOLD=True, STORE=False, SELECT=True,
-            num_warps=4, enable_fp_fusion=False,
+            PDL_WAIT=pdl, PDL_TRIGGER=pdl, num_warps=4, enable_fp_fusion=False, **({"launch_pdl": True} if pdl else {}),
         )
     else:
         bias = torch.addmm(fold_bias, latent, fold_weight.T)
@@ -178,7 +207,8 @@ def markov_argmax(
         markov_logits_kernel[(parts, bs)](
             base, base.stride(0), bias, bias.stride(0), latent, 0, base, base,
             base, 0, part_val, part_idx, bs, vocab, parts, 0, inv, softcap,
-            RANK=1, ROW_TILE=1, BLOCK=LOGITS_BLOCK, BLOCK_R=1, FOLD=False, STORE=False, SELECT=True, num_warps=4, enable_fp_fusion=False,
+            RANK=1, ROW_TILE=1, BLOCK=LOGITS_BLOCK, BLOCK_R=1, FOLD=False, STORE=False, SELECT=True, PDL_WAIT=False, PDL_TRIGGER=False,
+            num_warps=4, enable_fp_fusion=False,
         )
     markov_argmax_finish_kernel[(bs,)](
         part_val, part_idx, parts, tokens, tokens.stride(0), embed, inputs, inputs.stride(0),
