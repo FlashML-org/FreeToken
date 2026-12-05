@@ -15,7 +15,13 @@ from typing import Any
 
 import torch
 
-from freetoken.kernel.triton.dspark import mix_rmsnorm, norm_rope_
+from freetoken.kernel.triton.dspark import (
+    markov_argmax,
+    markov_gate,
+    markov_logits,
+    mix_rmsnorm,
+    norm_rope_,
+)
 from freetoken.layers import (
     LinearReplicated,
     OPList,
@@ -229,24 +235,22 @@ class Inkling2DSparkMarkovHead(BaseOP):
             self._fold_weight[lo : lo + 8192] = rows @ proj
             self._fold_bias[lo : lo + 8192] = rows @ b
 
-
     def context(self, hidden: torch.Tensor, f_rnn: torch.Tensor) -> torch.Tensor:
         """fp32 ``rnn_proj`` bias plus its ``[hidden, f_rnn]`` term, ``[bs, steps, 3r]``."""
         inputs = torch.cat([hidden, f_rnn[:, None].expand_as(hidden)], dim=-1)
         return (inputs.float() @ self._rnn_context.T) + self._rnn_bias
 
-    def step(self, state: torch.Tensor, prev: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The new state and the bf16 vocab bias after the previous token ``prev``."""
-        r, dtype = self.rank, state.dtype
-        inputs = torch.cat([state, self.markov_w1[prev.long()]], dim=-1)
-        raw = (context + inputs.float() @ self._rnn_step.T).to(dtype).float()
-        # each op rounds to bf16 like the reference's bf16 torch ops
-        rnd = lambda t: t.to(dtype).float()  # noqa: E731
-        gate, cand, out = raw[:, :r], raw[:, r : 2 * r], raw[:, 2 * r :]
-        gate, cand = rnd(torch.sigmoid(gate)), rnd(torch.tanh(cand))
-        new_state = (rnd(gate * state.float()) + rnd(rnd(1.0 - gate) * cand)).to(dtype)
-        latent = torch.tanh(out).to(dtype)
-        return new_state, torch.addmm(self._fold_bias, latent, self._fold_weight.T)
+    def start(self, anchor: torch.Tensor) -> torch.Tensor:
+        """The first step's fp32 ``[state, emb(anchor)]``: a zero state."""
+        w1 = self.markov_w1
+        inputs = torch.zeros(anchor.shape[0], 2 * self.rank, dtype=torch.float32, device=w1.device)
+        inputs[:, self.rank :] = w1[anchor.long()]
+        return inputs
+
+    def step(self, inputs: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        """The latent after the previous token; ``inputs`` holds the state, which the new one replaces in place, and that token's embedding."""
+        # each op of the gate rounds to bf16 like the reference's bf16 torch ops
+        return markov_gate(inputs @ self._rnn_step.T, context, inputs[:, : self.rank], self.markov_w1.dtype)
 
 
 class Inkling2DSparkDraft(BaseOP):
@@ -361,20 +365,24 @@ class Inkling2DSparkDraft(BaseOP):
     # ---------------------------------------------------------------- Markov head
 
     def walk(self, hidden: torch.Tensor, anchor: torch.Tensor, f_rnn: torch.Tensor, softcap: float,
-             pick: Callable[[int, torch.Tensor], torch.Tensor]) -> torch.Tensor:
-        """Tokens ``[bs, steps]`` from the mask rows' ``hidden [bs, steps, H]``; ``pick(j, logits)`` chooses step j's token."""
+             pick: Callable[[int, torch.Tensor], torch.Tensor] | None = None) -> torch.Tensor:
+        """Tokens ``[bs, steps]`` from the mask rows' ``hidden [bs, steps, H]``; ``pick(j, logits)`` chooses step j's token, the argmax without it."""
         head = self.markov_head
         bs, steps, H = hidden.shape
+        r, w1 = head.rank, head.markov_w1
         base = self._lm_head.logits(hidden.reshape(bs * steps, H)).view(bs, steps, -1)
         context = head.context(hidden, f_rnn)
-        state = hidden.new_zeros(bs, head.rank)
-        prev, tokens = anchor, []
+        inputs = head.start(anchor)
+        tokens = torch.empty(bs, steps, dtype=torch.int64, device=hidden.device)
         for j in range(steps):
-            state, bias = head.step(state, prev, context[:, j])
-            x = (base[:, j].float() + bias.float()).to(self.dtype).float()
-            prev = pick(j, (torch.tanh(x / softcap) * softcap).to(self.dtype))
-            tokens.append(prev)
-        return torch.stack(tokens, dim=1)
+            latent = head.step(inputs, context[:, j])
+            if pick is None:
+                markov_argmax(base[:, j], latent, head._fold_weight, head._fold_bias, softcap, tokens[:, j], w1, inputs)
+                continue
+            logits = markov_logits(base[:, j], torch.addmm(head._fold_bias, latent, head._fold_weight.T), softcap)
+            tokens[:, j] = prev = pick(j, logits)
+            inputs[:, r:] = w1[prev]
+        return tokens
 
 
 __all__ = ["Inkling2DSparkConfig", "Inkling2DSparkDraft", "mtp_file", "parse_dspark_config"]

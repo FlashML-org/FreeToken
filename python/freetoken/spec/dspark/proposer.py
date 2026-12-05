@@ -273,7 +273,7 @@ class DSparkProposer(Proposer):
         hidden = self.draft.forward_block(anchor, positions, self.block_attention(rows, starts))
         hidden, f_rnn = hidden[:, 1 : self.width], self.f_rnn[rows]
         if not sample:
-            return self.draft.walk(hidden, anchor, f_rnn, self.softcap, lambda j, logits: logits.argmax(-1)), None, None
+            return self.draft.walk(hidden, anchor, f_rnn, self.softcap), None, None
         support, probs = [], []
         first = torch.zeros(anchor.shape[0], dtype=torch.int64, device=anchor.device)
 

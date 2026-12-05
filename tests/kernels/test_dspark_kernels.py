@@ -1,4 +1,4 @@
-"""The DSpark draft kernels on Inkling-2-Mini shapes: the feature mixes and q/k norm + RoPE against fp64 math."""
+"""The DSpark draft kernels on Inkling-2-Mini shapes: the feature mixes and q/k norm + RoPE against fp64 math, the Markov gate and step logits bit for bit against the torch op sequence they replace."""
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUD
 DEV = torch.device("cuda")
 HIDDEN, TAPS, LAYERS = 2304, 4, 3
 HEADS, KV_HEADS, HEAD_DIM = 24, 8, 128
+RANK, VOCAB, SOFTCAP = 256, 201024, 30.0
 EPS = 1e-6
 
 
@@ -79,3 +80,86 @@ def test_norm_rope_matches_fp64_in_place(num_q_heads):
     got = x.view(n, heads, HEAD_DIM)
     torch.testing.assert_close(got[:, : num_q_heads + KV_HEADS].double(), ref, atol=2e-2, rtol=1e-2)
     assert torch.equal(got[:, num_q_heads + KV_HEADS :], h[:, num_q_heads + KV_HEADS :])
+
+
+def markov_gate_torch(raw: torch.Tensor, state: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The bf16 torch op sequence of the reference's GRU gate, on ``raw`` already rounded to bf16."""
+    rnd = lambda t: t.to(torch.bfloat16).float()  # noqa: E731
+    gate, cand, out = raw[:, :RANK], raw[:, RANK : 2 * RANK], raw[:, 2 * RANK :]
+    gate, cand = rnd(torch.sigmoid(gate)), rnd(torch.tanh(cand))
+    new_state = (rnd(gate * state.float()) + rnd(rnd(1.0 - gate) * cand)).to(torch.bfloat16)
+    return new_state, torch.tanh(out).to(torch.bfloat16)
+
+
+def test_markov_gate_is_bitwise_the_torch_sequence():
+    from freetoken.kernel.triton.dspark import markov_gate
+
+    torch.manual_seed(0)
+    bs, steps = 9, 7
+    proj = torch.randn(bs, 3 * RANK, device=DEV) * 3
+    context = torch.randn(bs, steps, 3 * RANK, device=DEV) * 3
+    inputs = torch.randn(bs, 2 * RANK, device=DEV).to(torch.bfloat16).float()
+    state = inputs[:, :RANK].to(torch.bfloat16)
+    want_state, want_latent = markov_gate_torch((context[:, 3] + proj).to(torch.bfloat16).float(), state)
+    tail = inputs[:, RANK:].clone()
+
+    latent = markov_gate(proj, context[:, 3], inputs[:, :RANK], torch.bfloat16)
+
+    assert torch.equal(latent, want_latent)
+    assert torch.equal(inputs[:, :RANK], want_state.float())
+    assert torch.equal(inputs[:, RANK:], tail)
+
+
+def step_logits_torch(base: torch.Tensor, bias: torch.Tensor) -> torch.Tensor:
+    x = (base.float() + bias.float()).to(torch.bfloat16).float()
+    return (torch.tanh(x / SOFTCAP) * SOFTCAP).to(torch.bfloat16)
+
+
+@pytest.fixture(scope="module")
+def markov_step():
+    torch.manual_seed(0)
+    bs, steps = 5, 7
+    logits = torch.randn(bs, steps, VOCAB, device=DEV).mul_(8).to(torch.bfloat16)
+    # saturated ties in different vocab blocks of row 1, and in one block of row 3: the lowest index must win
+    logits[1, 2, [70000, 190001, 150]] = 500.0
+    logits[3, 2, [9, 7]] = 500.0
+    latent = torch.tanh(torch.randn(bs, RANK, device=DEV)).to(torch.bfloat16)
+    fold_weight = (torch.randn(VOCAB, RANK, device=DEV) * 0.1).to(torch.bfloat16)
+    fold_bias = torch.randn(VOCAB, device=DEV).to(torch.bfloat16)
+    embed = torch.randn(VOCAB + 64, RANK, device=DEV).to(torch.bfloat16)
+    return logits[:, 2], latent, fold_weight, fold_bias, embed
+
+
+def test_markov_logits_is_bitwise_the_torch_sequence(markov_step):
+    from freetoken.kernel.triton.dspark import markov_logits
+
+    base, latent, fold_weight, fold_bias, _ = markov_step
+    bias = torch.addmm(fold_bias, latent, fold_weight.T)
+    assert torch.equal(markov_logits(base, bias, SOFTCAP), step_logits_torch(base, bias))
+
+
+@pytest.mark.parametrize("fold", [False, True])
+def test_markov_argmax_picks_the_first_maximum(markov_step, monkeypatch, fold):
+    """Through cuBLAS the bias is bitwise the reference's, so the token is exact; folded into the kernel the bias may move by a bf16 ulp."""
+    from freetoken.kernel.triton.dspark import markov
+    from freetoken.kernel.triton.dspark import markov_argmax
+
+    monkeypatch.setattr(markov, "fold_in_kernel", lambda weight: fold)
+    base, latent, fold_weight, fold_bias, embed = markov_step
+    bs = base.shape[0]
+    tokens = torch.full((bs, 7), -1, dtype=torch.int64, device=DEV)
+    inputs = torch.zeros(bs, 2 * RANK, device=DEV)
+
+    markov_argmax(base, latent, fold_weight, fold_bias, SOFTCAP, tokens[:, 4], embed, inputs)
+
+    ref = step_logits_torch(base, latent.double().matmul(fold_weight.double().T).add(fold_bias.double()).to(torch.bfloat16)).float()
+    got = tokens[:, 4]
+    assert got[1] == 150 and got[3] == 7
+    if fold:
+        gap = ref.max(-1).values - ref.gather(1, got[:, None]).squeeze(1)
+        assert bool((gap <= 0.125).all()), gap
+    else:
+        assert torch.equal(got, step_logits_torch(base, torch.addmm(fold_bias, latent, fold_weight.T)).argmax(-1))
+    assert bool((tokens[:, [0, 1, 2, 3, 5, 6]] == -1).all())
+    assert torch.equal(inputs[:, RANK:], embed[got].float())
+    assert bool((inputs[:, :RANK] == 0).all())

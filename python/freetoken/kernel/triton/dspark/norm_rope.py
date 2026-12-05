@@ -5,7 +5,6 @@ from __future__ import annotations
 import torch
 import triton
 import triton.language as tl
-
 from freetoken.kernel.triton.dflash import _norm_rope
 
 
