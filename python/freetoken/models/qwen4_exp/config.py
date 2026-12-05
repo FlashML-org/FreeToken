@@ -5,6 +5,7 @@ from typing import Any, Tuple
 
 import torch
 
+from freetoken.env import ENV
 from freetoken.layers.quantization import QuantConfig
 from freetoken.models.config import (
     mrope_layout_from_rope_params,
@@ -45,6 +46,8 @@ class Qwen4ExpArgs:
     image_token_id: int | None = None
     # GGUF stores ssm_out with its value-head columns in llama.cpp's tiled order
     gdn_out_heads_tiled: bool = False
+    # a DFlash tap of layer i merges that layer's output streams with layer i+1's attention mix when True, with a plain mean when False
+    dflash_tap_via_attn_mix: bool = False
 
     @property
     def index_topk_blocks(self) -> int:
@@ -213,6 +216,10 @@ def parse_config(hf_config: Any) -> ModelConfig:
     if isinstance(eos_token_id, (list, tuple)):
         eos_token_id = eos_token_id[0]
 
+    tap_via_attn_mix = ENV.DFLASH_TAP_VIA_ATTN_MIX.value
+    if tap_via_attn_mix is None:
+        # the Qwen4 DFlash drafts are trained on attention-mix taps, the Qwen3.8 ones on stream means
+        tap_via_attn_mix = getattr(hf_config, "model_type", None) == "qwen4_moe"
     qwen4_args = Qwen4ExpArgs(
         hidden_size=text.hidden_size,
         hc_count=int(text.hc_count),
@@ -232,6 +239,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
         index_budget=int(text.indexer_budget),
         index_ratio=int(text.indexer_compress_ratio),
         image_token_id=getattr(hf_config, "image_token_id", None),
+        dflash_tap_via_attn_mix=tap_via_attn_mix,
     )
 
     return ModelConfig(

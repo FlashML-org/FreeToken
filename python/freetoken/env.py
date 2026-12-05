@@ -75,6 +75,8 @@ class EnvClassSingleton:
     # fp32 matches the Qwen3.x configs (mamba_ssm_dtype); fp16/bf16 halves the GDN state
     # pool at some precision cost on the long recurrence (mirrors SGLang's mamba_ssm_dtype).
     MAMBA_SSM_DTYPE = EnvStr("float32")
+    # DFlash taps of Qwen3.8-Flash-Next / Qwen4 targets: 1 = via the next layer's attention mix, 0 = stream mean, unset = by model
+    DFLASH_TAP_VIA_ATTN_MIX = EnvOption()
 
     def __new__(cls):
         # single instance
