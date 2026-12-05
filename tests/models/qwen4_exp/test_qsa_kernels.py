@@ -134,8 +134,14 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 @pytest.mark.parametrize("length", [20000])
 @pytest.mark.parametrize("bs", [1])
 @pytest.mark.parametrize("torch_topk", [False, True])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool):
+@pytest.mark.parametrize("programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"])
+def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
+    from freetoken.kernel.triton.qsa import score
+
+    if programs_per_sm is not None:
+        # fewer programs than column chunks, so each program strides over several
+        monkeypatch.setattr(score, "_PROGRAMS_PER_SM", programs_per_sm)
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
@@ -145,12 +151,15 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
         dtype=torch.bfloat16, generator=case.generator,
     )
     rows, columns = case.q.shape[0], case.pages_per_req * CMP_PAGE
-    logits = torch.empty(rows, columns, dtype=torch.float32, device=case.device)
+    # NaN, not empty: a freed block from an earlier case can hold the right scores for a column the kernel skipped
+    logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=case.device)
     visible = torch.empty(rows, dtype=torch.int32, device=case.device)
     qsa_mqa_paged(
         case.q, cache, case.block_table, case.token_to_req, case.query_positions,
         case.seq_lens, RATIO, logits, visible,
     )
+    written = torch.arange(columns, device=case.device) < visible.unsqueeze(1)
+    assert not logits[written].isnan().any(), "the score kernel left visible columns unwritten"
     blocks = torch.empty(rows, BUDGET // RATIO, dtype=torch.int32, device=case.device)
     reference_logits = _qsa_mqa_paged_reference(
         case.q, cache, case.block_table, case.token_to_req, visible
