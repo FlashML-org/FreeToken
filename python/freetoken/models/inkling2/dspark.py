@@ -15,6 +15,7 @@ from typing import Any
 
 import torch
 
+from freetoken.kernel.triton.dspark import mix_rmsnorm
 from freetoken.layers import (
     LinearReplicated,
     OPList,
@@ -305,6 +306,8 @@ class Inkling2DSparkDraft(BaseOP):
         self._lm_head = target_model.lm_head
         # row i mixes the taps for layer i, the last row for the Markov head; rounded like the reference's buffer
         self._fuse_alpha = torch.softmax(self.fuse_weight.float(), dim=-1).to(self.fuse_weight.dtype)
+        # the RMSNorm weight of each fuse_alpha row's mix
+        self._mix_norm_weight = torch.stack([layer.dflare_norm.weight for layer in self.layers.op_list] + [self.markov_head.dflare_norm.weight])
         self.markov_head.build_tables(target_model.lm_head.weight)
 
     @property
@@ -333,21 +336,18 @@ class Inkling2DSparkDraft(BaseOP):
 
     # ---------------------------------------------------------------- target features
 
-    def mix(self, features: torch.Tensor, row: int, norm: RMSNorm) -> torch.Tensor:
-        """RMSNorm of the ``fuse_alpha[row]``-weighted sum of the taps in ``features [n, taps*H]``, in fp32."""
+    def mix(self, features: torch.Tensor, pick: torch.Tensor | None = None, f_rnn: torch.Tensor | None = None,
+            rows: torch.Tensor | None = None) -> torch.Tensor:
+        """Each layer's RMSNorm of its ``fuse_alpha``-weighted sum of the taps in ``features [n, taps*H]``, ``[layers, n, H]``.
+
+        With ``pick``, also the Markov head's context of the rows ``features[pick]`` (the tokens before the anchors) into ``f_rnn[rows]``.
+        """
         c = self.config
-        taps = features.view(features.shape[0], c.num_taps, c.hidden_size).float()
-        mixed = (taps * self._fuse_alpha[row].float()[None, :, None]).sum(1)
-        return (mixed * torch.rsqrt(mixed.pow(2).mean(-1, keepdim=True) + c.rms_norm_eps) * norm.weight.float()).to(self.dtype)
+        return mix_rmsnorm(features, self._fuse_alpha, self._mix_norm_weight, c.rms_norm_eps, c.num_layers, pick, f_rnn, rows)
 
-    def context_kv(self, layer: int, features: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Layer ``layer``'s context K/V ``[n, kv_heads, d]`` of the target features at ``positions``."""
-        op = self.layers.op_list[layer]
-        return op.self_attn.context_kv(self.mix(features, layer, op.dflare_norm), positions, self.rope)
-
-    def f_rnn(self, features: torch.Tensor) -> torch.Tensor:
-        """The Markov head's context from the features of the token before the anchor."""
-        return self.mix(features, -1, self.markov_head.dflare_norm)
+    def context_kv(self, layer: int, mixed: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layer ``layer``'s context K/V ``[n, kv_heads, d]`` from its mix of the target features at ``positions``."""
+        return self.layers.op_list[layer].self_attn.context_kv(mixed, positions, self.rope)
 
     # ---------------------------------------------------------------- block forward
 

@@ -194,10 +194,12 @@ class DSparkProposer(Proposer):
         self.pending_prefill = sink, spans
         return sink
 
-    def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor) -> None:
+    def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor, pick: torch.Tensor, rows: torch.Tensor) -> None:
+        """Context K/V of the ``features`` rows, and the Markov context of the rows ``pick`` into ``f_rnn[rows]``."""
         kv = self.ctx.kv_cache
+        mixed = self.draft.mix(features, pick, self.f_rnn, rows)
         for i in range(self.draft_config.num_layers):
-            k, v = self.draft.context_kv(i, features, positions)
+            k, v = self.draft.context_kv(i, mixed[i], positions)
             kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), out_loc, self.kv_base + i)
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
@@ -209,17 +211,14 @@ class DSparkProposer(Proposer):
                 "and the final hidden: its forward does not export every tap to the feature sink"
             )
         n = sink.buffer.shape[0]
-        self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n])
         last = make_device_tensor(list(itertools.accumulate(m for _, m in spans)), torch.int64, self.device) - 1
         table = make_device_tensor([row for row, _ in spans], torch.int64, self.device)
-        self.f_rnn[table] = self.draft.f_rnn(sink.buffer[last])
+        self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n], last, table)
 
     def advance_context(self, n: int, bs: int, positions: torch.Tensor, out_loc: torch.Tensor, emitted: torch.Tensor, rows: torch.Tensor) -> None:
         """The first ``n`` verify rows' context K/V, and each of the ``bs`` requests' Markov context from its last accepted row."""
-        features = self.aux_buf[:n]
-        self.store_context(features, positions[:n], out_loc[:n])
         pick = torch.arange(bs, device=self.device) * self.width + emitted[:bs]
-        self.f_rnn[rows[:bs]] = self.draft.f_rnn(features[pick])
+        self.store_context(self.aux_buf[:n], positions[:n], out_loc[:n], pick, rows[:bs])
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Context K/V of every verify row, and each request's Markov context from its last accepted row."""
