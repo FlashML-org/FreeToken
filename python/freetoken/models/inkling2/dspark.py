@@ -42,6 +42,14 @@ DSPARK_MERGE_RULES = {
     ".gate_proj": MergeRule(".gate_up_proj", "gate", ("gate", "up")),
     ".up_proj": MergeRule(".gate_up_proj", "up", ("gate", "up")),
 }
+# the Markov head reads these by hand, so they are plain tensors rather than layers
+DSPARK_RENAMES = {
+    "markov_head.markov_w1.weight": "markov_head.markov_w1",
+    "markov_head.rnn_proj.weight": "markov_head.rnn_proj_weight",
+    "markov_head.rnn_proj.bias": "markov_head.rnn_proj_bias",
+    "markov_head.hidden_out.weight": "markov_head.hidden_out_weight",
+    "markov_head.hidden_out.bias": "markov_head.hidden_out_bias",
+}
 
 
 @dataclass(frozen=True)
@@ -196,37 +204,28 @@ class Inkling2DSparkLayer(BaseOP):
         return self.mlp.forward(h), residual
 
 
-class Inkling2DSparkTensor(BaseOP):
-    """A checkpoint weight, and bias, that the Markov head reads in its own precision rather than through a linear method."""
-
-    def __init__(self, *shape: int, bias_size: int | None = None) -> None:
-        self.weight = torch.empty(*shape)
-        if bias_size is not None:
-            self.bias = torch.empty(bias_size)
-
-
 class Inkling2DSparkMarkovHead(BaseOP):
     def __init__(self, c: Inkling2DSparkConfig, markov_rows: int) -> None:
         H, r = c.hidden_size, c.markov_rank
         self.rank = r
         self.dflare_norm = RMSNorm(H, c.rms_norm_eps)
-        self.markov_w1 = Inkling2DSparkTensor(markov_rows, r)
-        self.rnn_proj = Inkling2DSparkTensor(3 * r, 2 * r + 2 * H, bias_size=3 * r)
-        self.hidden_out = Inkling2DSparkTensor(H, r, bias_size=H)
+        self.markov_w1 = torch.empty(markov_rows, r)
+        self.rnn_proj_weight, self.rnn_proj_bias = torch.empty(3 * r, 2 * r + 2 * H), torch.empty(3 * r)
+        self.hidden_out_weight, self.hidden_out_bias = torch.empty(H, r), torch.empty(H)
 
     @torch.no_grad()
     def build_tables(self, lm_head_weight: torch.Tensor) -> None:
         """Tables built from the loaded weights and the target's LM head; underscore names keep them out of this module's state dict."""
         r = self.rank
-        rnn = self.rnn_proj.weight.float()
+        rnn = self.rnn_proj_weight.float()
         # rnn_proj reads [state, emb(prev), hidden, f_rnn]: the first two change every step, the last two once per block
         self._rnn_step, self._rnn_context = rnn[:, : 2 * r].contiguous(), rnn[:, 2 * r :].contiguous()
-        self._rnn_bias = self.rnn_proj.bias.float()
+        self._rnn_bias = self.rnn_proj_bias.float()
         # the Markov bias over the vocab is latent @ fold_weight^T + fold_bias, folded in fp64
         vocab = lm_head_weight.shape[0]
         self._fold_weight = torch.empty(vocab, r, dtype=lm_head_weight.dtype, device=lm_head_weight.device)
         self._fold_bias = torch.empty(vocab, dtype=lm_head_weight.dtype, device=lm_head_weight.device)
-        proj, b = self.hidden_out.weight.double(), self.hidden_out.bias.double()
+        proj, b = self.hidden_out_weight.double(), self.hidden_out_bias.double()
         for lo in range(0, vocab, 8192):
             rows = lm_head_weight[lo : lo + 8192].double()
             self._fold_weight[lo : lo + 8192] = rows @ proj
@@ -241,7 +240,7 @@ class Inkling2DSparkMarkovHead(BaseOP):
     def step(self, state: torch.Tensor, prev: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The new state and the bf16 vocab bias after the previous token ``prev``."""
         r, dtype = self.rank, state.dtype
-        inputs = torch.cat([state, self.markov_w1.weight[prev.long()]], dim=-1)
+        inputs = torch.cat([state, self.markov_w1[prev.long()]], dim=-1)
         raw = (context + inputs.float() @ self._rnn_step.T).to(dtype).float()
         # each op rounds to bf16 like the reference's bf16 torch ops
         rnd = lambda t: t.to(dtype).float()  # noqa: E731
@@ -284,6 +283,7 @@ class Inkling2DSparkDraft(BaseOP):
             expected = draft.state_dict()
             loaded = {}
             for name, tensor in iter_merged_tensors(((n, f.get_tensor(n)) for n in f.keys()), DSPARK_MERGE_RULES, model_name="dspark"):
+                name = DSPARK_RENAMES.get(name, name)
                 if name not in expected:
                     raise ValueError(f"{path}: unexpected DSpark tensor {name!r}")
                 if tensor.shape != expected[name].shape:
