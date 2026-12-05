@@ -44,6 +44,11 @@ def fused_topk(
     return fused_topk_softmax(gating_output, topk, renormalize, num_token_non_padded)
 
 
+# sgl_kernel's moe_align_block_size counts experts in one 1024-thread block and reads out of
+# bounds past it; a prefill over the offload slot cache aligns against the slot count.
+_SGL_ALIGN_MAX_EXPERTS = 1024
+
+
 def moe_align_block_size(
     topk_ids: torch.Tensor, block_size: int, num_experts: int
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -97,7 +102,7 @@ def moe_align_block_size(
 
             return moe_align_block_size_triton(topk_ids, block_size, num_experts)
 
-    if not is_sgl_kernel_installed():
+    if not is_sgl_kernel_installed() or num_experts + 1 > _SGL_ALIGN_MAX_EXPERTS:
         from freetoken.kernel.triton.moe_align import (
             moe_align_block_size as triton_moe_align_block_size,
         )
@@ -212,11 +217,14 @@ def fused_experts_impl(
     act_limit: float = float("inf"),
     w1_bias: torch.Tensor | None = None,
     w2_bias: torch.Tensor | None = None,
+    routed_experts: int | None = None,
 ) -> torch.Tensor:
     """Returns ``hidden_states`` itself, overwritten with the routed output. A caller that
     still needs the input afterwards (a shared expert, a residual) must read it BEFORE this
     call or pass a copy. ``fused_experts_decode_impl`` allocates instead, so the contract is
-    not shared; the resident bf16 path routes decode through here too."""
+    not shared; the resident bf16 path routes decode through here too. Over the cache slots
+    of a demand prefill chunk, its layer's ``routed_experts`` size the tiles as the stream's
+    banks would."""
     from freetoken.kernel import fused_moe_kernel_triton, moe_sum_reduce_triton
     from freetoken.layers import gated_act_and_mul
 
@@ -232,10 +240,11 @@ def fused_experts_impl(
     num_tokens, _ = hidden_states.shape
     E, N, _ = w1.shape
     M = num_tokens
+    tile_experts = E if routed_experts is None else routed_experts
     get_config_func = functools.partial(
         try_get_optimal_moe_config,
-        w1.shape,
-        (w2.shape[0], w2.shape[1], w2.shape[2] - padded_size),
+        (tile_experts, *w1.shape[1:]),
+        (tile_experts, w2.shape[1], w2.shape[2] - padded_size),
         topk_ids.shape[1],
     )
     config = get_config_func(M)

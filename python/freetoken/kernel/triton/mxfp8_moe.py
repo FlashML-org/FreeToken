@@ -262,8 +262,10 @@ def _prefill_gemm(a, w, s, c, tw, sorted_ids, expert_ids, ntpp, num_valid, kerne
 def fused_experts_mxfp8(
     hidden_states, gate_up, gate_up_scale, down, down_scale,
     topk_weights, topk_ids, num_experts, activation="silu", act_alpha=1.0, act_limit=float("inf"),
+    routed_experts: int | None = None,
 ) -> torch.Tensor:
-    """Prefill: grouped GEMM over the materialized layer banks; ``topk_ids`` are expert ids in [0, num_experts)."""
+    """Prefill: grouped GEMM over the materialized layer banks, ``topk_ids`` expert ids in [0, num_experts); or over the
+    cache slots a demand prefill chunk routes to, whose layer's ``routed_experts`` size the tiles as the stream's banks would."""
     from freetoken.kernel import moe_sum_reduce_triton
     from freetoken.layers import gated_act_and_mul
     from freetoken.moe.fused import moe_align_block_size
@@ -273,7 +275,7 @@ def fused_experts_mxfp8(
     two_i = gate_up.shape[1]
     inter = two_i // 2
     dev, dt = hidden_states.device, hidden_states.dtype
-    cfg = prefill_config(M, top_k, num_experts)
+    cfg = prefill_config(M, top_k, num_experts if routed_experts is None else routed_experts)
 
     sorted_ids, expert_ids, ntpp = moe_align_block_size(topk_ids, cfg["BLOCK_SIZE_M"], num_experts)
     tw = topk_weights.reshape(-1).contiguous()

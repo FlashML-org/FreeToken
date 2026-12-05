@@ -86,10 +86,12 @@ def run_mxfp4_prefill_experts_t(
     top_k: int,
     hidden_act_alpha: float,
     swiglu_limit: float | None,
+    routed_experts: int | None = None,
 ) -> torch.Tensor:
     """Prefill experts using the transposed weight layout shared with split-K decode
     ([E, K//2, N] blocks, [E, K//32, N] scales, N innermost). Uses
-    mxfp4_fused_moe_kernel_t_triton for the grouped GEMM."""
+    mxfp4_fused_moe_kernel_t_triton for the grouped GEMM. Over the cache slots of a demand
+    prefill chunk, its layer's ``routed_experts`` size the tiles as the stream's banks would."""
     from freetoken.kernel import (
         gpt_oss_swiglu_triton,
         moe_sum_reduce_triton,
@@ -109,9 +111,10 @@ def run_mxfp4_prefill_experts_t(
     num_weight_experts = gate_up_blocks_t.shape[0]
     local_intermediate_size = gate_up_blocks_t.shape[2] // 2  # N = 2*I on the last axis
     hidden_size = hidden_states.shape[-1]
+    tile_experts = num_weight_experts if routed_experts is None else routed_experts
     config = try_get_optimal_moe_config(
-        (num_weight_experts, 2 * local_intermediate_size, hidden_size),
-        (num_weight_experts, hidden_size, local_intermediate_size),
+        (tile_experts, 2 * local_intermediate_size, hidden_size),
+        (tile_experts, hidden_size, local_intermediate_size),
         top_k,
         num_tokens,
     )
