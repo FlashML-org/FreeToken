@@ -37,7 +37,7 @@ def test_head_split_tensors_keep_each_ranks_heads_together(tp):
         validate_parallel(group, cfg)
         with parallel_state(tp=group):
             attn = Attention(0, a)
-        cut = dict(shard_weights(attn, full.items()))
+        cut = dict(shard_weights(attn, full.items(), group))
 
         assert cut["wq_b.weight"].shape == attn.wq_b.weight.shape
         assert cut["attn_sink"].shape == attn.attn_sink.shape

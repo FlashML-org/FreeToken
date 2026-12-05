@@ -7,7 +7,7 @@ import torch
 import torch.nn.functional as F
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import AxisShard, get_parallel
+from freetoken.distributed import ShardSpec, get_parallel
 from freetoken.kernel.triton.dsv4.norm import rms_norm
 from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
 
@@ -59,9 +59,8 @@ class Attention(BaseOP):
             args.o_groups * args.o_lora_rank, self.dim, has_bias=False,
             quant_config=quant_config, prefix=f"{prefix}.wo_b",
         )
-        if tp.size > 1:
-            self.register_shard("attn_sink", AxisShard(0), group=tp)
-            self.register_shard("wo_a", AxisShard(0), group=tp)
+        self.register_shard("attn_sink", ShardSpec(0))
+        self.register_shard("wo_a", ShardSpec(0))
         self.softmax_scale = self.head_dim ** -0.5
 
         if self.compress_ratio:

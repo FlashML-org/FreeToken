@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import Any, Dict, Generic, Iterator, List, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Dict, Generic, Iterator, List, TypeAlias, TypeVar
 
 import torch
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ShardSpec
 
 _STATE_DICT: TypeAlias = Dict[str, torch.Tensor]
 
@@ -16,43 +19,26 @@ class BaseOP:
     @abstractmethod
     def forward(self, *args: Any, **kwargs: Any) -> Any: ...
 
-    def register_shard(self, name: str, spec: Any, *, group: Any) -> None:
-        """Declare how tensor attribute ``name`` is sliced across ``group`` at load time."""
+    def register_shard(self, name: str, spec: ShardSpec) -> None:
+        """Declare how tensor attribute ``name`` is cut across the TP group at load time."""
         if not isinstance(self.__dict__.get(name), torch.Tensor):
             raise ValueError(f"{type(self).__name__}.{name} is not a tensor attribute")
-        from freetoken.distributed.plan import ShardEntry
+        self.__dict__.setdefault("_shard_specs", {})[name] = spec
 
-        specs = self.__dict__.get("_shard_specs")
-        if specs is None:
-            specs = {}
-            self._shard_specs = specs
-        specs[name] = ShardEntry(spec=spec, group=group)
-
-    def shard_specs(self, *, prefix: str = "", result: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        result = result if result is not None else {}
-        local_specs = self.__dict__.get("_shard_specs")
+    def _iter_tensors(self, prefix: str = "") -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
+        """Yield (state_dict key, owning op, attribute name, tensor) for each tensor under this op."""
         for name, param in self.__dict__.items():
             if name.startswith("_"):
                 continue
             key = _concat_prefix(prefix, name)
             if isinstance(param, torch.Tensor):
-                if local_specs is not None and name in local_specs:
-                    result[key] = local_specs[name]
+                yield key, self, name, param
             elif isinstance(param, BaseOP):
-                param.shard_specs(prefix=key, result=result)
-        return result
+                yield from param._iter_tensors(key)
 
     def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
         result = result if result is not None else {}
-
-        for name, param in self.__dict__.items():
-            if name.startswith("_"):
-                continue
-            if isinstance(param, torch.Tensor):
-                result[_concat_prefix(prefix, name)] = param
-            elif isinstance(param, BaseOP):
-                param.state_dict(prefix=_concat_prefix(prefix, name), result=result)
-
+        result.update((key, param) for key, _, _, param in self._iter_tensors(prefix))
         return result
 
     def load_state_dict(
@@ -93,11 +79,8 @@ class StateLessOP(BaseOP):
         if not _internal and state_dict:
             raise RuntimeError(f"Unexpected keys in state_dict: {list(state_dict.keys())}")
 
-    def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
-        return result if result is not None else {}
-
-    def shard_specs(self, *, prefix: str = "", result: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        return result if result is not None else {}
+    def _iter_tensors(self, prefix: str = "") -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
+        return iter(())
 
 
 T = TypeVar("T", bound=BaseOP)
@@ -108,17 +91,9 @@ class OPList(BaseOP, Generic[T]):
         super().__init__()
         self.op_list = ops
 
-    def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
-        result = result if result is not None else {}
+    def _iter_tensors(self, prefix: str = "") -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
         for i, op in enumerate(self.op_list):
-            op.state_dict(prefix=_concat_prefix(prefix, str(i)), result=result)
-        return result
-
-    def shard_specs(self, *, prefix: str = "", result: Dict[str, Any] | None = None) -> Dict[str, Any]:
-        result = result if result is not None else {}
-        for i, op in enumerate(self.op_list):
-            op.shard_specs(prefix=_concat_prefix(prefix, str(i)), result=result)
-        return result
+            yield from op._iter_tensors(_concat_prefix(prefix, str(i)))
 
     def load_state_dict(
         self,

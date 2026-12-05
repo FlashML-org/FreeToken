@@ -1,16 +1,16 @@
-"""Process-group abstraction (``ParallelGroup`` / ``ParallelState``) and meta-model weight ``ShardSpec``s.
+"""Process-group abstraction (``ParallelGroup`` / ``ParallelState``) and load-time weight ``ShardSpec``s.
 
 A ``ParallelGroup`` owns both its logical geometry (``rank``, ``size``, known before CUDA/NCCL initialization) and its
 bound ``DistributedImpl`` (bound once after communication setup). Layers read ``get_parallel().tp`` at construction,
-register load-time ``ShardSpec`` entries paired with the same group, and call collectives on that group directly. The
-engine slices dense weights uniformly with ``shard_weights(model, weights)`` while keeping ``weight.py`` single-rank.
+register load-time ``ShardSpec``s for the TP group, and call collectives on that group directly.
+The engine slices dense weights uniformly with ``shard_weights(model, weights, tp)`` while keeping ``weight.py`` single-rank.
 """
 
 from __future__ import annotations
 
 import contextlib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Iterable, Iterator, Protocol
+from typing import TYPE_CHECKING, Any, Iterable, Iterator
 
 import torch
 
@@ -127,94 +127,46 @@ def parallel_state(
 
 
 @dataclass(frozen=True)
-class TensorPartition:
-    """One axis of a tensor cut into ``size`` equal contiguous parts; rank ``rank`` keeps its part."""
+class ShardSpec:
+    """Load-time cut of a tensor along ``axis``: each ``(size, split)`` part is cut evenly or kept whole; None = one cut part."""
 
     axis: int
-    rank: int
-    size: int
+    parts: tuple[tuple[int, bool], ...] | None = None
 
-    def slice(self, tensor: torch.Tensor) -> torch.Tensor:
-        if self.size == 1:
-            return tensor
+    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
         n = tensor.shape[self.axis]
-        if n % self.size:
-            raise ValueError(f"cannot split axis {self.axis} of a {tuple(tensor.shape)} tensor {self.size} ways")
-        step = n // self.size
+        parts = self.parts or ((n, True),)
+        if sum(p for p, _ in parts) != n:
+            raise ValueError(f"tensor has size {n} along axis {self.axis}, expected {sum(p for p, _ in parts)} from parts {parts}")
+        chunks = []
+        for chunk, (p, split) in zip(tensor.split([p for p, _ in parts], self.axis), parts):
+            if split:
+                if p % size:
+                    raise ValueError(f"cannot split {p} entries of axis {self.axis} of a {tuple(tensor.shape)} tensor {size} ways")
+                chunk = chunk.narrow(self.axis, rank * (p // size), p // size)
+            chunks.append(chunk)
         # a copy, so the whole tensor's storage is not kept alive by this rank's part
-        return tensor.narrow(self.axis, self.rank * step, step).clone()
+        return torch.cat(chunks, self.axis) if len(chunks) > 1 else chunks[0].clone()
 
 
-class ShardSpec(Protocol):
-    """Load-time slicing rule attached to a meta-model tensor parameter by the layer that owns it."""
-
-    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor: ...
-
-
-@dataclass(frozen=True)
-class ShardEntry:
-    """A ``ShardSpec`` paired with the ``ParallelGroup`` whose rank/size slices it."""
-
-    spec: ShardSpec
-    group: ParallelGroup
-
-
-@dataclass(frozen=True)
-class AxisShard:
-    """Shard a tensor evenly along ``axis`` across a group."""
-
-    axis: int
-
-    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
-        if size == 1:
-            return tensor
-        return TensorPartition(self.axis, rank, size).slice(tensor)
-
-
-@dataclass(frozen=True)
-class SegmentedShard:
-    """Shard a concatenated tensor along ``axis``, slicing each ``(size, split)`` segment independently."""
-
-    axis: int
-    segments: tuple[tuple[int, bool], ...]
-
-    def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
-        if size == 1:
-            return tensor
-        expected = sum(size for size, _ in self.segments)
-        if expected != tensor.shape[self.axis]:
-            raise ValueError(
-                f"tensor has size {tensor.shape[self.axis]} along axis {self.axis}, "
-                f"expected {expected} from segments {self.segments}"
-            )
-        part = TensorPartition(self.axis, rank, size)
-        chunks = tensor.split([size for size, _ in self.segments], dim=self.axis)
-        return torch.cat(
-            [part.slice(chunk) if split else chunk for chunk, (_, split) in zip(chunks, self.segments)],
-            dim=self.axis,
-        )
-
-
-def collect_shard_specs(model: Any) -> dict[str, ShardEntry]:
-    """Collect ``state_dict``-keyed ``ShardEntry`` declarations on a meta-built model."""
-    return model.shard_specs()
+def collect_shard_specs(model: Any) -> dict[str, ShardSpec]:
+    """The ``ShardSpec`` each layer under ``model`` registered, keyed like ``state_dict``."""
+    return {key: op._shard_specs[name] for key, op, name, _ in model._iter_tensors() if name in getattr(op, "_shard_specs", ())}
 
 
 def shard_weights(
     model: Any,
     weights: Iterable[tuple[str, torch.Tensor]],
+    group: ParallelGroup,
 ) -> Iterator[tuple[str, torch.Tensor]]:
-    """Slice loaded dense weights using each parameter's registered ``(ShardSpec, ParallelGroup)``."""
-    specs = collect_shard_specs(model)
-    if not specs:
+    """Cut loaded dense weights to ``group.rank``'s part, by the ``ShardSpec`` each layer registered."""
+    if group.size == 1:
         yield from weights
         return
+    specs = collect_shard_specs(model)
     for name, tensor in weights:
-        entry = specs.get(name)
-        if entry is not None and entry.group.size > 1:
-            yield name, entry.spec.slice(tensor, entry.group.rank, entry.group.size)
-        else:
-            yield name, tensor
+        spec = specs.get(name)
+        yield name, tensor if spec is None else spec.slice(tensor, group.rank, group.size)
 
 
 def validate_split_expert_checkpoint(model_path: str) -> None:
@@ -237,11 +189,7 @@ __all__ = [
     "try_get_parallel",
     "destroy_parallel_state",
     "parallel_state",
-    "AxisShard",
-    "SegmentedShard",
-    "ShardEntry",
     "ShardSpec",
-    "TensorPartition",
     "collect_shard_specs",
     "shard_weights",
     "validate_split_expert_checkpoint",

@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import ClassVar, List
 
 import torch
-from freetoken.distributed import AxisShard, ParallelGroup, SegmentedShard, get_parallel
+from freetoken.distributed import ParallelGroup, ShardSpec, get_parallel
 from freetoken.utils import div_even
 
 from .base import BaseOP
@@ -12,9 +12,11 @@ from .quantization.linear.base import Segments
 
 
 def _register_split(layer: BaseOP, axis: int, full_size: int, group: ParallelGroup, segments: Segments | None = None) -> None:
+    # split_layout raises for formats that cannot be split, and those still serve one GPU
+    if group.size == 1:
+        return
     for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or ((full_size, True),)).items():
-        spec = AxisShard(dim) if segments is None else SegmentedShard(dim, parts)
-        layer.register_shard(name, spec, group=group)
+        layer.register_shard(name, ShardSpec(dim, None if segments is None else parts))
 
 
 class _LinearTPImpl(BaseOP):
@@ -55,7 +57,7 @@ class _LinearTPImpl(BaseOP):
         self.quant_method = quant_method_for(quant_config, self, prefix)
         self.quant_method.create_weights(self)
         self.bias = torch.empty(local_osize) if has_bias else None
-        if self.split_axis is not None and group.size > 1:
+        if self.split_axis is not None:
             full = full_osize if self.split_axis == 0 else full_isize
             _register_split(self, self.split_axis, full, group, segments)
 

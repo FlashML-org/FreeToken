@@ -1,4 +1,4 @@
-"""Unit tests for ParallelGroup, ParallelState, ShardEntry/shard_weights, and model validators."""
+"""Unit tests for ParallelGroup, ParallelState, ShardSpec/shard_weights, and model validators."""
 
 from __future__ import annotations
 
@@ -10,10 +10,9 @@ import pytest
 import torch
 from freetoken.distributed import (
     SINGLE_GROUP,
-    AxisShard,
     DistributedImpl,
     ParallelGroup,
-    SegmentedShard,
+    ShardSpec,
     collect_shard_specs,
     get_parallel,
     parallel_state,
@@ -106,20 +105,19 @@ def test_parallel_state_context_manager_restores_state():
 
 def test_axis_and_segmented_shard_specs():
     t = torch.arange(24, dtype=torch.float32).view(6, 4)
-    assert AxisShard(0).slice(t, 0, 1) is t
-    s0 = AxisShard(0).slice(t, 0, 2)
-    s1 = AxisShard(0).slice(t, 1, 2)
+    s0 = ShardSpec(0).slice(t, 0, 2)
+    s1 = ShardSpec(0).slice(t, 1, 2)
     assert torch.equal(torch.cat([s0, s1], dim=0), t)
     assert s0.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
 
-    seg = SegmentedShard(0, ((2, True), (2, True), (2, False)))
+    seg = ShardSpec(0, ((2, True), (2, True), (2, False)))
     r0 = seg.slice(t, 0, 2)
     r1 = seg.slice(t, 1, 2)
     assert torch.equal(r0, torch.cat([t[0:1], t[2:3], t[4:6]], dim=0))
     assert torch.equal(r1, torch.cat([t[1:2], t[3:4], t[4:6]], dim=0))
 
     with pytest.raises(ValueError, match="expected 6"):
-        SegmentedShard(0, ((2, True), (4, True))).slice(t[:5], 0, 2)
+        ShardSpec(0, ((2, True), (4, True))).slice(t[:5], 0, 2)
 
 
 class _TwoLayerMLP(BaseOP):
@@ -154,8 +152,7 @@ def test_col_and_row_parallel_numerical_parity_via_shard_weights():
             mod = _TwoLayerMLP(hidden, inter)
         specs = collect_shard_specs(mod)
         assert set(specs) == {"up.weight", "up.bias", "down.weight"}
-        assert all(entry.group is tp for entry in specs.values())
-        sharded = dict(shard_weights(mod, full_weights.items()))
+        sharded = dict(shard_weights(mod, full_weights.items(), tp))
         mod.load_state_dict(sharded)
         partials.append(mod.forward(x))
     torch.testing.assert_close(partials[0] + partials[1], y_ref, rtol=1e-5, atol=1e-5)
@@ -172,24 +169,26 @@ def test_col_parallel_merged_slices_each_segment_and_kda_private_subclass():
 
     # Standard LinearColParallelMerged slices every segment evenly.
     for rank in range(2):
-        with parallel_state(tp=ParallelGroup(rank, 2)):
+        tp = ParallelGroup(rank, 2)
+        with parallel_state(tp=tp):
             layer = LinearColParallelMerged(hidden, [8, 12], has_bias=False)
-        sharded = dict(shard_weights(layer, [("weight", torch.cat([w_a, w_b], dim=0))]))
+        sharded = dict(shard_weights(layer, [("weight", torch.cat([w_a, w_b], dim=0))], tp))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank]], dim=0)
         assert torch.equal(sharded["weight"], want)
 
     # GLM-private _KdaInProjLinear keeps replicated segments whole.
     full = torch.cat([w_a, w_b, w_c], dim=0)
     for rank in range(2):
-        with parallel_state(tp=ParallelGroup(rank, 2)):
+        tp = ParallelGroup(rank, 2)
+        with parallel_state(tp=tp):
             layer = _KdaInProjLinear(hidden, ((8, True), (12, True), (4, False)))
-        sharded = dict(shard_weights(layer, [("weight", full)]))
+        sharded = dict(shard_weights(layer, [("weight", full)], tp))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank], w_c], dim=0)
         assert torch.equal(sharded["weight"], want)
 
 
 def test_shard_weights_respects_per_layer_group():
-    """Two layers in one module registered against different groups slice according to their own group."""
+    """A layer built on a size-1 group stays whole when the rest of the model is cut across TP."""
     class _MixedGroups(BaseOP):
         def __init__(self, g_sharded: ParallelGroup, g_replicated: ParallelGroup):
             self.sharded = LinearColParallel(8, 16, has_bias=False, group=g_sharded)
@@ -198,9 +197,8 @@ def test_shard_weights_respects_per_layer_group():
     w = torch.arange(128, dtype=torch.float32).view(16, 8)
     g2 = ParallelGroup(1, 2)
     mod = _MixedGroups(g2, SINGLE_GROUP)
-    specs = collect_shard_specs(mod)
-    assert set(specs) == {"sharded.weight"} and specs["sharded.weight"].group is g2
-    cut = dict(shard_weights(mod, [("sharded.weight", w), ("replicated.weight", w)]))
+    assert set(collect_shard_specs(mod)) == {"sharded.weight"}
+    cut = dict(shard_weights(mod, [("sharded.weight", w), ("replicated.weight", w)], g2))
     assert torch.equal(cut["sharded.weight"], w[8:])
     assert cut["replicated.weight"] is w
 
@@ -253,7 +251,8 @@ def test_split_linear_gives_each_rank_its_rows(scheme, kind):
         full = build(quant_cfg).state_dict()
     span = sum(n for n, _ in parts)
     for rank in range(2):
-        with parallel_state(tp=ParallelGroup(rank, 2)), torch.device("meta"):
+        tp = ParallelGroup(rank, 2)
+        with parallel_state(tp=tp), torch.device("meta"):
             layer = build(quant_cfg)
         local = layer.state_dict()
         assert local.keys() == full.keys()
@@ -269,7 +268,7 @@ def test_split_linear_gives_each_rank_its_rows(scheme, kind):
                 marked[key] = idx.view([-1 if i == d else 1 for i in range(t.dim())]).expand(t.shape).contiguous()
             else:
                 marked[key] = torch.arange(t.numel()).view(t.shape)
-        got = dict(shard_weights(layer, list(marked.items())))
+        got = dict(shard_weights(layer, list(marked.items()), tp))
         for key, t in got.items():
             assert t.shape == local[key].shape, key
             if key not in cut_dims:
@@ -332,7 +331,6 @@ def test_deepseek_v4_full_multimodal_meta_model_specs():
         "model.layers.0.ffn.shared_experts.w2.weight",
         "model.layers.0.ffn.shared_experts.w3.weight",
     }
-    assert all(entry.group is tp for entry in specs.values())
     assert model.model.layers.op_list[0].ffn.experts.expert_shard == (0, 256)
 
 
@@ -395,8 +393,8 @@ def test_glm5_next_multimodal_meta_model_specs_keep_vision_replicated():
         "model.layers.1.mlp.shared_experts.up_proj.weight",
         "model.layers.1.mlp.shared_experts.down_proj.weight",
     }
-    assert isinstance(specs["model.layers.0.self_attn.in_proj.weight"].spec, SegmentedShard)
-    assert isinstance(specs["model.layers.0.self_attn.conv1d.weight"].spec, SegmentedShard)
+    assert specs["model.layers.0.self_attn.in_proj.weight"].parts is not None
+    assert specs["model.layers.0.self_attn.conv1d.weight"].parts is not None
     assert model.model.layers.op_list[1].mlp.experts.expert_shard == (64, 128)
 
 

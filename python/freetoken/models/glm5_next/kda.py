@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import AxisShard, ParallelGroup, SegmentedShard, ShardSpec, get_parallel
+from freetoken.distributed import ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearRowParallel
 from freetoken.layers.linear import _LinearTPImpl
@@ -84,17 +84,8 @@ class _DepthwiseConv1d(BaseOP):
     """Merged q|k|v depthwise conv weight ``[3*H*D, 1, K]`` (key ``conv1d.weight``;
     the loader concatenates the checkpoint's q/k/v_conv1d along channels)."""
 
-    def __init__(
-        self,
-        conv_dim: int,
-        kernel: int,
-        *,
-        group: ParallelGroup | None = None,
-        shard_spec: ShardSpec | None = None,
-    ):
+    def __init__(self, conv_dim: int, kernel: int):
         self.weight = torch.empty(conv_dim, 1, kernel)
-        if group is not None and group.size > 1 and shard_spec is not None:
-            self.register_shard("weight", shard_spec, group=group)
 
 
 class Glm5NextKDA(BaseOP):
@@ -136,15 +127,14 @@ class Glm5NextKDA(BaseOP):
         self.g_b_proj = LinearColParallel(
             d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj",
         )
-        conv_shard = SegmentedShard(0, kda_segments(KDA_CONV, args.linear_num_heads, d)) if tp.size > 1 else None
-        self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size, group=tp, shard_spec=conv_shard)
+        self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size)
+        self.conv1d.register_shard("weight", ShardSpec(0, kda_segments(KDA_CONV, args.linear_num_heads, d)))
         # Gate params stay fp32 (exp/sigmoid precision; the kernels read fp32).
         # models/weight.py exempts *.A_log / *.dt_bias from the model-dtype downcast.
         self.A_log = torch.empty(h, dtype=torch.float32)
         self.dt_bias = torch.empty(p, dtype=torch.float32)
-        if tp.size > 1:
-            self.register_shard("A_log", AxisShard(0), group=tp)
-            self.register_shard("dt_bias", AxisShard(0), group=tp)
+        self.register_shard("A_log", ShardSpec(0))
+        self.register_shard("dt_bias", ShardSpec(0))
         self.o_norm = GatedRMSNorm(d, eps=args.norm_eps, activation="sigmoid")
         self.o_proj = LinearRowParallel(
             full_proj, args.hidden_size, has_bias=False,

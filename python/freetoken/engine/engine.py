@@ -803,7 +803,7 @@ class Engine:
             include_vision=bool(config.active_encoders),
         )
         if self._uses_shard_specs:
-            weights = shard_weights(self.model, weights)
+            weights = shard_weights(self.model, weights, get_parallel().tp)
         return _materialize_loaded_weight_state_dict(
             model_state, weights, device=self.device, host_keys=host_keys, staged_keys=staged_keys
         )

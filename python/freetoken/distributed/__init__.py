@@ -10,13 +10,9 @@ from .impl import (
 from .info import DistributedInfo, get_tp_info, set_tp_info, try_get_tp_info
 from .plan import (
     SINGLE_GROUP,
-    AxisShard,
     ParallelGroup,
     ParallelState,
-    SegmentedShard,
-    ShardEntry,
     ShardSpec,
-    TensorPartition,
     collect_shard_specs,
     destroy_parallel_state,
     get_parallel,
@@ -46,11 +42,7 @@ __all__ = [
     "try_get_parallel",
     "destroy_parallel_state",
     "parallel_state",
-    "TensorPartition",
     "ShardSpec",
-    "ShardEntry",
-    "AxisShard",
-    "SegmentedShard",
     "collect_shard_specs",
     "shard_weights",
 ]

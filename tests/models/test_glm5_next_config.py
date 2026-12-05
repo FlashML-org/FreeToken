@@ -389,7 +389,7 @@ def test_kda_fused_projections_cut_like_their_parts(tp):
 
         with parallel_state(tp=group):
             op = Glm5NextKDA(SimpleNamespace(glm5_args=args, quant=None), layer_id=0)
-        sharded = dict(shard_weights(op, [(in_proj_name.removeprefix(prefix), in_proj), (conv_name.removeprefix(prefix), conv)]))
+        sharded = dict(shard_weights(op, [(in_proj_name.removeprefix(prefix), in_proj), (conv_name.removeprefix(prefix), conv)], group))
         cut = sharded["in_proj.weight"]
         assert sum(op._in_proj_split) == cut.shape[0]
         for piece, (name, _, split) in zip(cut.split(op._in_proj_split), KDA_IN_PROJ):
