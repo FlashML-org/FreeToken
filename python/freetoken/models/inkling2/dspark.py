@@ -205,24 +205,6 @@ class Inkling2DSparkTensor(BaseOP):
             self.bias = torch.empty(bias_size)
 
 
-@dataclass
-class Inkling2DSparkDerived:
-    """What the draft reads besides its checkpoint tensors, kept out of its state dict: the target's embedding and head, and tables built at load."""
-
-    embed: Any
-    lm_head: Any
-    # row i mixes the taps for layer i, the last row for the Markov head; rounded like the reference's buffer
-    fuse_alpha: torch.Tensor
-    # rnn_proj reads [state, emb(prev), hidden, f_rnn]: the first two change every step, the last two once per block
-    rnn_step: torch.Tensor
-    rnn_context: torch.Tensor
-    rnn_bias: torch.Tensor
-    # hidden_out folded into the LM head rows: the Markov bias over the vocab is latent @ fold_weight^T + fold_bias
-    fold_weight: torch.Tensor
-    fold_bias: torch.Tensor
-    cos_sin: torch.Tensor | None = None
-
-
 class Inkling2DSparkMarkovHead(BaseOP):
     def __init__(self, c: Inkling2DSparkConfig, markov_rows: int) -> None:
         H, r = c.hidden_size, c.markov_rank
@@ -233,34 +215,41 @@ class Inkling2DSparkMarkovHead(BaseOP):
         self.hidden_out = Inkling2DSparkTensor(H, r, bias_size=H)
 
     @torch.no_grad()
-    def fold(self, lm_head_weight: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """``hidden_out`` folded into the LM head rows in fp64."""
-        weight = torch.empty(lm_head_weight.shape[0], self.rank, dtype=lm_head_weight.dtype, device=lm_head_weight.device)
-        bias = torch.empty(lm_head_weight.shape[0], dtype=lm_head_weight.dtype, device=lm_head_weight.device)
+    def build_tables(self, lm_head_weight: torch.Tensor) -> None:
+        """Tables built from the loaded weights and the target's LM head; underscore names keep them out of this module's state dict."""
+        r = self.rank
+        rnn = self.rnn_proj.weight.float()
+        # rnn_proj reads [state, emb(prev), hidden, f_rnn]: the first two change every step, the last two once per block
+        self._rnn_step, self._rnn_context = rnn[:, : 2 * r].contiguous(), rnn[:, 2 * r :].contiguous()
+        self._rnn_bias = self.rnn_proj.bias.float()
+        # the Markov bias over the vocab is latent @ fold_weight^T + fold_bias, folded in fp64
+        vocab = lm_head_weight.shape[0]
+        self._fold_weight = torch.empty(vocab, r, dtype=lm_head_weight.dtype, device=lm_head_weight.device)
+        self._fold_bias = torch.empty(vocab, dtype=lm_head_weight.dtype, device=lm_head_weight.device)
         proj, b = self.hidden_out.weight.double(), self.hidden_out.bias.double()
-        for lo in range(0, lm_head_weight.shape[0], 8192):
+        for lo in range(0, vocab, 8192):
             rows = lm_head_weight[lo : lo + 8192].double()
-            weight[lo : lo + 8192] = rows @ proj
-            bias[lo : lo + 8192] = rows @ b
-        return weight, bias
+            self._fold_weight[lo : lo + 8192] = rows @ proj
+            self._fold_bias[lo : lo + 8192] = rows @ b
 
-    def context(self, d: Inkling2DSparkDerived, hidden: torch.Tensor, f_rnn: torch.Tensor) -> torch.Tensor:
+
+    def context(self, hidden: torch.Tensor, f_rnn: torch.Tensor) -> torch.Tensor:
         """fp32 ``rnn_proj`` bias plus its ``[hidden, f_rnn]`` term, ``[bs, steps, 3r]``."""
         inputs = torch.cat([hidden, f_rnn[:, None].expand_as(hidden)], dim=-1)
-        return (inputs.float() @ d.rnn_context.T) + d.rnn_bias
+        return (inputs.float() @ self._rnn_context.T) + self._rnn_bias
 
-    def step(self, d: Inkling2DSparkDerived, state: torch.Tensor, prev: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def step(self, state: torch.Tensor, prev: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """The new state and the bf16 vocab bias after the previous token ``prev``."""
         r, dtype = self.rank, state.dtype
         inputs = torch.cat([state, self.markov_w1.weight[prev.long()]], dim=-1)
-        raw = (context + inputs.float() @ d.rnn_step.T).to(dtype).float()
+        raw = (context + inputs.float() @ self._rnn_step.T).to(dtype).float()
         # each op rounds to bf16 like the reference's bf16 torch ops
         rnd = lambda t: t.to(dtype).float()  # noqa: E731
         gate, cand, out = raw[:, :r], raw[:, r : 2 * r], raw[:, 2 * r :]
         gate, cand = rnd(torch.sigmoid(gate)), rnd(torch.tanh(cand))
         new_state = (rnd(gate * state.float()) + rnd(rnd(1.0 - gate) * cand)).to(dtype)
         latent = torch.tanh(out).to(dtype)
-        return new_state, torch.addmm(d.fold_bias, latent, d.fold_weight.T)
+        return new_state, torch.addmm(self._fold_bias, latent, self._fold_weight.T)
 
 
 class Inkling2DSparkDraft(BaseOP):
@@ -273,7 +262,6 @@ class Inkling2DSparkDraft(BaseOP):
         self.mask_embed = torch.empty(c.hidden_size)
         self.fuse_weight = torch.empty(c.num_layers + 1, c.num_taps)
         self.markov_head = Inkling2DSparkMarkovHead(c, markov_rows)
-        self.derived: Inkling2DSparkDerived | None = None
 
     @classmethod
     def load(cls, config: Inkling2DSparkConfig, target_model, model_path: str) -> Inkling2DSparkDraft:
@@ -304,21 +292,20 @@ class Inkling2DSparkDraft(BaseOP):
         if missing := sorted(set(expected) - set(loaded)):
             raise ValueError(f"{path}: DSpark tensors missing: {missing}")
         draft.load_state_dict(loaded)
-        finalize_quant(draft)
-        draft.derive(target_model)
+        # not the root: after attach_target it reaches the target's LM head, which the target finalized already
+        finalize_quant(draft.layers)
+        draft.attach_target(target_model)
         return draft
 
-    def derive(self, target_model) -> None:
-        r, head = self.config.markov_rank, self.markov_head
-        rnn = head.rnn_proj.weight.float()
-        fold_weight, fold_bias = head.fold(target_model.lm_head.weight)
-        self.derived = Inkling2DSparkDerived(
-            # the anchor's input is the target's first-layer input: the normalized embedding
-            embed=target_model.model._normed_embedding, lm_head=target_model.lm_head,
-            fuse_alpha=torch.softmax(self.fuse_weight.float(), dim=-1).to(self.dtype),
-            rnn_step=rnn[:, : 2 * r].contiguous(), rnn_context=rnn[:, 2 * r :].contiguous(), rnn_bias=head.rnn_proj.bias.float(),
-            fold_weight=fold_weight, fold_bias=fold_bias,
-        )
+    def attach_target(self, target_model) -> None:
+        """Borrow the target's embedding and LM head and build the tables that depend on them."""
+        # the target's own modules and tables built at load; underscore names keep them out of this module's state dict
+        # the anchor's input is the target's first-layer input: the normalized embedding
+        self._embed = target_model.model._normed_embedding
+        self._lm_head = target_model.lm_head
+        # row i mixes the taps for layer i, the last row for the Markov head; rounded like the reference's buffer
+        self._fuse_alpha = torch.softmax(self.fuse_weight.float(), dim=-1).to(self.fuse_weight.dtype)
+        self.markov_head.build_tables(target_model.lm_head.weight)
 
     @property
     def dtype(self) -> torch.dtype:
@@ -334,12 +321,12 @@ class Inkling2DSparkDraft(BaseOP):
         # not the cached shared table: max_position follows the page table, so every rebuild would keep one more
         inv_freq = 1.0 / (c.rope_theta ** (torch.arange(0, c.head_dim, 2, dtype=torch.float, device=self.device) / c.head_dim))
         freqs = torch.arange(max_position, dtype=torch.float, device=self.device)[:, None] * inv_freq[None, :]
-        self.derived.cos_sin = torch.cat((freqs.cos(), freqs.sin()), dim=-1)
+        self._cos_sin = torch.cat((freqs.cos(), freqs.sin()), dim=-1)
 
     def rope(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
         """NeoX rotary of ``x [n, heads, d]`` in fp32."""
         half = x.shape[-1] // 2
-        cs = self.derived.cos_sin[positions.long()]
+        cs = self._cos_sin[positions.long()]
         cos, sin = cs[:, None, :half], cs[:, None, half:]
         x1, x2 = x[..., :half].float(), x[..., half:].float()
         return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
@@ -350,7 +337,7 @@ class Inkling2DSparkDraft(BaseOP):
         """RMSNorm of the ``fuse_alpha[row]``-weighted sum of the taps in ``features [n, taps*H]``, in fp32."""
         c = self.config
         taps = features.view(features.shape[0], c.num_taps, c.hidden_size).float()
-        mixed = (taps * self.derived.fuse_alpha[row].float()[None, :, None]).sum(1)
+        mixed = (taps * self._fuse_alpha[row].float()[None, :, None]).sum(1)
         return (mixed * torch.rsqrt(mixed.pow(2).mean(-1, keepdim=True) + c.rms_norm_eps) * norm.weight.float()).to(self.dtype)
 
     def context_kv(self, layer: int, features: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -374,7 +361,7 @@ class Inkling2DSparkDraft(BaseOP):
         """
         bs, block = anchor.shape[0], self.config.block_size
         x = self.mask_embed.expand(bs, block, -1).clone()
-        x[:, 0] = self.derived.embed.forward(anchor)
+        x[:, 0] = self._embed.forward(anchor)
         x = x.view(bs * block, -1)
         residual = None
         for layer in self.layers.op_list:
@@ -387,14 +374,14 @@ class Inkling2DSparkDraft(BaseOP):
     def walk(self, hidden: torch.Tensor, anchor: torch.Tensor, f_rnn: torch.Tensor, softcap: float,
              pick: Callable[[int, torch.Tensor], torch.Tensor]) -> torch.Tensor:
         """Tokens ``[bs, steps]`` from the mask rows' ``hidden [bs, steps, H]``; ``pick(j, logits)`` chooses step j's token."""
-        d, head = self.derived, self.markov_head
+        head = self.markov_head
         bs, steps, H = hidden.shape
-        base = d.lm_head.logits(hidden.reshape(bs * steps, H)).view(bs, steps, -1)
-        context = head.context(d, hidden, f_rnn)
+        base = self._lm_head.logits(hidden.reshape(bs * steps, H)).view(bs, steps, -1)
+        context = head.context(hidden, f_rnn)
         state = hidden.new_zeros(bs, head.rank)
         prev, tokens = anchor, []
         for j in range(steps):
-            state, bias = head.step(d, state, prev, context[:, j])
+            state, bias = head.step(state, prev, context[:, j])
             x = (base[:, j].float() + bias.float()).to(self.dtype).float()
             prev = pick(j, (torch.tanh(x / softcap) * softcap).to(self.dtype))
             tokens.append(prev)
