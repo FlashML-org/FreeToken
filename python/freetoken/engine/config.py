@@ -7,17 +7,20 @@ from typing import TYPE_CHECKING, Any, List, Mapping
 
 import torch
 from freetoken.distributed import DistributedInfo
+from freetoken.env import ENV
 from freetoken.kvcache.format import KVFormat, resolve_kv_format
 from freetoken.layers.quantization import online_kinds, set_quant_config
 from freetoken.mm.config import ENCODER_SECTIONS, MultimodalConfig
 from freetoken.models.register import EncoderSpec, ModelSpec, _load_attr, checkpoint_quant_config, get_model_spec
-from freetoken.utils import cached_load_hf_config, init_logger
+from freetoken.utils import cached_load_hf_config, float_dtype_name, init_logger
 
 if TYPE_CHECKING:
     from freetoken.models import ModelConfig
     from freetoken.models.config import SlotStateSpec
 
 logger = init_logger(__name__)
+
+MAMBA_SSM_CACHE_DTYPES = ("float32", "bfloat16", "float16")
 
 
 @dataclass(frozen=True)
@@ -33,6 +36,8 @@ class EngineConfig:
     kv_cache_dtype: str = "auto"
     # --indexer-kv-dtype: "auto" keeps the indexer key cache in the compute dtype
     indexer_kv_dtype: str = "auto"
+    # --mamba-ssm-cache-dtype: storage dtype of the linear-attention recurrent state; None takes FREETOKEN_MAMBA_SSM_DTYPE (default float32)
+    mamba_ssm_cache_dtype: str | None = None
     moe_strategy: str = "auto"
     # old name of moe_strategy; __post_init__ folds it in
     moe_backend: str | None = field(default=None, repr=False)
@@ -134,7 +139,18 @@ class EngineConfig:
     def kv_format(self) -> KVFormat:
         return resolve_kv_format(self.kv_cache_dtype)
 
+    @property
+    def ssm_state_dtype(self) -> torch.dtype:
+        return getattr(torch, self.mamba_ssm_cache_dtype)
+
     def __post_init__(self):
+        object.__setattr__(self, "indexer_kv_dtype", float_dtype_name(self.indexer_kv_dtype))
+        ssm_dtype = self.mamba_ssm_cache_dtype if self.mamba_ssm_cache_dtype is not None else str(ENV.MAMBA_SSM_DTYPE).strip() or "float32"
+        object.__setattr__(self, "mamba_ssm_cache_dtype", float_dtype_name(ssm_dtype))
+        if self.mamba_ssm_cache_dtype not in MAMBA_SSM_CACHE_DTYPES:
+            raise ValueError(
+                f"--mamba-ssm-cache-dtype / FREETOKEN_MAMBA_SSM_DTYPE must be one of {MAMBA_SSM_CACHE_DTYPES}, got {self.mamba_ssm_cache_dtype!r}"
+            )
         if not (self.moe_locked_fetch == -1 or 0.0 <= self.moe_locked_fetch <= 1.0):
             raise ValueError(f"moe_locked_fetch must be -1 (auto) or in [0, 1], got {self.moe_locked_fetch}")
         if self.moe_locked_fetch > 0 and round(self.moe_locked_fetch * (1 << 16)) == 0:

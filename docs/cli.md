@@ -79,7 +79,8 @@ ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 | `--cache-type` | radix | `radix` (prefix reuse; SWA/GDN-aware variants picked automatically) or `naive` |
 | `--attention-backend`, `--attn` | auto | `trtllm`/`fi`/`fa`/`triton`/`dsv4_sparse`/`dsa`; `prefill,decode` pair allowed; auto picks per model + GPU |
 | `--kv-cache-dtype` | auto | How K and V are stored. `auto` keeps the compute dtype. `fp8_per_token_head` (e4m3) and `int8_per_token_head` store 8 bits per element plus one fp32 scale per token and head (two per MLA latent row, for ckv and kpe), about half the KV memory. The `triton`, `qsa_sparse`, `m3_sparse` and `dsa` backends read them; `auto` picks one of these. They need `--dtype bfloat16` and no tensor parallelism. An `mtp` draft stores its KV in the same format. DeepSeek-V4 stores only `fp8_ds_mla` (window and compressed KV as e4m3 with one ue8m0 scale per 64 channels and bf16 rope, 584 B per row; indexer keys as MXFP4, 68 B) and DeepSeek-V4.1 only `nvfp4_ds_mla` (window KV as MXFP8, compressed KV as NVFP4, indexer keys as MXFP4); the names follow vLLM, and `auto` picks them on those models. `nvfp4` stores e2m1 values plus one e4m3 scale per 16 channels |
-| `--indexer-kv-dtype` | auto | Storage dtype of the sparse-attention indexer key cache: `auto` (compute dtype), `bf16` or `fp8` |
+| `--indexer-kv-dtype` | auto | Storage dtype of the sparse-attention indexer key cache: `auto` (compute dtype), `bfloat16` (or `bf16`) or `fp8` |
+| `--mamba-ssm-cache-dtype` | `$FREETOKEN_MAMBA_SSM_DTYPE`, else float32 | Storage dtype of the linear-attention (GDN / KDA) recurrent (SSM) state: `float32`, `bfloat16` or `float16`; the conv state stays in `--dtype`. The checkpoint's `mamba_ssm_dtype` is not read. The 16-bit dtypes halve the state memory and its decode traffic, at some precision cost on long outputs. `fp32`, `bf16` and `fp16` are accepted too |
 
 ### MoE offload
 

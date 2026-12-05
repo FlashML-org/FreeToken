@@ -9,8 +9,9 @@ from typing import List, Tuple
 import torch
 from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
 from freetoken.distributed import DistributedInfo
+from freetoken.engine.config import MAMBA_SSM_CACHE_DTYPES
 from freetoken.scheduler import SchedulerConfig
-from freetoken.utils import init_logger
+from freetoken.utils import float_dtype_name, init_logger
 
 logger = init_logger(__name__)
 
@@ -317,10 +318,11 @@ def parse_args(
 
     parser.add_argument(
         "--dtype",
-        type=str,
+        type=float_dtype_name,
         default="auto",
         choices=["auto", "float16", "bfloat16", "float32"],
-        help="Data type for model weights and activations. 'auto' will use FP16 for FP32/FP16 models and BF16 for BF16 models.",
+        help="Data type for model weights and activations. 'auto' will use FP16 for FP32/FP16 models and BF16 for BF16 models. "
+        "fp16, bf16 and fp32 are accepted too.",
     )
 
     parser.add_argument(
@@ -526,10 +528,21 @@ def parse_args(
 
     parser.add_argument(
         "--indexer-kv-dtype",
-        type=str,
+        type=float_dtype_name,
         default=ServerArgs.indexer_kv_dtype,
-        choices=["auto", "bf16", "fp8"],
-        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype.",
+        choices=["auto", "bfloat16", "fp8"],
+        help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype. bf16 is accepted for bfloat16.",
+    )
+
+    parser.add_argument(
+        "--mamba-ssm-cache-dtype",
+        type=float_dtype_name,
+        default=ServerArgs.mamba_ssm_cache_dtype,
+        choices=MAMBA_SSM_CACHE_DTYPES,
+        help="Storage dtype of the linear-attention (GDN / KDA) recurrent (SSM) state; the conv state stays in --dtype. "
+        "Default: $FREETOKEN_MAMBA_SSM_DTYPE, else float32; the checkpoint's mamba_ssm_dtype is not read. bfloat16 and "
+        "float16 halve the state memory and its decode traffic, at some precision cost on long outputs. fp32, bf16 and fp16 "
+        "are accepted too.",
     )
 
     parser.add_argument(
