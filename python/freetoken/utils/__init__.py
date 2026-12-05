@@ -27,7 +27,7 @@ from .mp import (
     ZmqSubQueue,
 )
 from .registry import Registry
-from .torch_utils import float_dtype_name, nvtx_annotate, torch_dtype
+from .torch_utils import aux_stream, float_dtype_name, if_runs_in_parallel, maybe_run_parallel, nvtx_annotate, torch_dtype
 
 __all__ = [
     "cached_load_hf_config",
@@ -55,6 +55,9 @@ __all__ = [
     "torch_dtype",
     "float_dtype_name",
     "nvtx_annotate",
+    "aux_stream",
+    "if_runs_in_parallel",
+    "maybe_run_parallel",
     "Registry",
     "ZmqPushQueue",
     "ZmqPullQueue",

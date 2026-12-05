@@ -44,3 +44,48 @@ def nvtx_annotate(name: str, layer_id_field: str | None = None):
         return wrapper
 
     return decorator
+
+
+# a few per process, as vLLM does: a stream per layer only floods the profile
+_aux_streams: dict[int, torch.cuda.Stream] = {}
+
+
+def aux_stream(index: int = 0) -> torch.cuda.Stream:
+    """Auxiliary CUDA stream ``index`` of the process, created on first use; ``aux_stream()`` is ``aux_stream(0)``.
+
+    Branches that must run beside each other take different indices.
+    """
+    import torch
+
+    stream = _aux_streams.get(index)
+    if stream is None:
+        stream = _aux_streams[index] = torch.cuda.Stream()
+    return stream
+
+
+def if_runs_in_parallel() -> bool:
+    """Whether ``maybe_run_parallel`` runs its two functions in parallel here: only while a CUDA graph is captured."""
+    import torch
+
+    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+
+
+def maybe_run_parallel(aux_fn, main_fn, start_event: torch.cuda.Event, done_event: torch.cuda.Event, aux_index: int = 0):
+    """Return ``(aux_fn(), main_fn())``: ``aux_fn`` first, then ``main_fn``; while a CUDA graph is captured ``aux_fn`` runs in parallel on aux stream ``aux_index``.
+
+    In parallel ``aux_fn`` starts after ``start_event`` recorded on the current stream, and the current stream waits for ``done_event`` recorded after it; ``main_fn`` must not write what ``aux_fn`` reads.
+    The caller owns the two events and reuses them.
+    """
+    import torch
+
+    if not if_runs_in_parallel():
+        aux_out = aux_fn()
+        return aux_out, main_fn()
+    start_event.record()
+    with torch.cuda.stream(aux_stream(aux_index)):
+        start_event.wait()
+        aux_out = aux_fn()
+        done_event.record()
+    main_out = main_fn()
+    done_event.wait()
+    return aux_out, main_out
