@@ -206,7 +206,7 @@ class DFlash2DraftModel(BaseOP):
                 k_norms=self._k_norms, cos_sin=dflash_ring.cos_sin, positions=positions, rows=token_rows,
                 ring_k=dflash_ring.k, ring_v=dflash_ring.v, layer0=i, eps=c.rms_norm_eps,
             )
-            o = attn.o_proj.forward(ring_attention(q, dflash_ring.k, dflash_ring.v, i, rows, starts, c.window, scale, dflash_ring.workspace))
+            o = attn.o_proj.forward(ring_attention(q, dflash_ring.k, dflash_ring.v, i, rows, starts, c.window, scale, dflash_ring.workspace, c.causal))
             o = layer.attention_conv.finish(o, conv, block)
             h, residual = layer.post_attention_layernorm.forward(o, residual)
             h, conv = layer.mlp_conv.prepare(h, block)

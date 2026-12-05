@@ -25,12 +25,14 @@ class DFlashDraftConfig:
     selector_rank: int
     conv_kernel_size: int
     conv_group_size: int
-    # the target's depth; None when the checkpoint (a GGUF) does not record it
+    # the target's depth; None when the checkpoint does not record it
     num_target_layers: int | None
+    # block query j also sees the block's later positions when False
+    causal: bool
 
 
-def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlashDraftConfig:
-    """The draft's ``config.json``; only the DFlash 2 shape (non-causal, all sliding, conv + selector, default rope) is served. ``allow_unknown_depth`` is for GGUF metadata, which does not record the target depth."""
+def parse_config(hf_config: Any) -> DFlashDraftConfig:
+    """The draft's ``config.json``; only the DFlash 2 shape (all sliding, conv + selector, default rope) is served."""
     archs = list(getattr(hf_config, "architectures", None) or [])
     if archs != ["DFlash2DraftModel"]:
         raise ValueError(f"expected a DFlash2DraftModel checkpoint, got architectures {archs}")
@@ -40,8 +42,6 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
     missing = [key for key in ("block_size", "target_layer_ids", "mask_token_id", "selector_top_k", "conv_group_size") if key not in dc]
     if missing:
         raise ValueError(f"dflash_config lacks {missing}")
-    if getattr(hf_config, "is_causal", False):
-        raise ValueError("only non-causal (is_causal false) DFlash drafts are supported")
     types = set(getattr(hf_config, "layer_types", None) or ["full_attention"])
     # the ring holds one window; a full-attention draft has no bound
     if types != {"sliding_attention"}:
@@ -75,12 +75,11 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
     # each tap fills its own column block of the feature buffer
     if not taps or len(set(taps)) != len(taps) or min(taps) < 0:
         raise ValueError(f"target_layer_ids {list(taps)} must be non-empty, distinct and >= 0")
-    if not hasattr(hf_config, "num_target_layers"):
-        raise ValueError("DFlash draft configs need num_target_layers (the target's depth)")
-    raw_depth = hf_config.num_target_layers
-    if raw_depth is None and not allow_unknown_depth:
-        raise ValueError("DFlash draft configs need num_target_layers (the target's depth)")
+    raw_depth = getattr(hf_config, "num_target_layers", None)
     num_target_layers = None if raw_depth is None else int(raw_depth)
+    is_causal = getattr(hf_config, "is_causal", None)
+    if is_causal is None:
+        is_causal = dc.get("causal")
     return DFlashDraftConfig(
         hidden_size=hidden,
         num_layers=int(hf_config.num_hidden_layers),
@@ -101,4 +100,6 @@ def parse_config(hf_config: Any, *, allow_unknown_depth: bool = False) -> DFlash
         conv_kernel_size=int(dc["conv_kernel_size"]),
         conv_group_size=group,
         num_target_layers=num_target_layers,
+        # a sliding layer without either flag is causal
+        causal=True if is_causal is None else bool(is_causal),
     )
