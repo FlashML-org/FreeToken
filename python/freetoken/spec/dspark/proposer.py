@@ -200,7 +200,7 @@ class DSparkProposer(Proposer):
         mixed = self.draft.mix(features, pick, self.f_rnn, rows)
         for i in range(self.draft_config.num_layers):
             k, v = self.draft.context_kv(i, mixed[i], positions)
-            kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), out_loc, self.kv_base + i)
+            kv.store_kv(k.flatten(1), v.flatten(1), out_loc, self.kv_base + i)
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """Context K/V of every chunk row, and each request's Markov context from its last row."""

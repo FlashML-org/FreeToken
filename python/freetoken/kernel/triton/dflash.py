@@ -163,11 +163,12 @@ def grouped_conv(x: torch.Tensor, coef: torch.Tensor, base: torch.Tensor, block:
 
 
 @triton.jit
-def _norm_rope(x1, x2, w_ptr, cos, sin, eps, HALF: tl.constexpr):
+def _norm_rope(x1, x2, w_ptr, cos, sin, eps, HALF: tl.constexpr, NORM_DTYPE: tl.constexpr = tl.float32):
     d = tl.arange(0, HALF)
     rstd = tl.rsqrt((tl.sum(x1 * x1, axis=0) + tl.sum(x2 * x2, axis=0)) / (2 * HALF) + eps)
-    x1 = x1 * rstd * tl.load(w_ptr + d).to(tl.float32)
-    x2 = x2 * rstd * tl.load(w_ptr + HALF + d).to(tl.float32)
+    # NORM_DTYPE rounds the normed head before the rotary, as a norm that outputs that dtype would
+    x1 = (x1 * rstd * tl.load(w_ptr + d).to(tl.float32)).to(NORM_DTYPE).to(tl.float32)
+    x2 = (x2 * rstd * tl.load(w_ptr + HALF + d).to(tl.float32)).to(NORM_DTYPE).to(tl.float32)
     return x1 * cos - x2 * sin, x2 * cos + x1 * sin
 
 

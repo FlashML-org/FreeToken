@@ -15,7 +15,7 @@ from typing import Any
 
 import torch
 
-from freetoken.kernel.triton.dspark import mix_rmsnorm
+from freetoken.kernel.triton.dspark import mix_rmsnorm, norm_rope_
 from freetoken.layers import (
     LinearReplicated,
     OPList,
@@ -158,24 +158,21 @@ class Inkling2DSparkAttention(BaseOP):
         self.k_norm = RMSNorm(d, c.rms_norm_eps)
         self.k_norm_ctx = RMSNorm(d, c.rms_norm_eps)
 
-    def head_norm(self, norm: RMSNorm, x: torch.Tensor, heads: int) -> torch.Tensor:
-        return norm.forward(x.reshape(-1, self.head_dim)).view(-1, heads, self.head_dim)
-
-    def forward(self, h: torch.Tensor, positions: torch.Tensor, rope, attend) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor, attend) -> torch.Tensor:
         """``attend(q, k, v)`` runs the attention of the block rows ``h`` at ``positions``."""
-        q_size, kv_size = self.q_size, self.kv_size
+        q_size, kv_size, d = self.q_size, self.kv_size, self.head_dim
         qkv = self.qkv_proj.forward(h)
-        q = self.head_norm(self.q_norm, qkv[:, :q_size], self.num_heads)
-        k = self.head_norm(self.k_norm, qkv[:, q_size : q_size + kv_size], self.num_kv_heads)
-        v = qkv[:, q_size + kv_size :].reshape(-1, self.num_kv_heads, self.head_dim)
-        o = attend(rope(q, positions), rope(k, positions), v.contiguous())
+        norm_rope_(qkv, positions, cos_sin, self.q_norm.weight, self.k_norm.weight, self.num_heads, self.num_kv_heads, self.q_norm.eps)
+        q = qkv[:, :q_size].view(-1, self.num_heads, d)
+        k = qkv[:, q_size : q_size + kv_size].view(-1, self.num_kv_heads, d)
+        o = attend(q, k, qkv[:, q_size + kv_size :].view(-1, self.num_kv_heads, d))
         return self.o_proj.forward(o.reshape(h.shape[0], q_size))
 
-    def context_kv(self, mixed: torch.Tensor, positions: torch.Tensor, rope) -> tuple[torch.Tensor, torch.Tensor]:
-        """The context K/V ``[n, kv_heads, d]`` of the mixed target features at ``positions``."""
+    def context_kv(self, mixed: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The context K/V ``[n, kv_heads, d]`` of the mixed target features at ``positions``, two views of one buffer."""
         kv = self.kv_proj_ctx.forward(mixed)
-        k = self.head_norm(self.k_norm_ctx, kv[:, : self.kv_size], self.num_kv_heads)
-        return rope(k, positions), kv[:, self.kv_size :].reshape(-1, self.num_kv_heads, self.head_dim)
+        norm_rope_(kv, positions, cos_sin, None, self.k_norm_ctx.weight, 0, self.num_kv_heads, self.k_norm_ctx.eps)
+        return kv[:, : self.kv_size].view(-1, self.num_kv_heads, self.head_dim), kv[:, self.kv_size :].view(-1, self.num_kv_heads, self.head_dim)
 
 
 class Inkling2DSparkMLP(BaseOP):
@@ -199,9 +196,9 @@ class Inkling2DSparkLayer(BaseOP):
         self.self_attn = Inkling2DSparkAttention(c, prefix=f"{prefix}.self_attn")
         self.mlp = Inkling2DSparkMLP(c, prefix=f"{prefix}.mlp")
 
-    def forward(self, x: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor, rope, attend) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor, cos_sin: torch.Tensor, attend) -> tuple[torch.Tensor, torch.Tensor]:
         h, residual = self.input_layernorm.forward(x, residual)
-        h, residual = self.post_attention_layernorm.forward(self.self_attn.forward(h, positions, rope, attend), residual)
+        h, residual = self.post_attention_layernorm.forward(self.self_attn.forward(h, positions, cos_sin, attend), residual)
         return self.mlp.forward(h), residual
 
 
@@ -326,14 +323,6 @@ class Inkling2DSparkDraft(BaseOP):
         freqs = torch.arange(max_position, dtype=torch.float, device=self.device)[:, None] * inv_freq[None, :]
         self._cos_sin = torch.cat((freqs.cos(), freqs.sin()), dim=-1)
 
-    def rope(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """NeoX rotary of ``x [n, heads, d]`` in fp32."""
-        half = x.shape[-1] // 2
-        cs = self._cos_sin[positions.long()]
-        cos, sin = cs[:, None, :half], cs[:, None, half:]
-        x1, x2 = x[..., :half].float(), x[..., half:].float()
-        return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
-
     # ---------------------------------------------------------------- target features
 
     def mix(self, features: torch.Tensor, pick: torch.Tensor | None = None, f_rnn: torch.Tensor | None = None,
@@ -347,7 +336,7 @@ class Inkling2DSparkDraft(BaseOP):
 
     def context_kv(self, layer: int, mixed: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Layer ``layer``'s context K/V ``[n, kv_heads, d]`` from its mix of the target features at ``positions``."""
-        return self.layers.op_list[layer].self_attn.context_kv(mixed, positions, self.rope)
+        return self.layers.op_list[layer].self_attn.context_kv(mixed, positions, self._cos_sin)
 
     # ---------------------------------------------------------------- block forward
 
@@ -365,7 +354,7 @@ class Inkling2DSparkDraft(BaseOP):
         x = x.view(bs * block, -1)
         residual = None
         for layer in self.layers.op_list:
-            x, residual = layer.forward(x, residual, positions, self.rope, lambda q, k, v, i=layer.index: attend(i, q, k, v))
+            x, residual = layer.forward(x, residual, positions, self._cos_sin, lambda q, k, v, i=layer.index: attend(i, q, k, v))
         out, _ = self.norm.forward(x, residual)
         return out.view(bs, block, -1)
 
