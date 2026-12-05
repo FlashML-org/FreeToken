@@ -34,6 +34,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
             y = x.clone() if if_runs_in_parallel() else x
             return self.experts.forward(hidden_states=y, router_logits=self.gate.forward(y))
 
+        # FIXME: TP > 1 (not loaded yet): the shared expert must skip its own all-reduce and the sum reduce once on the main stream; two collectives on two streams can replay in a different order per rank and hang NCCL
         (shared_out, gate), routed_out = maybe_run_parallel(shared, routed, *self._aux_events)
         return shared_gate_mul_add(routed_out, shared_out, gate).view(num_tokens, hidden_dim)
 
