@@ -23,6 +23,8 @@ from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerge
 from freetoken.layers.rotary import get_rope
 from freetoken.utils import nvtx_annotate
 
+from .moe import side_stream
+
 if TYPE_CHECKING:
     from freetoken.core import Batch
     from freetoken.models.config import ModelConfig
@@ -71,6 +73,22 @@ class QSAAttentionBackend(Protocol):
         layer_id: int,
         batch: Batch,
     ) -> torch.Tensor: ...
+
+    def qsa_select(self, index: QSAIndexerInputs, layer_id: int, batch: Batch) -> torch.Tensor:
+        """The token indices ``qsa_forward`` attends over; reads and writes the index cache only."""
+        ...
+
+    def qsa_attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        layer_id: int,
+        batch: Batch,
+    ) -> torch.Tensor:
+        """``qsa_forward`` over indices from ``qsa_select``."""
+        ...
 
 
 class Qwen4ExpIndexer(BaseOP):
@@ -146,8 +164,7 @@ class Qwen4ExpAttention(BaseOP):
         )
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
 
-    @nvtx_annotate("QSA")
-    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+    def _qkv(self, x: torch.Tensor, batch: Batch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
         qg = qg.view(-1, self.num_q, self.head_dim * 2)
         q = qg[..., : self.head_dim].contiguous()
@@ -159,10 +176,23 @@ class Qwen4ExpAttention(BaseOP):
         q, k = self.rotary.forward(
             batch.get_attn_positions(), q.view(-1, self.qo_attn_dim), k.view(-1, self.kv_attn_dim)
         )
-        index = self.indexer.forward(x)
-        o = get_global_ctx().attn_backend.qsa_forward(
-            q.view(-1, self.num_q, self.head_dim), k, v, index, self.layer_id, batch
-        )
+        return q, k, v, gate
+
+    @nvtx_annotate("QSA")
+    def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+        backend = get_global_ctx().attn_backend
+        if x.is_cuda and torch.cuda.is_current_stream_capturing():
+            # the indexer reads only x and the index cache, so it runs beside the q/k/v projection
+            main, side = torch.cuda.current_stream(), side_stream(x.device)
+            side.wait_stream(main)
+            with torch.cuda.stream(side):
+                indices = backend.qsa_select(self.indexer.forward(x), self.layer_id, batch)
+            q, k, v, gate = self._qkv(x, batch)
+            main.wait_stream(side)
+            o = backend.qsa_attend(q.view(-1, self.num_q, self.head_dim), k, v, indices, self.layer_id, batch)
+        else:
+            q, k, v, gate = self._qkv(x, batch)
+            o = backend.qsa_forward(q.view(-1, self.num_q, self.head_dim), k, v, self.indexer.forward(x), self.layer_id, batch)
         gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 
