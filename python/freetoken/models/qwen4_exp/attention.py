@@ -21,7 +21,7 @@ import torch
 from freetoken.core import get_global_ctx
 from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearReplicated
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import maybe_run_parallel, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -62,15 +62,21 @@ class QSAAttentionBackend(Protocol):
     from ``batch`` exactly as for ``BaseAttnBackend.forward``.
     """
 
-    def qsa_forward(
+    def qsa_select(self, index: QSAIndexerInputs, layer_id: int, batch: Batch) -> torch.Tensor | None:
+        """Update the index cache and return the token indices each row attends to; touches no K/V."""
+        ...
+
+    def qsa_attend(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        index: QSAIndexerInputs,
+        indices: torch.Tensor | None,
         layer_id: int,
         batch: Batch,
-    ) -> torch.Tensor: ...
+    ) -> torch.Tensor:
+        """Store this forward's K/V and attend each row over ``indices`` from ``qsa_select``."""
+        ...
 
 
 class Qwen4ExpIndexer(BaseOP):
@@ -107,7 +113,8 @@ class Qwen4ExpAttention(BaseOP):
 
         q, gate = chunk(q_proj(x).view(-1, num_q, 2*head_dim), 2, -1)
         q, k    = rope(q_norm(q), k_norm(k_proj(x)))          # first rotary_dim dims
-        o       = backend.qsa_forward(q, k, v_proj(x), indexer(x), layer_id, batch)
+        idx     = backend.qsa_select(indexer(x), layer_id, batch)       # aux stream in a captured graph
+        o       = backend.qsa_attend(q, k, v_proj(x), idx, layer_id, batch)
         out     = o_proj(o * sigmoid(gate))
 
     q/k/v are one merged GEMM (``qkv_proj``, split ``[num_q*head_dim*2, kv, kv]``); the checkpoint
@@ -145,9 +152,21 @@ class Qwen4ExpAttention(BaseOP):
             mrope_layout=rotary.mrope_layout,
         )
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
+        self._aux_events = (torch.cuda.Event(), torch.cuda.Event()) if torch.cuda.is_available() else (None, None)
 
     @nvtx_annotate("QSA")
     def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
+        backend = get_global_ctx().attn_backend
+        indices, (q, k, v, gate) = maybe_run_parallel(
+            lambda: backend.qsa_select(self.indexer.forward(x), self.layer_id, batch),
+            lambda: self._qkv(x, batch),
+            *self._aux_events,
+        )
+        o = backend.qsa_attend(q.view(-1, self.num_q, self.head_dim), k, v, indices, self.layer_id, batch)
+        gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
+        return self.o_proj.forward(gated)
+
+    def _qkv(self, x: torch.Tensor, batch: Batch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
         qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
         qg = qg.view(-1, self.num_q, self.head_dim * 2)
         q = qg[..., : self.head_dim].contiguous()
@@ -159,12 +178,7 @@ class Qwen4ExpAttention(BaseOP):
         q, k = self.rotary.forward(
             batch.get_attn_positions(), q.view(-1, self.qo_attn_dim), k.view(-1, self.kv_attn_dim)
         )
-        index = self.indexer.forward(x)
-        o = get_global_ctx().attn_backend.qsa_forward(
-            q.view(-1, self.num_q, self.head_dim), k, v, index, self.layer_id, batch
-        )
-        gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
-        return self.o_proj.forward(gated)
+        return q, k, v, gate
 
 
 class TorchDenseQSAReference:
@@ -199,16 +213,19 @@ class TorchDenseQSAReference:
             )
         return self._cache[layer_id]
 
-    def qsa_forward(
+    def qsa_select(self, index: QSAIndexerInputs, layer_id: int, batch: Batch) -> None:
+        return None
+
+    def qsa_attend(
         self,
         q: torch.Tensor,
         k: torch.Tensor,
         v: torch.Tensor,
-        index: QSAIndexerInputs,
+        indices: torch.Tensor | None,
         layer_id: int,
         batch: Batch,
     ) -> torch.Tensor:
-        del index
+        del indices
         k_cache, v_cache = self._layer_cache(layer_id)
         k = k.view(-1, self.num_kv, self.head_dim)
         v = v.view(-1, self.num_kv, self.head_dim)
