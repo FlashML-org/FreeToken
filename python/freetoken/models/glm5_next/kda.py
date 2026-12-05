@@ -29,7 +29,9 @@ import torch
 from freetoken.core import get_global_ctx
 from freetoken.distributed import AxisShard, ParallelGroup, SegmentedShard, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearColParallelMerged, LinearRowParallel
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearRowParallel
+from freetoken.layers.linear import _LinearTPImpl
+from freetoken.layers.quantization.linear.base import Segments
 from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
@@ -56,35 +58,26 @@ def kda_segments(table, num_heads: int, head_dim: int) -> tuple[tuple[int, bool]
     return tuple((rows[kind], split) for _, kind, split in table)
 
 
-class _KdaInProjLinear(LinearColParallelMerged):
+class _KdaInProjLinear(_LinearTPImpl):
     """GLM-5.3 KDA fused q|k|v|b|f_a|g_a input projection: q|k|v|b split by head across TP; low-rank f_a|g_a stay whole."""
+
+    split_axis = 0
 
     def __init__(
         self,
         input_size: int,
-        segments: tuple[tuple[int, bool], ...],
+        segments: Segments,
         *,
         quant_config=None,
         prefix: str = "",
     ):
-        from freetoken.layers.linear import _LinearTPImpl, _register_linear_shards
-
         group = get_parallel().tp
         tp_output_sizes = [div_even(rows, group.size) if split else rows for rows, split in segments]
-        self._group = group
-        _LinearTPImpl.__init__(
-            self,
-            input_size,
-            sum(rows for rows, _ in segments),
-            input_size,
-            sum(tp_output_sizes),
-            has_bias=False,
-            output_sizes=tp_output_sizes,
-            quant_config=quant_config,
-            prefix=prefix,
+        super().__init__(
+            input_size, sum(rows for rows, _ in segments), input_size, sum(tp_output_sizes), has_bias=False,
+            output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
+            group=group, segments=segments,
         )
-        if group.size > 1:
-            _register_linear_shards(self, axis=0, group=group, segments=segments)
 
 
 class _DepthwiseConv1d(BaseOP):

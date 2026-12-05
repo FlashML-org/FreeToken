@@ -289,6 +289,7 @@ class EmulationNvfp4LinearKernel(LinearKernel):
 @register_method(QuantKind.NVFP4, LayerKind.LINEAR)
 class Nvfp4LinearMethod(LinearMethod):
     candidates = (B12xNvfp4LinearKernel, CublasNvfp4LinearKernel, TritonNvfp4LinearKernel, MarlinNvfp4LinearKernel, EmulationNvfp4LinearKernel)
+    split_dims = {"weight": (0, 1), "weight_scale": (0, 1), "weight_global": (0, None), "input_scale": (None, None)}
 
     def create_weights(self, layer: Any) -> None:
         g = self.cfg

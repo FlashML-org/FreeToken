@@ -8,7 +8,7 @@ from freetoken.distributed import ParallelGroup, get_parallel
 from freetoken.utils import div_ceil, init_logger, nvtx_annotate
 
 from .base import BaseOP
-from .linear import _register_linear_shards
+from .linear import _register_split
 from .quantization import LayerKind, QuantConfig, quant_method_for
 
 logger = init_logger(__name__)
@@ -106,7 +106,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.quant_method.create_weights(self)
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
         if tied_embedding is None and self.tp_size > 1:
-            _register_linear_shards(self, axis=0, group=self._group)
+            _register_split(self, 0, num_embeddings, self._group)
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
         self.kept_rows: tuple[ParallelLMHead, torch.Tensor] | None = None
 

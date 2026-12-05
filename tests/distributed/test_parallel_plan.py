@@ -205,26 +205,79 @@ def test_shard_weights_respects_per_layer_group():
     assert cut["replicated.weight"] is w
 
 
-@pytest.mark.parametrize(
-    "scheme,col_keys,row_keys",
-    [
-        (fp8_block_scheme("e8m0", block=128), {"weight", "weight_scale_inv"}, {"weight", "weight_scale_inv"}),
-        (mxfp8_scheme(), {"weight", "weight_scale_inv"}, {"weight", "weight_scale_inv"}),
-        (fp8_tensor_scheme("float32", input_scale=True), {"weight", "weight_scale"}, {"weight"}),
-        (nvfp4_scheme(input_scale=True), {"weight", "weight_scale", "weight_global"}, {"weight", "weight_scale"}),
-    ],
-)
-def test_quantized_linear_shard_specs_cover_scales_and_keep_input_scale_replicated(scheme, col_keys, row_keys):
-    quant_cfg = _FixedSchemeConfig(scheme)
-    with parallel_state(tp=ParallelGroup(0, 2)), torch.device("meta"):
-        col = LinearColParallel(256, 512, has_bias=False, quant_config=quant_cfg, prefix="col")
-        row = LinearRowParallel(512, 256, has_bias=False, quant_config=quant_cfg, prefix="row")
-    assert set(collect_shard_specs(col)) == col_keys
-    assert set(collect_shard_specs(row)) == row_keys
-    assert set(collect_shard_specs(col)).issubset(col.state_dict())
-    assert set(collect_shard_specs(row)).issubset(row.state_dict())
-    assert "input_scale" not in collect_shard_specs(col)
-    assert "input_scale" not in collect_shard_specs(row)
+_SPLIT_SCHEMES = [
+    pytest.param(None, id="bf16"),
+    pytest.param(fp8_block_scheme("e8m0", block=128), id="fp8_block128"),
+    pytest.param(fp8_block_scheme("e8m0", block=32), id="fp8_block32"),
+    pytest.param(mxfp8_scheme(), id="mxfp8"),
+    pytest.param(fp8_tensor_scheme("float32", input_scale=True), id="fp8_tensor"),
+    pytest.param(nvfp4_scheme(input_scale=True), id="nvfp4"),
+]
+_KDA_PARTS = ((512, True), (256, True), (128, False))
+
+
+def _kda_in_proj(q):
+    from freetoken.models.glm5_next.kda import _KdaInProjLinear
+
+    return _KdaInProjLinear(256, _KDA_PARTS, quant_config=q, prefix="x")
+
+
+# builder, layer axis it splits, (size, split) parts of the layer along that axis
+_SPLIT_LAYERS = {
+    "col": (lambda q: LinearColParallel(256, 512, has_bias=True, quant_config=q, prefix="x"), 0, ((512, True),)),
+    "merged": (lambda q: LinearColParallelMerged(256, [512, 256], has_bias=True, quant_config=q, prefix="x"), 0, ((512, True), (256, True))),
+    "kda": (_kda_in_proj, 0, _KDA_PARTS),
+    "lm_head": (lambda q: ParallelLMHead(512, 256, quant_config=q, prefix="x"), 0, ((512, True),)),
+    "row": (lambda q: LinearRowParallel(512, 256, has_bias=True, quant_config=q, prefix="x"), 1, ((512, True),)),
+}
+
+
+def _rank_rows(parts: tuple[tuple[int, bool], ...], rank: int, size: int) -> torch.Tensor:
+    """Layer rows (or columns) that ``rank`` holds: its even share of each split part, all of each whole part."""
+    rows, start = [], 0
+    for n, split in parts:
+        step = n // size if split else n
+        first = start + rank * step if split else start
+        rows.append(torch.arange(first, first + step))
+        start += n
+    return torch.cat(rows)
+
+
+@pytest.mark.parametrize("kind", list(_SPLIT_LAYERS))
+@pytest.mark.parametrize("scheme", _SPLIT_SCHEMES)
+def test_split_linear_gives_each_rank_its_rows(scheme, kind):
+    """After the cut, every tensor (packed weights and block scales too) covers exactly this rank's layer rows."""
+    build, axis, parts = _SPLIT_LAYERS[kind]
+    quant_cfg = _FixedSchemeConfig(scheme) if scheme is not None else None
+    with parallel_state(tp=SINGLE_GROUP), torch.device("meta"):
+        full = build(quant_cfg).state_dict()
+    span = sum(n for n, _ in parts)
+    for rank in range(2):
+        with parallel_state(tp=ParallelGroup(rank, 2)), torch.device("meta"):
+            layer = build(quant_cfg)
+        local = layer.state_dict()
+        assert local.keys() == full.keys()
+        want = _rank_rows(parts, rank, 2)
+        marked, cut_dims = {}, {}
+        for key, t in full.items():
+            cut = [d for d in range(t.dim()) if local[key].shape[d] != t.shape[d]]
+            assert len(cut) <= 1, key
+            if cut:
+                # each entry holds the first layer row it covers along the cut dim
+                d = cut_dims[key] = cut[0]
+                idx = torch.arange(t.shape[d]) * span // t.shape[d]
+                marked[key] = idx.view([-1 if i == d else 1 for i in range(t.dim())]).expand(t.shape).contiguous()
+            else:
+                marked[key] = torch.arange(t.numel()).view(t.shape)
+        got = dict(shard_weights(layer, list(marked.items())))
+        for key, t in got.items():
+            assert t.shape == local[key].shape, key
+            if key not in cut_dims:
+                assert torch.equal(t, marked[key]), key
+                continue
+            d = cut_dims[key]
+            first = t.movedim(d, 0).reshape(t.shape[d], -1)[:, 0]
+            assert torch.equal(first, want[:: len(want) // t.shape[d]]), key
 
 
 def test_gguf_linear_refuses_tp_sharding():

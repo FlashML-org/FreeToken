@@ -1,62 +1,20 @@
 from __future__ import annotations
 
-from typing import List
+from typing import ClassVar, List
 
 import torch
-from freetoken.distributed import ParallelGroup, get_parallel
+from freetoken.distributed import AxisShard, ParallelGroup, SegmentedShard, get_parallel
 from freetoken.utils import div_even
 
 from .base import BaseOP
 from .quantization import LayerKind, QuantConfig, quant_method_for
-from .quantization.scheme import QuantKind, fp8_block_size
+from .quantization.linear.base import Segments
 
 
-def _register_linear_shards(
-    layer: BaseOP,
-    axis: int,
-    group: ParallelGroup,
-    segments: tuple[tuple[int, bool], ...] | None = None,
-) -> None:
-    """Attach ShardSpecs for every sharded tensor created by ``layer.quant_method``."""
-    from freetoken.distributed.plan import AxisShard, SegmentedShard, ShardSpec
-
-    spec: ShardSpec = SegmentedShard(axis, segments) if segments is not None else AxisShard(axis)
-    kind = layer.quant_method.kind
-
-    if kind in (QuantKind.NONE, QuantKind.DF11):
-        layer.register_shard("weight", spec, group=group)
-    elif kind is QuantKind.FP8_BLOCK:
-        block = fp8_block_size(layer.quant_method.cfg.scheme)
-        layer.register_shard("weight", spec, group=group)
-        if segments is not None:
-            if any(size % block != 0 for size, _ in segments):
-                raise ValueError(
-                    f"{getattr(layer, 'prefix', '') or type(layer).__name__}: block-fp8 segmented shard requires "
-                    f"segment sizes divisible by {block}, got {segments}"
-                )
-            scale_spec: ShardSpec = SegmentedShard(axis, tuple((size // block, split) for size, split in segments))
-        else:
-            scale_spec = AxisShard(axis)
-        layer.register_shard("weight_scale_inv", scale_spec, group=group)
-    elif kind is QuantKind.MXFP8:
-        layer.register_shard("weight", spec, group=group)
-        layer.register_shard("weight_scale_inv", spec, group=group)
-    elif kind is QuantKind.FP8_TENSOR:
-        layer.register_shard("weight", spec, group=group)
-        if axis == 0:
-            layer.register_shard("weight_scale", spec, group=group)
-    elif kind is QuantKind.NVFP4:
-        layer.register_shard("weight", spec, group=group)
-        layer.register_shard("weight_scale", spec, group=group)
-        if axis == 0:
-            layer.register_shard("weight_global", spec, group=group)
-    else:
-        raise ValueError(
-            f"{getattr(layer, 'prefix', '') or type(layer).__name__}: tensor parallelism cannot shard {kind.value} linear weights"
-        )
-
-    if axis == 0 and getattr(layer, "bias", None) is not None:
-        layer.register_shard("bias", spec, group=group)
+def _register_split(layer: BaseOP, axis: int, full_size: int, group: ParallelGroup, segments: Segments | None = None) -> None:
+    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or ((full_size, True),)).items():
+        spec = AxisShard(dim) if segments is None else SegmentedShard(dim, parts)
+        layer.register_shard(name, spec, group=group)
 
 
 class _LinearTPImpl(BaseOP):
@@ -66,6 +24,8 @@ class _LinearTPImpl(BaseOP):
     the layer's ``prefix``; without a config the layer is plain bf16."""
 
     quant_layer_kind = LayerKind.LINEAR
+    # the dim this layer type splits across its group: 0 = output rows, 1 = input columns, None = whole on every rank
+    split_axis: ClassVar[int | None] = None
 
     def __init__(
         self,
@@ -78,7 +38,10 @@ class _LinearTPImpl(BaseOP):
         output_sizes: List[int] | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
+        segments: Segments | None = None,
     ):
+        self._group = group
         self.full_input_size = full_isize
         self.full_output_size = full_osize
         self.local_input_size = local_isize
@@ -92,6 +55,9 @@ class _LinearTPImpl(BaseOP):
         self.quant_method = quant_method_for(quant_config, self, prefix)
         self.quant_method.create_weights(self)
         self.bias = torch.empty(local_osize) if has_bias else None
+        if self.split_axis is not None and group.size > 1:
+            full = full_osize if self.split_axis == 0 else full_isize
+            _register_split(self, self.split_axis, full, group, segments)
 
     def finalize(self) -> None:
         self.quant_method.finalize(self)
@@ -129,6 +95,8 @@ class LinearReplicated(_LinearTPImpl):
 
 
 class LinearColParallelMerged(_LinearTPImpl):
+    split_axis = 0
+
     def __init__(
         self,
         input_size: int,
@@ -143,17 +111,17 @@ class LinearColParallelMerged(_LinearTPImpl):
         tp_output_sizes = [div_even(size, group.size) for size in output_sizes]
         output_size = sum(output_sizes)
         tp_output_size = sum(tp_output_sizes)
-        self._group = group
         super().__init__(
             input_size, output_size, input_size, tp_output_size, has_bias,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
+            group=group, segments=tuple((size, True) for size in output_sizes),
         )
-        if group.size > 1:
-            _register_linear_shards(self, axis=0, group=group, segments=tuple((size, True) for size in output_sizes))
 
 
 class LinearColParallel(_LinearTPImpl):
     """Single column-parallel linear projection sharded evenly along output rows (axis 0)."""
+
+    split_axis = 0
 
     def __init__(
         self,
@@ -167,13 +135,10 @@ class LinearColParallel(_LinearTPImpl):
     ):
         group = group or get_parallel().tp
         local_output_size = div_even(output_size, group.size)
-        self._group = group
         super().__init__(
             input_size, output_size, input_size, local_output_size, has_bias,
-            quant_config=quant_config, prefix=prefix,
+            quant_config=quant_config, prefix=prefix, group=group,
         )
-        if group.size > 1:
-            _register_linear_shards(self, axis=0, group=group)
 
 
 class LinearQKVMerged(_LinearTPImpl):
@@ -187,17 +152,15 @@ class LinearQKVMerged(_LinearTPImpl):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
-        group: ParallelGroup | None = None,
     ):
-        group = group or get_parallel().tp
+        tp_size = get_parallel().tp.size
 
-        local_num_qo = div_even(num_qo_heads, group.size)
-        local_num_kv = div_even(num_kv_heads, group.size, allow_replicate=True)
+        local_num_qo = div_even(num_qo_heads, tp_size)
+        local_num_kv = div_even(num_kv_heads, tp_size, allow_replicate=True)
         full_isize = hidden_size
         full_osize = (num_qo_heads + 2 * num_kv_heads) * head_dim
         local_isize = hidden_size
         local_osize = (local_num_qo + 2 * local_num_kv) * head_dim
-        self._group = group
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
             output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
@@ -206,6 +169,8 @@ class LinearQKVMerged(_LinearTPImpl):
 
 
 class LinearOProj(_LinearTPImpl):
+    split_axis = 1
+
     def __init__(
         self,
         input_size: int,
@@ -221,14 +186,10 @@ class LinearOProj(_LinearTPImpl):
         full_osize = output_size
         local_isize = div_even(input_size, group.size)
         local_osize = output_size
-        self._group = group
-        self._tp_size = group.size
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
-            quant_config=quant_config, prefix=prefix,
+            quant_config=quant_config, prefix=prefix, group=group,
         )
-        if group.size > 1:
-            _register_linear_shards(self, axis=1, group=group)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x)
@@ -236,6 +197,8 @@ class LinearOProj(_LinearTPImpl):
 
 
 class LinearRowParallel(_LinearTPImpl):
+    split_axis = 1
+
     def __init__(
         self,
         input_size: int,
@@ -249,14 +212,10 @@ class LinearRowParallel(_LinearTPImpl):
         group = group or get_parallel().tp
         local_input_size = div_even(input_size, group.size)
         local_output_size = output_size
-        self._group = group
-        self._tp_size = group.size
         super().__init__(
             input_size, output_size, local_input_size, local_output_size, has_bias,
-            quant_config=quant_config, prefix=prefix,
+            quant_config=quant_config, prefix=prefix, group=group,
         )
-        if group.size > 1:
-            _register_linear_shards(self, axis=1, group=group)
 
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         """``reduce=False`` returns this rank's partial sum, for a caller that folds it into a later all-reduce."""
