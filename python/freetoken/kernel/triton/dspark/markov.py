@@ -58,7 +58,7 @@ def markov_gate(proj: torch.Tensor, context: torch.Tensor, state: torch.Tensor, 
     if bs:
         # NOTE: no fp fusion, so every product rounds like the torch ops this matches bit for bit
         markov_gate_kernel[(bs,)](
-            proj, context, context.stride(0), state, state.stride(0), latent, RANK=rank, PDL_TRIGGER=pdl_enabled(), num_warps=1, enable_fp_fusion=False,
+            proj, context, context.stride(0), state, state.stride(0), latent, RANK=rank, PDL_TRIGGER=pdl_enabled(), num_warps=4, enable_fp_fusion=False,
         )
     return latent
 
