@@ -170,7 +170,7 @@ def test_slot_state_in_the_byte_account():
     mc = SimpleNamespace(linear_attention_group=lambda: group)
     config = SimpleNamespace(
         model_config=mc, slot_states=_SPECS, dtype=torch.bfloat16, tp_info=SimpleNamespace(size=1),
-        cache_type="naive", max_running_req=3, linear_state_cache_ratio=0.5,
+        cache_type="naive", max_running_req=3, linear_state_cache_ratio=0.5, ssm_state_dtype=torch.float32,
     )
     assert state_pool_bytes(config, num_slots=4) == with_state * 4
 

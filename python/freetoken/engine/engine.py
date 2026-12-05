@@ -245,10 +245,10 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 def _validate_kv_format(config, model_config) -> None:
     pool_cls = resolve_pool_class(model_config)
     indexer_kv_dtype = getattr(config, "indexer_kv_dtype", "auto")
-    if indexer_kv_dtype not in ("auto", "bf16", "fp8"):
-        raise ValueError(f"--indexer-kv-dtype must be auto, bf16 or fp8, got {indexer_kv_dtype!r}")
-    if indexer_kv_dtype == "bf16" and config.dtype != torch.bfloat16:
-        raise ValueError(f"--indexer-kv-dtype bf16 needs --dtype bfloat16, got {config.dtype}")
+    if indexer_kv_dtype not in ("auto", "bfloat16", "fp8"):
+        raise ValueError(f"--indexer-kv-dtype must be auto, bfloat16 or fp8, got {indexer_kv_dtype!r}")
+    if indexer_kv_dtype == "bfloat16" and config.dtype != torch.bfloat16:
+        raise ValueError(f"--indexer-kv-dtype bfloat16 needs --dtype bfloat16, got {config.dtype}")
     if indexer_kv_dtype != "auto" and pool_cls is not QSAKVCache:
         raise ValueError(f"--indexer-kv-dtype applies to QSA attention models; {model_config.model_type} has none")
     kv_format = getattr(config, "kv_format", NONE)
@@ -642,6 +642,7 @@ class Engine:
                 device=self.device,
                 tp_size=config.tp_info.size,
                 slot_states=config.slot_states,
+                ssm_dtype=config.ssm_state_dtype,
             )
             self.ctx.linear_state_pool = self.linear_state_pool
         else:

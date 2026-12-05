@@ -27,7 +27,7 @@ from .mp import (
     ZmqSubQueue,
 )
 from .registry import Registry
-from .torch_utils import nvtx_annotate, torch_dtype
+from .torch_utils import float_dtype_name, nvtx_annotate, torch_dtype
 
 __all__ = [
     "cached_load_hf_config",
@@ -53,6 +53,7 @@ __all__ = [
     "UNSET",
     "Unset",
     "torch_dtype",
+    "float_dtype_name",
     "nvtx_annotate",
     "Registry",
     "ZmqPushQueue",
