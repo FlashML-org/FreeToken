@@ -15,6 +15,7 @@ below, so there is exactly one place that knows what a row costs.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 
 from .row_format import FP4_E4M3_B16, FP4_E8M0_B32, FP8_E8M0_B32
@@ -186,6 +187,29 @@ def _dsv41_window_floor_pages(config, args) -> int:
     prefill_reach_pages = (config.max_seq_len + P - 1) // P
     radix = config.cache_type != "naive"
     return min(prefill_reach_pages, 8) + reserved_window_pages(config.max_running_req, radix)
+
+
+# a 2048-token chunk already hides most of the per-chunk expert streaming; a bigger one mostly adds activations
+AUTO_PREFILL_CHUNK_TOKENS = 2048
+# prefill activations are not in the auto plan, only in the memory_ratio headroom; measured on the V4.1-Flash UD-IQ1_M
+# GGUF at 4 running requests: ~0.52 MiB per chunk token, after ~0.5 GiB of the headroom goes to graph capture
+PREFILL_BYTES_PER_TOKEN = 576 << 10
+PREFILL_HEADROOM_OVERHEAD = 512 << 20
+
+
+def _dsv41_auto_kv_tokens(config, args, headroom_bytes: int) -> int:
+    """KV tokens whose ``swa_ratio`` window seats one prefill chunk: the pool caps a chunk at half the window pages
+    left after the running requests' working set and the dummy page (``WindowTierPagedPool._init_paged_state``).
+    The chunk is the largest whose activations fit three quarters of the headroom left by the caches."""
+    if config.swa_num_pages_override is not None:
+        return 0
+    P = args.window_size
+    fit = 3 * (headroom_bytes - PREFILL_HEADROOM_OVERHEAD) // 4 // PREFILL_BYTES_PER_TOKEN
+    chunk_pages = min(config.max_forward_len, config.max_seq_len, AUTO_PREFILL_CHUNK_TOKENS, fit) // P
+    reserved = reserved_window_pages(config.max_running_req, config.cache_type != "naive")
+    if chunk_pages <= (_dsv41_window_floor_pages(config, args) - 1 - reserved) // 2:
+        return 0  # the floor window already seats a chunk this size
+    return math.ceil((2 * chunk_pages + reserved + 1) / _dsv41_swa_ratio(config)) * P
 
 
 def _dsv41_pool_sizes(config, num_pages: int, num_swa_pages: int | None = None) -> DSV41PoolSizes:

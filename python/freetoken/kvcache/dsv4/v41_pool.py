@@ -204,6 +204,12 @@ class DSV41PagedKVCache(WindowTierPagedPool):
         args = config.model_config.dsv41_args
         return _dsv41_window_floor_pages(config, args) * args.window_size
 
+    @classmethod
+    def auto_kv_tokens(cls, config, headroom_bytes: int) -> int:
+        from .v41_cost_model import _dsv41_auto_kv_tokens
+
+        return _dsv41_auto_kv_tokens(config, config.model_config.dsv41_args, headroom_bytes)
+
     def validate_rebuild(
         self, config, *, num_pages: int | None, target_moe: int, per_expert_bytes: int,
         baseline_free: int, weights_bytes: int, current_num_pages: int,
