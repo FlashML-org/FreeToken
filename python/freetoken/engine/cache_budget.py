@@ -146,3 +146,15 @@ def resolve_moe_cache_auto(
         max_slots=max_slots,
         min_slots=min_slots,
     )
+
+
+def resolve_moe_cache_auto_kv_target(kv_target_tokens: int, **plan) -> tuple[int, int, bool]:
+    """``resolve_moe_cache_auto`` holding ``kv_target_tokens`` of KV in place of a smaller reserve; a target the
+    budget cannot pay for next to the expert floor leaves the plan without it."""
+    base = resolve_moe_cache_auto(**plan)
+    if kv_target_tokens <= plan["kv_reserve_tokens"]:
+        return base
+    try:
+        return resolve_moe_cache_auto(**{**plan, "kv_reserve_tokens": kv_target_tokens})
+    except AssertionError:
+        return base

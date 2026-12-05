@@ -191,7 +191,11 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   choosing a MoE strategy; `--moe-strategy hybrid` splits expert misses using those
   measurements. With `--moe-cache-auto`, `--kv-reserve-tokens` sets the token capacity reserved
   before the expert cache is allocated, subject to the attention pool's structural minimum; size it
-  for the intended context and concurrency. `--max-extend-length` controls the prefill chunk size
+  for the intended context and concurrency. Left at its default, the plan reserves enough KV for
+  the sliding-window pool to seat a prefill chunk of up to 2048 tokens (a few expert slots), sized
+  so the chunk's activations fit the headroom `--memory-ratio` leaves (about 1280 tokens with
+  15 GiB free, 2048 from about 20 GiB); otherwise chunks stay at the window floor of a few hundred
+  tokens, each streaming every expert, and the startup log says so. `--max-extend-length` controls the prefill chunk size
   and its workspace. Image input uses the shared multimodal processor and encoder cache, including
   chunked prefill and prefix replay; `--text-model-only` skips the vision weights. DSpark
   speculative decoding is not served.

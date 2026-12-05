@@ -825,9 +825,15 @@ class Engine:
         Pure glue over the Phase-1 budget policy; isolated here so it is unit-testable
         without a GPU. Reused by the Phase-2 runtime rebuild.
         """
-        from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto
+        from freetoken.engine.cache_budget import expert_bytes_per_slot, resolve_moe_cache_auto_kv_target
 
         cache_per_page, fixed_cache_size, page_tokens, min_reserve = self._pool_cls.kv_cost(config)
+        # only when the KV size is left to the plan: an explicit --kv-reserve-tokens or --num-pages wins
+        kv_target = (
+            self._pool_cls.auto_kv_tokens(config, int((1 - config.memory_ratio) * self._baseline_free))
+            if config.kv_reserve_tokens == EngineConfig.kv_reserve_tokens and getattr(config, "num_page_override", None) is None
+            else 0
+        )
         fixed_cache_size += state_pool_bytes(config)  # sibling GDN state pool, engine-summed
         spec_fixed, draft_page = self._spec_budget(config)
         fixed_cache_size += spec_fixed
@@ -835,7 +841,8 @@ class Engine:
         num_experts = config.model_config.num_experts
         total_experts = config.model_config.num_moe_layers * num_experts
         per_expert_bytes = expert_bytes_per_slot(banks.sources)
-        return resolve_moe_cache_auto(
+        plan = resolve_moe_cache_auto_kv_target(
+            kv_target,
             baseline_free=self._baseline_free,
             weights_bytes=self._weights_bytes,
             memory_ratio=config.memory_ratio,
@@ -850,6 +857,12 @@ class Engine:
             page_size=page_tokens,
             max_slots=max_slots if max_slots is not None or method is None else method.slot_limit(),
         )
+        if plan[1] * page_tokens < kv_target:
+            logger.warning_rank0(
+                f"--moe-cache-auto cannot fund {kv_target} KV tokens next to the expert floor, so prefill chunks stay "
+                "at the window pool's minimum and each one streams every expert"
+            )
+        return plan
 
     def _init_offload_moe_cache(self, config: EngineConfig) -> OffloadMoeCache:
         from freetoken.moe.expert_banks import is_mixed
