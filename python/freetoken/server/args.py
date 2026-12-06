@@ -238,7 +238,7 @@ def parse_args(
         if "gemma4" in marker:
             return "gemma4"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
-            return "qwen3_coder"
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -688,6 +688,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
@@ -810,11 +811,11 @@ def parse_args(
     parser.add_argument(
         "--nvfp4-backend",
         action=_DeprecatedAlias,
-        new_flag="--quant-backend moe.nvfp4=<marlin|b12x|triton>",
+        new_flag="--quant-backend moe.nvfp4=<marlin|b12x|triton|emulation>",
         convert=_nvfp4_entry,
         default=argparse.SUPPRESS,
-        choices=["auto", "marlin", "flashinfer", "triton"],
-        help="[Deprecated] Use --quant-backend moe.nvfp4=<marlin|b12x|triton> ('flashinfer' is b12x).",
+        choices=["auto", "marlin", "flashinfer", "triton", "emulation"],
+        help="[Deprecated] Use --quant-backend moe.nvfp4=<marlin|b12x|triton|emulation> ('flashinfer' is b12x).",
     )
 
     parser.add_argument(
