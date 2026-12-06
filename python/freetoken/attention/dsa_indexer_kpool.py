@@ -125,10 +125,12 @@ class Glm5NextDSABackend(DSAAttnBackend):
             ).to(self.device, non_blocking=True)
             cu_cpu = md.qo_indptr_cpu
             cu_seqlens = cu_cpu.to(self.device, non_blocking=True)
+            # on device: a CPU repeat_interleave over 2+ requests starts the OpenMP pool every step
             token_to_req = torch.repeat_interleave(
-                torch.arange(len(reqs), dtype=torch.int32),
-                (cu_cpu[1:] - cu_cpu[:-1]).to(torch.int64),
-            ).pin_memory().to(self.device, non_blocking=True)
+                torch.arange(len(reqs), dtype=torch.int32, device=self.device),
+                cu_seqlens.diff(),
+                output_size=t,
+            )
         slots = ring_slots.index_select(0, token_to_req.to(torch.int64))
         # page_size % kpool == 0, so out_loc % kp == position % kp: a group closes
         # exactly on position % kp == kp - 1. Non-closing rows land in the request's
