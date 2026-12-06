@@ -100,7 +100,7 @@ def limit_torch_threads() -> None:
     import torch
 
     # after a multi-threaded CPU op the OpenMP workers spin, taking the scheduler's CPU and a container's CPU quota
-    if "OMP_NUM_THREADS" in os.environ or torch.get_num_threads() == 1:
+    if os.environ.get("OMP_NUM_THREADS") or torch.get_num_threads() == 1:
         return
     logger.info_rank0(f"torch CPU threads: {torch.get_num_threads()} -> 1 for serving (set OMP_NUM_THREADS to override)")
     torch.set_num_threads(1)
