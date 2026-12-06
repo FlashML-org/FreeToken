@@ -669,6 +669,25 @@ def test_emulation_decode_matches_dequant_reference_after_prefill_stomp():
 
 
 @cuda
+def test_emulation_disables_decode_graphs():
+    """The emulation kernel routes rows in Python (unique + per-expert gather),
+    which syncs and invalidates CUDA-graph capture: binding it must turn decode
+    graphs off (the crash it otherwise causes surfaces only at capture time,
+    long after load, as a store-kernel dtype guard trip)."""
+    from types import SimpleNamespace
+
+    from freetoken.engine.engine import _disable_unsafe_emulation_graphs
+
+    config = SimpleNamespace(cuda_graph_bs=[1, 2, 4], cuda_graph_max_bs=4)
+    _disable_unsafe_emulation_graphs(config, _bound_layer("emulation"))
+    assert config.cuda_graph_bs == [] and config.cuda_graph_max_bs == 0
+
+    config = SimpleNamespace(cuda_graph_bs=[1, 2, 4], cuda_graph_max_bs=4)
+    _disable_unsafe_emulation_graphs(config, _bound_layer("triton"))
+    assert config.cuda_graph_bs == [1, 2, 4] and config.cuda_graph_max_bs == 4
+
+
+@cuda
 def test_dummy_nvfp4_banks_match_the_triton_layout():
     """--use-dummy-weight banks follow the bound kernel's layout (shapes, dtypes, pinning)."""
     from freetoken.moe.expert_banks import build_expert_banks

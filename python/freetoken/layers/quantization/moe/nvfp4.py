@@ -84,11 +84,16 @@ class EmulationNvfp4MoEKernel(TritonNvfp4MoEKernel):
     Same layout and pack as the Triton inline-dequant kernel, so the offload
     slot gather is unchanged; the forward dequantizes only the routed rows
     with dequant_nvfp4 (sm_86-safe through the e4m3 compat branch) and runs a
-    plain torch grouped GEMM. decode under offload is fetch-bound, so the
+    plain torch grouped GEMM. Decode under offload is fetch-bound, so the
     extra pass hides behind the expert copy.
+
+    Not CUDA-graph capturable: routing runs in Python (unique + per-expert
+    gather), which syncs and invalidates capture. The engine disables decode
+    graphs when this kernel is bound (see engine's _disable_unsafe_emulation_graphs).
     """
 
     name = "emulation"
+    graph_capture_safe = False
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
         from freetoken.kernel.triton.nvfp4_dequant import dequant_nvfp4
