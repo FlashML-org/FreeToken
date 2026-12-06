@@ -134,7 +134,8 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 @pytest.mark.parametrize("programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"])
 # verify rows: scored one program per row, or one program per request
 @pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True), (8, True), (16, True)], ids=["per-row", "grouped-4", "grouped-3", "grouped-8", "grouped-16"])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, monkeypatch):
+@pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-keys", "fp8-keys"])
+def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, index_fp8: bool, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
     from freetoken.kernel.triton.qsa import score
 
@@ -149,12 +150,17 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
         case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device,
         dtype=torch.bfloat16, generator=case.generator,
     )
+    q = case.q
+    if index_fp8:
+        # e4m3 codes as the backend stores them; the reference scores their exact bf16 values
+        q, cache = q.to(torch.float8_e4m3fn).view(torch.uint8), cache.to(torch.float8_e4m3fn).view(torch.uint8)
+    q_ref, cache_ref = (q.view(torch.float8_e4m3fn).to(torch.bfloat16), cache.view(torch.float8_e4m3fn).to(torch.bfloat16)) if index_fp8 else (q, cache)
     rows, columns = case.q.shape[0], case.pages_per_req * CMP_PAGE
     # NaN, not empty: a freed block from an earlier case can hold the right scores for a column the kernel skipped
     logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=case.device)
     visible = torch.empty(rows, dtype=torch.int32, device=case.device)
     qsa_mqa_paged(
-        case.q, cache, case.block_table, case.token_to_req, case.query_positions,
+        q, cache, case.block_table, case.token_to_req, case.query_positions,
         case.seq_lens, RATIO, logits, visible, rows_per_request=rows_per_req if grouped else 1,
     )
     expected_visible = torch.minimum((case.query_positions + 1) // RATIO, case.seq_lens.index_select(0, case.token_to_req.long()) // RATIO)
@@ -163,7 +169,7 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
     assert not logits[written].isnan().any(), "the score kernel left visible columns unwritten"
     blocks = torch.empty(rows, BUDGET // RATIO, dtype=torch.int32, device=case.device)
     reference_logits = _qsa_mqa_paged_reference(
-        case.q, cache, case.block_table, case.token_to_req, visible
+        q_ref, cache_ref, case.block_table, case.token_to_req, visible
     )
     if torch_topk:
         fixture.backend._block_topk_kernel = None

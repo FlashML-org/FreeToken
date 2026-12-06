@@ -30,9 +30,10 @@ def sm_count(device_index: int) -> int:
 
 
 @triton.jit
-def _e4m3_to_bf16(codes):
+def _e4m3_operand(codes):
+    """e4m3 codes as a dot operand: fp8 on sm_89+, decoded to bf16 below (exact, so both dots give the same products)."""
     if e4m3_native_cx():
-        return codes.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+        return codes.to(tl.float8e4nv, bitcast=True)
     else:
         return e4m3_u8_to_f32(codes).to(tl.bfloat16)
 
@@ -116,8 +117,7 @@ def _qsa_mqa_paged_kernel(
         other=0,
     )
     if FP8:
-        # e4m3 products are exact in fp32, so the bf16 dot gives the fp8 x fp8 scores on every GPU
-        query = _e4m3_to_bf16(query)
+        query = _e4m3_operand(query)
     column_offsets = tl.arange(0, BLOCK_N)
     for chunk in range(tl.program_id(1), tl.cdiv(num_tiles, TILES_PER_PROG), tl.num_programs(1)):
         tile_start = chunk * TILES_PER_PROG
@@ -147,7 +147,7 @@ def _qsa_mqa_paged_kernel(
                 eviction_policy="evict_first",
             )
             if FP8:
-                keys = _e4m3_to_bf16(keys)
+                keys = _e4m3_operand(keys)
             scores = tl.dot(keys, query, out_dtype=tl.float32)
             scores = tl.where(n_valid[None, :], tl.maximum(scores, 0.0), 0.0)
             score = tl.sum(tl.reshape(scores, (BLOCK_N, ROW_SLOTS, HEADS_P)), axis=2) / score_divisor
