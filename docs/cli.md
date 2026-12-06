@@ -44,7 +44,8 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--port` | 1919 | Bind port |
 | `--api-key` | `$FREETOKEN_API_KEY`, else off | Require the key on every route except `/health`, as `Authorization: Bearer <key>` or `x-api-key: <key>`; other requests get a 401 |
 | `--gpu` | GPU 0 | GPU to run on: a UUID from `nvidia-smi -L` or an `nvidia-smi` index; see [below](#choosing-a-gpu) |
-| `--max-running-requests` | 4 | Max concurrently running requests |
+| `--preset` | `single` unless `--max-running-requests` is above 1 | With no `--preset` and no `--max-running-requests` above 1 (no flag, `--max-running-requests 1`, or `ft shell --model`), the server serves as `single`; `none` serves without a preset. `single`: the settings for one request at a time on a GPU smaller than the model, filled in only where the command line says nothing; see [Presets](#presets) |
+| `--max-running-requests` | 1 with no `--preset` (serves as `single`); 4 with `--preset none` | Max concurrently running requests |
 | `--max-output-tokens` | 32768 | Default output budget for requests that omit one |
 | `--max-seq-len-override` | from checkpoint | Max sequence length |
 | `--max-prefill-length` | 8192 | Chunked-prefill chunk size in tokens; with offloaded experts see [performance/prefill.md](performance/prefill.md) |
@@ -70,9 +71,9 @@ ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefi
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--memory-ratio` | 0.9 | Fraction of free VRAM the engine may use (weights + MoE cache + KV) |
+| `--memory-ratio` | 0.9 (single fills 0.95 unless `--preset none`) | Fraction of free VRAM the engine may use (weights + MoE cache + KV) |
 | `--num-pages` / `--num-tokens` | auto | KV capacity override in pages / tokens (mutually exclusive; auto sizes from VRAM left after weights and MoE cache) |
-| `--embed-weights` | gpu | Where the input token embedding tables live. `host` keeps them in pinned host RAM and each lookup reads its rows over PCIe, so their VRAM goes to the expert cache and KV. A table tied to the LM head stays on the GPU, and `host` is refused when there is no other table; Gemma-4 E2B / E4B's per-layer table is the one that moves, the way those models fit an 8 GB GPU |
+| `--embed-weights` | gpu (single fills `host` unless `--preset none`) | Where the input token embedding tables live. `host` keeps them in pinned host RAM and each lookup reads its rows over PCIe, so their VRAM goes to the expert cache and KV. A table tied to the LM head stays on the GPU, and `host` is refused when there is no other table; Gemma-4 E2B / E4B's per-layer table is the one that moves, the way those models fit an 8 GB GPU |
 | `--online-quant` | — | Convert the Linear layers and input embedding tables that the checkpoint stores in bf16 at load. `df11` compresses them losslessly to about 11 bits per weight and decodes them bit-for-bit on use: about 30% less VRAM for those weights, at the cost of a decode per use. Layers the checkpoint quantizes, the LM head, a table tied to it, vision encoders and layers whose weight the model reads directly are left as they are, and so are tables under TP > 1; refused when no layer qualifies |
 | `--online-quant-modules` | all | Limit `--online-quant` to these modules: comma-separated checkpoint module names or glob patterns, e.g. `model.layers.*.self_attn,model.embed_tokens` (`model.language_model.layers.*` where the checkpoint nests the text model); a name also covers the modules under it, and one that selects no convertible layer is refused. A fused layer (`qkv_proj`) must be covered in all of its checkpoint parts |
 | `--page-size` | 1 | KV page size; DSV4 forces 128, the TRTLLM backend needs 16/32/64, SWA models require 1 |
@@ -94,21 +95,21 @@ See [models.md](models.md#moe-strategies) for what each strategy does, [performa
 | `--moe-cache-size` / `--moe-cache-rate` / `--moe-cache-mem` / `--moe-cache-auto` | auto | GPU expert-cache size as slots / fraction of all experts / memory such as `12GiB` / sized from free VRAM (mutually exclusive; auto is enabled by default for offload-family strategies) |
 | `--moe-cache-scope` | unified | `unified`: one LRU pool of slots per expert quant (quant type and bank layout), so all MoE layers share one pool when they share a quant format; `per-layer`: each layer has its own pool. `per-layer` does not combine with `--moe-strategy cpu` or `--moe-cpu-layers` |
 | `--moe-cache-split` | equal | How the pools share the slots: `equal` (in proportion to their layer counts), or `profile:<path>`: every pool keeps `top_k` slots and the rest go to the most used experts in the profile's per-layer expert counts. With `offload`, a pool smaller than the expert count lowers `--max-running-requests` to its slots / top_k |
-| `--kv-reserve-tokens` | 8192 | KV token floor reserved before `--moe-cache-auto` fills experts |
+| `--kv-reserve-tokens` | 8192 (single fills max output plus 4096 unless `--preset none`) | KV token floor reserved before `--moe-cache-auto` fills experts |
 | `--moe-cpu-threads` | physical cores | CPU worker threads for the cpu/hybrid executor |
 | `--moe-cpu-layers` | all on GPU | With `offload`/`hybrid`: which MoE layers decode on CPU (`3,7,11`, a count, a fraction, or `auto`). `auto` is for hosts that cap CUDA pinned memory (Windows/WSL): it pins layers from the middle out until CUDA refuses one and OS-locks the rest (`FREETOKEN_PIN_BUDGET_GB` and FTW checkpoints lock from a size estimate instead), see [models.md](models.md#hosts-that-cap-pinned-memory-wsl); every value needs an expert format the CPU executor serves (bf16, fp8_block, mxfp8, nvfp4, mxfp4, GGUF on x86 CPUs, except gpt-oss GGUF files whose per-expert biases decode on the GPU only) |
 | `--moe-hybrid-max-fetch` | auto | With `hybrid`: max experts fetched over PCIe per layer per step; rest computed on CPU |
 | `--moe-locked-fetch` | auto | With `hybrid` and locked layers: share of a locked layer's misses fetched per step into its GPU slots through pinned staging. Auto takes p / (2p + c) from the `ft bench bw` row of the layer's kind (at most 1 per step without a row); 0 = locked layers decode on CPU only |
 | `--moe-locked-max-fetch` | 8 | Most experts a locked layer fetches per step; sizes the staging (that many rows of the widest expert, per bank) |
 | `--moe-collect-stats` | off | Log decode MoE stats with each decode log line: hit rate, and per layer-step the misses, experts fetched and experts computed on CPU, for pinned, locked and CPU-only layers |
-| `--moe-prefill-hit-d2d` | off | Prefill: copy cache-hit experts device-side, stream only misses (CUDA >= 13) |
+| `--moe-prefill-hit-d2d` | off (single fills on unless `--preset none`) | Prefill: copy cache-hit experts device-side, stream only misses (CUDA >= 13) |
 | `--disable-moe-prefill-overlap` | overlap on | Disable the two-buffer prefill copy overlap |
 
 ### Speculative decoding
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `--speculative-algorithm`, `--spec-algo` | off | Draft method. `mtp` drafts with the checkpoint's multi-token-prediction layer: Qwen3.5 / Qwen3.6 HF or GGUF checkpoints, Qwen3.8-Flash-Next HF or GGUF, and Qwen4-35B-A3B HF; Gemma-4 (dense, E2B / E4B and MoE) keeps no draft in the target file and drafts from an `mtp-*.gguf` assistant sidecar (architecture `gemma4-assistant`) given with `--speculative-draft-model-path` / `--spec-draft-model`. `dflash` drafts a block of tokens per step with a DFlash 2 draft checkpoint over the target's layer outputs, for the Qwen3.5 / Qwen3.6 / Qwen3.8 family, Qwen3.8-Flash-Next and Qwen4-35B-A3B: `incoai/Qwen3.8-27B-DFlash2` for Qwen3.8-27B, `incoai/Qwen3.6-35B-A3B-DFlash2` for Qwen3.6-35B-A3B, `incoai/Qwen3.8-Flash-Next-DFlash2` for Qwen3.8-Flash-Next (or its GGUF release, `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`, as BF16, Q4_K_M, Q5_K_M, Q6_K or Q8_0), `RadixArk/Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B. `dspark` drafts a block of tokens per step with the DSpark draft Inkling 2 Mini ships in its checkpoint (`mtp.safetensors`) |
+| `--speculative-algorithm`, `--spec-algo` | off (single fills `mtp` unless `--preset none`) | Draft method; `off` keeps it off under a [preset](#presets). `mtp` drafts with the checkpoint's multi-token-prediction layer: Qwen3.5 / Qwen3.6 HF or GGUF checkpoints, Qwen3.8-Flash-Next HF or GGUF, and Qwen4-35B-A3B HF; Gemma-4 (dense, E2B / E4B and MoE) keeps no draft in the target file and drafts from an `mtp-*.gguf` assistant sidecar (architecture `gemma4-assistant`) given with `--speculative-draft-model-path` / `--spec-draft-model`. `dflash` drafts a block of tokens per step with a DFlash 2 draft checkpoint over the target's layer outputs, for the Qwen3.5 / Qwen3.6 / Qwen3.8 family, Qwen3.8-Flash-Next and Qwen4-35B-A3B: `incoai/Qwen3.8-27B-DFlash2` for Qwen3.8-27B, `incoai/Qwen3.6-35B-A3B-DFlash2` for Qwen3.6-35B-A3B, `incoai/Qwen3.8-Flash-Next-DFlash2` for Qwen3.8-Flash-Next (or its GGUF release, `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`, as BF16, Q4_K_M, Q5_K_M, Q6_K or Q8_0), `RadixArk/Qwen4-35B-A3B-Dflash2` for Qwen4-35B-A3B. `dspark` drafts a block of tokens per step with the DSpark draft Inkling 2 Mini ships in its checkpoint (`mtp.safetensors`) |
 | `--speculative-num-steps`, `--spec-num-steps` | the method's default (3 for `mtp`, the draft's `block_size` - 1 for `dflash` and `dspark`) | Draft tokens per decode step, 1 to 8 for `mtp`; 1 to the draft's `block_size` - 1 for `dflash` and `dspark` |
 | `--speculative-draft-model-path`, `--spec-draft-model` | the target checkpoint | Where the draft weights load from. A Qwen3.8-Flash-Next target also takes a Strata MTP pack (a GGUF that keeps the checkpoint's `mtp.*` tensors under their HF names); a `qwen4exp` GGUF target (Qwen3.8-Flash-Next, Qwen4-35B-A3B) drafts from its own `nextn` block (unsloth's Qwen4-35B-A3B files keep one), or from a Strata pack or an `mtp-*.gguf` sidecar of the same model (ggml-org's Qwen4-35B-A3B release) given here; a Qwen3.5 / Qwen3.6 GGUF target drafts from its own `nextn` MTP block (the block llama.cpp keeps after the last decoder layer), or from an `mtp-*.gguf` sidecar of the same model (unsloth's `MTP/` releases) given here; for `mtp`, a separate checkpoint folder is an HF-target option, read with the target's quantization config, and a GGUF target refuses a folder draft. `dflash` requires it: the DFlash 2 draft checkpoint (bf16 safetensors with its `config.json`, or a local `.gguf` from `incoai/Qwen3.8-Flash-Next-DFlash2-GGUF`, served natively at its BF16, Q4_K_M, Q5_K_M, Q6_K or Q8_0 types), whose `target_layer_ids`, hidden size and vocabulary must match the target (`num_target_layers` too, when the checkpoint records it). `dspark` reads `mtp.safetensors` from the target checkpoint, or from the directory or Hub repo given here |
 | `--speculative-token-map`, `--spec-token-map` | off | `mtp` only. A file of distinct little-endian int32 token ids (`python scripts/make_token_map.py MODEL` writes one): the draft computes its logits over those LM head rows alone, from a copy made at startup whose size is logged. That VRAM comes out of the expert cache when `--moe-cache-auto` sizes it (the default for hybrid and offload without a cache size), and out of the KV cache otherwise. The target still verifies over the whole vocabulary, so the output distribution does not depend on the file, only the acceptance rate does. A tied or block-FP8 LM head is refused |
@@ -120,6 +121,29 @@ On a Qwen3.8-Flash-Next or Qwen4 target, `dflash` hands the draft each tapped la
 `dspark` keeps the draft's context K/V as extra layers of the target's KV pool, its local layers in the sliding-window group and its global layer in the full group, so they share the target's slots, frees and prefix-cache resume points; they take the target's `--kv-cache-dtype` (with `fp8_per_token_head`, GSM8K acceptance stays at 3.5 tokens per step). On Inkling 2 Mini that adds 3 layers to the target's 48 (8 KiB per window token, 4 KiB per full token in bf16).
 
 `dflash` keeps the draft's context in a per-request ring of the draft's sliding window (2048 positions for the released drafts) and, on a hybrid GDN target, in a window on the GDN state slots, so a prefix-cache hit restores it with the GDN snapshot; the window adds `(window + 64) x hidden` activation-dtype bytes to every GDN slot (`/v1/cache/status` counts them). A target without GDN layers needs `--cache-type naive`. DFlash v1 drafts are refused, and so is a quantized safetensors draft: the GGUF release is the quantized path. A quantized GGUF draft loads its linear weights at the file's own ggml types (Q4_K_M, Q5_K_M, Q6_K or Q8_0) and dequantizes only the selector codebooks and the K/V context copy; a BF16/F16/F32 GGUF loads floats throughout. With sampling, the drafts are drawn from the draft's own distribution over its top-16 candidates and verified by rejection sampling against the target's distribution, so the output distribution is the target's.
+
+### Presets
+
+`--preset single` is for one user at a time on a GPU that cannot hold every expert. It sets
+`--max-running-requests 1`, `--embed-weights host`, `--memory-ratio 0.95` and `--moe-prefill-hit-d2d`,
+turns on `--speculative-algorithm mtp` with 3 draft tokens, and raises `--kv-reserve-tokens` to the
+default max output tokens plus a 4096-token prompt (36864), so that an answer of the default length is
+not cut off with `finish_reason: length`. What each of these costs or buys in expert slots is in
+[performance/decode.md](performance/decode.md#getting-more-slots).
+
+With no `--preset` named and no `--max-running-requests` above 1 (no flag at all, `--max-running-requests 1`, or
+`ft shell --model`, which serves one), the server serves as `--preset single`: the same fields, filled and dropped
+by the same rules, and one log line names the fields it filled. `--preset none` serves without a
+preset, with the class defaults (4 running requests). A server of several running requests takes no
+preset unless one is named.
+
+A flag on the command line always wins, also when it repeats the default (`--memory-ratio 0.9`);
+`--speculative-algorithm off` keeps speculative decoding off. Three settings are dropped where they
+cannot apply, each with one log line: speculative decoding where the checkpoint has no MTP layers (or
+an explicit `--speculative-algorithm mtp` would be refused), host embeddings where the table is tied
+to the LM head, and the KV reserve where the expert cache's minimum does not fit beside it (the
+default `--kv-reserve-tokens` comes back, with a warning). The startup log lists what the preset set
+and the resulting expert slots and KV tokens. `--preset none` sets nothing.
 
 ### API behaviour
 
@@ -291,6 +315,9 @@ Launch requirements:
   layer fetches at most 1 expert per step and hybrid looks slow.
 - MoE offload / hybrid: state the expert-cache size (`--moe-cache-size` or `--moe-cache-rate`).
 - One server on an otherwise idle GPU. For an A/B, launch both sides with the same flags.
+- `--max-running-requests` at least `--bs`. With neither it nor `--preset`, the server serves as
+  `--preset single` (one request at a time, MTP where the checkpoint has it), so a larger `--bs`
+  queues. For an A/B against a revision that has no `--preset`, add `--preset none` on this side.
 
 Workloads (`--workload`):
 
