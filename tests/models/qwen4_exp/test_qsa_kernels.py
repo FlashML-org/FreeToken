@@ -88,7 +88,7 @@ class _Case:
         self.__dict__.update(fields)
 
 
-def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads: int = 4):
+def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads: int = 4, index_dim: int = INDEX_DIM):
     """Synthetic paged geometry: shuffled pages, the last ``rows_per_req`` queries per request."""
     device = torch.device("cuda")
     torch.manual_seed(seed)
@@ -99,7 +99,7 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
         torch.randperm(total_pages, device=device).reshape(bs, pages_per_req).to(torch.int32)
     )
     q = torch.randn(
-        bs * rows_per_req, index_heads, INDEX_DIM, device=device, dtype=torch.bfloat16,
+        bs * rows_per_req, index_heads, index_dim, device=device, dtype=torch.bfloat16,
         generator=generator,
     )
     token_to_req = torch.repeat_interleave(
@@ -135,7 +135,9 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 # verify rows: scored one program per row, or one program per request
 @pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True), (8, True), (16, True)], ids=["per-row", "grouped-4", "grouped-3", "grouped-8", "grouped-16"])
 @pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-keys", "fp8-keys"])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, index_fp8: bool, monkeypatch):
+# 16 is below the fp8 dot's minimum K of 32
+@pytest.mark.parametrize("index_dim", [INDEX_DIM, 16])
+def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, index_fp8: bool, index_dim: int, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
     from freetoken.kernel.triton.qsa import score
 
@@ -145,9 +147,9 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
-    case = _paged_case(length, bs, rows_per_req=rows_per_req, seed=7 * length + bs)
+    case = _paged_case(length, bs, rows_per_req=rows_per_req, seed=7 * length + bs, index_dim=index_dim)
     cache = torch.randn(
-        case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device,
+        case.total_pages, CMP_PAGE, 1, index_dim, device=case.device,
         dtype=torch.bfloat16, generator=case.generator,
     )
     q = case.q
