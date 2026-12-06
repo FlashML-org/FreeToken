@@ -78,6 +78,60 @@ class TritonNvfp4MoEKernel(MoEKernel):
         return fused_experts_decode_nvfp4_marlin(x, *banks, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, alpha, limit)
 
 
+class EmulationNvfp4MoEKernel(TritonNvfp4MoEKernel):
+    """Dequant-to-BF16 fallback over the native banks for GPUs with no fast NVFP4 path.
+
+    Same layout and pack as the Triton inline-dequant kernel, so the offload
+    slot gather is unchanged; the forward dequantizes only the routed rows
+    with dequant_nvfp4 (sm_86-safe through the e4m3 compat branch) and runs a
+    plain torch grouped GEMM. decode under offload is fetch-bound, so the
+    extra pass hides behind the expert copy.
+    """
+
+    name = "emulation"
+
+    def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
+        from freetoken.kernel.triton.nvfp4_dequant import dequant_nvfp4
+
+        t = view.tensors
+        dev, dt = x.device, x.dtype
+        hidden_in = x.shape[-1]
+        flat = x.reshape(-1, hidden_in)
+        m = flat.shape[0]
+        topk = topk_ids.shape[1]
+        inter = t["gate_up"].shape[-2] // 2
+        hidden_size = t["down"].shape[-2]
+        ids = topk_ids.reshape(-1).to(torch.int32)
+        weights = topk_weights.reshape(-1).to(torch.float32)
+        uniq, inv = torch.unique(ids, return_inverse=True)
+        gu = dequant_nvfp4(t["gate_up"], t["gate_up_scale"], t["gate_up_global"], uniq, dtype=torch.bfloat16)
+        dn = dequant_nvfp4(t["down"], t["down_scale"], t["down_global"], uniq, dtype=torch.bfloat16)
+        xr = flat.repeat_interleave(topk, dim=0)
+        if layer.apply_router_weight_on_input:
+            xr = xr * weights.unsqueeze(1)
+        gate_up = torch.empty((m * topk, 2 * inter), dtype=dt, device=dev)
+        for ui in range(uniq.numel()):
+            rows = (inv == ui).nonzero(as_tuple=True)[0]
+            if rows.numel():
+                gate_up[rows] = (xr[rows].float() @ gu[ui].float().t()).to(dt)
+        if layer.activation == "silu":
+            gate, up = gate_up.split(inter, dim=-1)
+            act = (torch.nn.functional.silu(gate.float()) * up.float()).to(dt)
+        else:
+            from freetoken.layers import gated_act_and_mul
+
+            act = torch.empty((m * topk, inter), dtype=dt, device=dev)
+            gated_act_and_mul(layer.activation, gate_up, act, alpha=float(layer.alpha), limit=limit_or_inf(layer))
+        out_routes = torch.empty((m * topk, hidden_size), dtype=dt, device=dev)
+        for ui in range(uniq.numel()):
+            rows = (inv == ui).nonzero(as_tuple=True)[0]
+            if rows.numel():
+                out_routes[rows] = (act[rows].float() @ dn[ui].float().t()).to(dt)
+        if not layer.apply_router_weight_on_input:
+            out_routes = out_routes * weights.unsqueeze(1)
+        return out_routes.view(m, topk, hidden_size).sum(1).view(x.shape[:-1] + (hidden_size,))
+
+
 class W4a4Nvfp4MoEKernel(TritonNvfp4MoEKernel):
     """The Triton kernels' banks and decode, with the prefill GEMMs on NVFP4 activations (W4A4) where the GPU and the batch favour it.
 
@@ -620,4 +674,4 @@ class B12xNvfp4MoEKernel(MoEKernel):
 
 @register_method(QuantKind.NVFP4, LayerKind.MOE)
 class Nvfp4MoEMethod(MoEMethod):
-    candidates = (W4a4Nvfp4MoEKernel, TritonNvfp4MoEKernel, MarlinNvfp4MoEKernel, B12xNvfp4MoEKernel)
+    candidates = (W4a4Nvfp4MoEKernel, TritonNvfp4MoEKernel, MarlinNvfp4MoEKernel, B12xNvfp4MoEKernel, EmulationNvfp4MoEKernel)
