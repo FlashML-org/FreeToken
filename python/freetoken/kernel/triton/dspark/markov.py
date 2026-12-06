@@ -38,7 +38,7 @@ def markov_gate_kernel(proj_ptr, context_ptr, context_stride, state_ptr, state_s
     cand = round_to(tl.load(context + RANK) + tl.load(proj + RANK), dtype)
     out = round_to(tl.load(context + 2 * RANK) + tl.load(proj + 2 * RANK), dtype)
     state = tl.load(state_ptr + row * state_stride + c)
-    gate = round_to(libdevice.div_rn(1.0, 1.0 + libdevice.exp(-gate)), dtype)
+    gate = round_to(tl.div_rn(1.0, 1.0 + libdevice.exp(-gate)), dtype)
     cand = round_to(libdevice.tanh(cand), dtype)
     keep = round_to(gate * state, dtype)
     update = round_to(round_to(1.0 - gate, dtype) * cand, dtype)
