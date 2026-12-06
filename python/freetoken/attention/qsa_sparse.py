@@ -53,6 +53,14 @@ _CPU_PINNED = {"device": "cpu", "dtype": torch.int32, "pin_memory": True}
 _LOGITS_WORKSPACE_BYTES = 128 << 20
 
 
+def _uniform_rows(seqlens_q: list[int]) -> int:
+    """Rows per request when every request has the same small number (decode, spec verify), else 1."""
+    from freetoken.kernel.triton.qsa.score import MAX_ROWS_PER_REQUEST
+
+    rows = seqlens_q[0] if seqlens_q else 1
+    return rows if 1 <= rows <= MAX_ROWS_PER_REQUEST and all(n == rows for n in seqlens_q) else 1
+
+
 TORCH_TOPK_ENV = "FREETOKEN_QSA_TORCH_TOPK"
 
 
@@ -77,6 +85,7 @@ class QSASparseMetadata(BaseAttnMetadata):
     last_indices:     torch.Tensor  # gpu
     qo_indptr_cpu:    torch.Tensor  # cpu pinned int32 [bs+1]
     kv_len_cpu:       torch.Tensor  # cpu pinned int32 [bs]
+    rows_per_req:     int = 1       # >1: every request has this many consecutive rows (spec verify), scored together
     # Ragged per-token / per-request addressing. Decode defers these to the static graph
     # buffers (prepare_for_replay) or to a lazy eager snapshot at the first QSA layer.
     token_to_req:     torch.Tensor | None = None  # [T] int32
@@ -202,6 +211,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             last_indices=last,
             qo_indptr_cpu=qo_indptr,
             kv_len_cpu=kv_len,
+            rows_per_req=_uniform_rows(seqlens_q),
         )
         batch.attn_metadata = md
         if not is_decode:
@@ -241,6 +251,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.seq_lens = self._graph["kvlen"][:bs]
         md.ring_slots = self._graph["table_idx"][:bs]
         md.token_to_req = self._graph["token_to_req"][: bs * self._capture_rows_per_req]
+        md.rows_per_req = self._capture_rows_per_req
         md.cu_seqlens = self._graph["cu_seqlens"][: bs + 1]
 
     def _snapshot_decode(self, md: QSASparseMetadata, batch: Batch) -> None:
@@ -254,6 +265,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.seq_lens = md.kv_len_cpu.to(self.device, non_blocking=True)
         md.token_to_req = torch.arange(bs, dtype=torch.int32, device=self.device)
         md.cu_seqlens = torch.arange(bs + 1, dtype=torch.int32, device=self.device)
+        md.rows_per_req = 1
 
     # ----- dense layers -------------------------------------------------------------------
     def forward(
@@ -410,7 +422,8 @@ class QSASparseAttnBackend(BaseAttnBackend):
         cmp_pages = self._cmp_pages(slot)
         columns = md.block_table.shape[1] * self.cmp_page_size
         indices = self._scratch("indices", rows, self.select_width, dtype=torch.int32)
-        rows_per_chunk = max(1, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1))
+        group = md.rows_per_req
+        rows_per_chunk = max(group, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1) // group * group)
         for start in range(0, rows, rows_per_chunk):
             end = min(start + rows_per_chunk, rows)
             chunk = slice(start, end)
@@ -426,6 +439,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 self.ratio,
                 logits,
                 visible,
+                rows_per_request=group,
             )
             blocks = self._scratch("blocks", end - start, self.block_topk, dtype=torch.int32)
             self._top_blocks(logits, visible, blocks)

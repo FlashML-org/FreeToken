@@ -129,10 +129,12 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 
 @requires_cuda
 @pytest.mark.parametrize("length", [20000])
-@pytest.mark.parametrize("bs", [1])
+@pytest.mark.parametrize("bs", [1, 3])
 @pytest.mark.parametrize("torch_topk", [False, True])
 @pytest.mark.parametrize("programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, monkeypatch):
+# verify rows: scored one program per row, or one program per request
+@pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True)], ids=["per-row", "grouped-4", "grouped-3"])
+def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
     from freetoken.kernel.triton.qsa import score
 
@@ -142,7 +144,7 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
-    case = _paged_case(length, bs, rows_per_req=4, seed=7 * length + bs)
+    case = _paged_case(length, bs, rows_per_req=rows_per_req, seed=7 * length + bs)
     cache = torch.randn(
         case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device,
         dtype=torch.bfloat16, generator=case.generator,
@@ -153,7 +155,7 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
     visible = torch.empty(rows, dtype=torch.int32, device=case.device)
     qsa_mqa_paged(
         case.q, cache, case.block_table, case.token_to_req, case.query_positions,
-        case.seq_lens, RATIO, logits, visible,
+        case.seq_lens, RATIO, logits, visible, rows_per_request=rows_per_req if grouped else 1,
     )
     written = torch.arange(columns, device=case.device) < visible.unsqueeze(1)
     assert not logits[written].isnan().any(), "the score kernel left visible columns unwritten"
