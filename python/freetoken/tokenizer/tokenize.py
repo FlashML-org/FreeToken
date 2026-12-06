@@ -53,10 +53,11 @@ _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
 
 
 class TokenizeManager:
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None, model_path: str | None = None) -> None:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
         self._dsv4_encoder = _load_dsv4_encoder_if_needed(tokenizer)
+        self._qwen4_encoder = _load_qwen4_encoder_if_needed(tokenizer, model_path)
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -68,19 +69,24 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            prompt = self.render_prompt(msg)
-            # A jinja chat template owns every special token (HF's apply_chat_template
-            # tokenizes with add_special_tokens=False for the same reason): tokenizers
-            # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
-            # the template already rendered one. Raw-string prompts and the dsv4
-            # encoder path keep the default.
-            templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-            input_ids: torch.Tensor = (  # type: ignore
-                self.tokenizer.encode(
-                    prompt, return_tensors="pt", add_special_tokens=not templated
+            if isinstance(msg.text, list) and self._qwen4_encoder is not None:
+                # Segment-encoded ids: re-encoding joined text would not
+                # reproduce the training token ids (control-token text is data).
+                input_ids = self._encode_qwen4_ids(msg)
+            else:
+                prompt = self.render_prompt(msg)
+                # A jinja chat template owns every special token (HF's apply_chat_template
+                # tokenizes with add_special_tokens=False for the same reason): tokenizers
+                # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
+                # the template already rendered one. Raw-string prompts and the dsv4
+                # encoder path keep the default.
+                templated = isinstance(msg.text, list) and self._dsv4_encoder is None
+                ids: torch.Tensor = (  # type: ignore
+                    self.tokenizer.encode(
+                        prompt, return_tensors="pt", add_special_tokens=not templated
+                    )
                 )
-            )
-            input_ids = input_ids.view(-1).to(torch.int32)
+                input_ids = ids.view(-1).to(torch.int32)
             if msg.images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -108,6 +114,10 @@ class TokenizeManager:
         validation, count_tokens) must quantize identically."""
         if not isinstance(msg.text, list):
             return msg.text
+        if self._qwen4_encoder is not None:
+            # Validation render: the joined segment text. Ids come from
+            # _encode_qwen4_ids over the same segments; both raise identically.
+            return "".join(s.text for s in self._qwen4_segments(msg))
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         if kwargs.get("enable_thinking") is False:
             kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
@@ -121,6 +131,25 @@ class TokenizeManager:
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
         return self._render(messages, msg.tools, kwargs, images=msg.images)
+
+    def _qwen4_segments(self, msg: TokenizeMsg) -> list:
+        """Encode segments for a list-message (shared by the validation render
+        and the id encoding so both raise identically)."""
+        kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+        if kwargs.get("enable_thinking") is False:
+            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
+        # The inline-system rewrite is skipped: the encoder owns role
+        # normalization (developer -> system, tool-call id sorting), as on the
+        # dsv4 encoder path.
+        enc_kwargs = {
+            key: kwargs[key]
+            for key in ("enable_thinking", "reasoning_effort", "preserve_thinking")
+            if key in kwargs
+        }
+        return self._qwen4_encoder.encode(msg.text, msg.tools, add_generation_prompt=True, **enc_kwargs)
+
+    def _encode_qwen4_ids(self, msg: TokenizeMsg) -> torch.Tensor:
+        return torch.tensor(self._qwen4_encoder.to_tokens(self._qwen4_segments(msg)), dtype=torch.int32)
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -254,6 +283,32 @@ def _load_dsv4_encoder_if_needed(tokenizer: PreTrainedTokenizerBase) -> ModuleTy
     if not hasattr(module, "encode_messages"):
         return None
     return module
+
+
+_QWEN4_ARCHITECTURES = frozenset({
+    "Qwen4MoeForConditionalGeneration",
+    "Qwen4ExpForConditionalGeneration",
+    "Qwen4ExpGGUFForCausalLM",
+})
+
+
+def _load_qwen4_encoder_if_needed(tokenizer: PreTrainedTokenizerBase, model_path: str | None):
+    """The vendored Qwen4ChatEncoder over the fast tokenizer, for Qwen4-family
+    checkpoints whose Jinja template cannot reproduce the training token ids
+    (control-token text is data, not delimiters)."""
+    if not model_path:
+        return None
+    try:
+        from freetoken.utils import cached_load_hf_config
+
+        architectures = cached_load_hf_config(model_path).architectures or []
+    except Exception:
+        return None
+    if not any(a in _QWEN4_ARCHITECTURES for a in architectures):
+        return None
+    from .qwen4_encoding import FastTokenizerAdapter, Qwen4ChatEncoder
+
+    return Qwen4ChatEncoder(FastTokenizerAdapter(tokenizer))
 
 
 def _apply_dsv4_chat_encoder(
