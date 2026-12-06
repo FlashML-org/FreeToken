@@ -2,7 +2,19 @@ from __future__ import annotations
 
 from typing import Any
 
+from freetoken.layers.quantization import QuantConfig, QuantKind
 from freetoken.models.config import ModelConfig, RotaryConfig
+
+
+def _expert_quant(hf_config: Any) -> tuple[str, tuple[int, int] | None]:
+    if not (getattr(hf_config, "num_experts", 0) or 0):
+        return "none", None
+    scheme = QuantConfig.from_hf(hf_config).scheme_for_name(
+        "model.layers.0.mlp.experts.0.gate_proj"
+    )
+    if scheme is None:
+        return "none", None
+    return str(scheme.kind), scheme.weight.group if scheme.kind is QuantKind.FP8_BLOCK else None
 
 
 def parse_config(hf_config: Any) -> ModelConfig:
@@ -19,6 +31,8 @@ def parse_config(hf_config: Any) -> ModelConfig:
     rope_theta = getattr(hf_config, "rope_theta", None)
     if rope_theta is None and rope_scaling is not None:
         rope_theta = rope_scaling["rope_theta"]
+
+    expert_quant, weight_block_size = _expert_quant(hf_config)
 
     return ModelConfig(
         num_layers=hf_config.num_hidden_layers,
@@ -48,6 +62,8 @@ def parse_config(hf_config: Any) -> ModelConfig:
         norm_topk_prob=bool(getattr(hf_config, "norm_topk_prob", False)),
         model_type=getattr(hf_config, "model_type", "qwen3_moe"),
         architectures=getattr(hf_config, "architectures", ["Qwen3MoeForCausalLM"]),
+        expert_quant=expert_quant,
+        weight_block_size=weight_block_size,
     )
 
 
