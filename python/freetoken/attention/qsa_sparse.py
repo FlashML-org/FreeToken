@@ -4,22 +4,23 @@ Serves ``AttnType.QSA`` over ``kvcache/qsa_pool.py``: paged GQA K/V for the 12 f
 layers, a compressed index-key slab holding one key per ``index_ratio`` tokens, and a
 per-request pending ring for the group a forward leaves open. The 36 GDN layers never reach
 this backend, and the model has no dense attention layer, so :meth:`forward` is not served --
-the only entry point is :meth:`qsa_forward` (``models/qwen4_exp/attention.py``).
+``models/qwen4_exp/attention.py`` calls :meth:`qsa_select` (steps 1-4, the index cache only) and
+then :meth:`qsa_attend` (5-6).
 
 One QSA layer's forward, all ragged over ``[T, ...]`` metadata:
 
-1. store K/V at ``batch.out_loc``;
-2. pool each row's closing group (members at positions >= ``cached_len`` come from this
+1. pool each row's closing group (members at positions >= ``cached_len`` come from this
    forward's raw index keys, the older ones from the pending ring), zero-centered rmsnorm it
    and rope it at the group's first position, then scatter it into the slab row
    ``out_loc // index_ratio`` (rows whose group does not close land on the request's scratch
    row and are never read);
-3. store this forward's last ``ring_capacity`` raw index keys per request into the ring;
-4. norm+rope the indexer queries at their own positions;
-5. score every COMPLETE visible block (``sum_h relu(<q_h, k_bar_b>) / sqrt(index_head_dim)``,
+2. store this forward's last ``ring_capacity`` raw index keys per request into the ring;
+3. norm+rope the indexer queries at their own positions;
+4. score every COMPLETE visible block (``sum_h relu(<q_h, k_bar_b>) / sqrt(index_head_dim)``,
    clamped to ``kvlen // index_ratio`` -- slab rows are never cleared, so stale rows must stay
    unreachable), take the top ``index_budget // index_ratio`` blocks, expand them to token
    indices plus the causal tail of the open group;
+5. store K/V at ``batch.out_loc``;
 6. attend to exactly those tokens.
 
 Addressing: the engine pins ``page_size == 64`` (this backend's ``page_sizes``), so a group of
@@ -272,25 +273,18 @@ class QSASparseAttnBackend(BaseAttnBackend):
     ) -> torch.Tensor:
         raise NotImplementedError(
             "qsa_sparse serves QSA layers only (Qwen3.8-Flash-Next has no dense attention "
-            "layer); the QSA layer calls qsa_forward"
+            "layer); the QSA layer calls qsa_select and qsa_attend"
         )
 
     # ----- QSA layers ---------------------------------------------------------------------
-    def qsa_forward(
-        self,
-        q: torch.Tensor,  # [T, HQ, D]
-        k: torch.Tensor,  # [T, KVH * D]
-        v: torch.Tensor,  # [T, KVH * D]
-        index,  # models.qwen4_exp.attention.QSAIndexerInputs
-        layer_id: int,
-        batch: Batch,
-    ) -> torch.Tensor:
-        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+    def qsa_select(self, index, layer_id: int, batch: Batch) -> torch.Tensor:
+        """Update the index cache with this forward's keys and return each row's selected token indices.
 
+        Reads and writes the index cache, the per-forward plan and (mrope) the stored rope positions, never the K/V pool, so it may run beside the q/k/v projection.
+        """
         md = batch.attn_metadata
         assert isinstance(md, QSASparseMetadata)
         slot = self._idx_slot[layer_id]
-        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         if md.block_table is None:
             self._snapshot_decode(md, batch)
         if slot == 0 or md.cmp_rows is None:
@@ -300,7 +294,22 @@ class QSASparseAttnBackend(BaseAttnBackend):
             self._plan_index_writes(md, batch)
 
         self._update_index_cache(index, md, slot)
-        indices = self._select(index, md, slot)
+        return self._select(index, md, slot)
+
+    def qsa_attend(
+        self,
+        q: torch.Tensor,
+        k: torch.Tensor,
+        v: torch.Tensor,
+        indices: torch.Tensor,
+        layer_id: int,
+        batch: Batch,
+    ) -> torch.Tensor:
+        """Store this forward's K/V and attend each row over its selected tokens."""
+        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+
+        md = batch.attn_metadata
+        self.kvcache.store_kv(k, v, batch.out_loc, layer_id)
         return qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),

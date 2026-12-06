@@ -120,9 +120,10 @@ def test_flashinfer_dense_matches_the_sparse_path():
 
     dense = FlashInferBackend(config)
     fixture.ctx.attn_backend = SimpleNamespace(
-        qsa_forward=lambda q, k, v, index, layer_id, batch: dense.forward(
+        qsa_select=lambda index, layer_id, batch: None,
+        qsa_attend=lambda q, k, v, indices, layer_id, batch: dense.forward(
             q, k, v, layer_id, batch
-        )
+        ),
     )
     batch = fixture.batch([req], "prefill")
     dense.prepare_metadata(batch)
