@@ -30,9 +30,10 @@ def sm_count(device_index: int) -> int:
 
 
 @triton.jit
-def _e4m3_to_bf16(codes):
+def _e4m3_operand(codes):
+    """e4m3 codes as a dot operand: fp8 on sm_89+ (an e4m3 MMA on sm_89 / sm_120, Triton converts to f16 on sm_90 / sm_100), decoded to bf16 below; the products are exact either way."""
     if e4m3_native_cx():
-        return codes.to(tl.float8e4nv, bitcast=True).to(tl.bfloat16)
+        return codes.to(tl.float8e4nv, bitcast=True)
     else:
         return e4m3_u8_to_f32(codes).to(tl.bfloat16)
 
@@ -116,8 +117,7 @@ def _qsa_mqa_paged_kernel(
         other=0,
     )
     if FP8:
-        # e4m3 products are exact in fp32, so the bf16 dot gives the fp8 x fp8 scores on every GPU
-        query = _e4m3_to_bf16(query)
+        query = _e4m3_operand(query)
     column_offsets = tl.arange(0, BLOCK_N)
     for chunk in range(tl.program_id(1), tl.cdiv(num_tiles, TILES_PER_PROG), tl.num_programs(1)):
         tile_start = chunk * TILES_PER_PROG
@@ -147,7 +147,7 @@ def _qsa_mqa_paged_kernel(
                 eviction_policy="evict_first",
             )
             if FP8:
-                keys = _e4m3_to_bf16(keys)
+                keys = _e4m3_operand(keys)
             scores = tl.dot(keys, query, out_dtype=tl.float32)
             scores = tl.where(n_valid[None, :], tl.maximum(scores, 0.0), 0.0)
             score = tl.sum(tl.reshape(scores, (BLOCK_N, ROW_SLOTS, HEADS_P)), axis=2) / score_divisor
@@ -193,7 +193,9 @@ def qsa_mqa_paged(
     if not q.shape[0] or not columns:
         return logits, visible_blocks
     BLOCK_N = 64
-    BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
+    fp8 = k_cache.dtype == torch.uint8
+    # Triton's fp8 dot takes K >= 32, its bf16 dot K >= 16
+    BLOCK_D = max(32 if fp8 else 16, triton.next_power_of_2(q.shape[2]))
     heads_p = triton.next_power_of_2(q.shape[1])
     row_slots = max(triton.next_power_of_2(rows_per_request), triton.cdiv(16, heads_p))
     groups = q.shape[0] // rows_per_request
@@ -238,7 +240,8 @@ def qsa_mqa_paged(
         ROW_SLOTS=row_slots,
         HEADS_P=heads_p,
         COMPRESS_RATIO=compress_ratio,
-        FP8=k_cache.dtype == torch.uint8,
+        FP8=fp8,
+        # with more warps Hopper takes wgmma, whose fp8 accumulation is not exact
         num_warps=2,
     )
     return logits, visible_blocks
