@@ -238,7 +238,7 @@ def parse_args(
         if "gemma4" in marker:
             return "gemma4"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
-            return "qwen3_coder"
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -688,6 +688,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
