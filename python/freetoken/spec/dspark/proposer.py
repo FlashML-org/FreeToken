@@ -194,11 +194,13 @@ class DSparkProposer(Proposer):
         self.pending_prefill = sink, spans
         return sink
 
-    def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor) -> None:
+    def store_context(self, features: torch.Tensor, positions: torch.Tensor, out_loc: torch.Tensor, pick: torch.Tensor, rows: torch.Tensor) -> None:
+        """Context K/V of the ``features`` rows, and the Markov context of the rows ``pick`` into ``f_rnn[rows]``."""
         kv = self.ctx.kv_cache
+        mixed = self.draft.mix(features, pick, self.f_rnn, rows)
         for i in range(self.draft_config.num_layers):
-            k, v = self.draft.context_kv(i, features, positions)
-            kv.store_kv(k.flatten(1), v.flatten(1).contiguous(), out_loc, self.kv_base + i)
+            k, v = self.draft.context_kv(i, mixed[i], positions)
+            kv.store_kv(k.flatten(1), v.flatten(1), out_loc, self.kv_base + i)
 
     def on_prefill(self, batch: Batch, next_tokens_gpu: torch.Tensor) -> None:
         """Context K/V of every chunk row, and each request's Markov context from its last row."""
@@ -209,17 +211,14 @@ class DSparkProposer(Proposer):
                 "and the final hidden: its forward does not export every tap to the feature sink"
             )
         n = sink.buffer.shape[0]
-        self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n])
         last = make_device_tensor(list(itertools.accumulate(m for _, m in spans)), torch.int64, self.device) - 1
         table = make_device_tensor([row for row, _ in spans], torch.int64, self.device)
-        self.f_rnn[table] = self.draft.f_rnn(sink.buffer[last])
+        self.store_context(sink.buffer, batch.positions[:n], batch.out_loc[:n], last, table)
 
     def advance_context(self, n: int, bs: int, positions: torch.Tensor, out_loc: torch.Tensor, emitted: torch.Tensor, rows: torch.Tensor) -> None:
         """The first ``n`` verify rows' context K/V, and each of the ``bs`` requests' Markov context from its last accepted row."""
-        features = self.aux_buf[:n]
-        self.store_context(features, positions[:n], out_loc[:n])
         pick = torch.arange(bs, device=self.device) * self.width + emitted[:bs]
-        self.f_rnn[rows[:bs]] = self.draft.f_rnn(features[pick])
+        self.store_context(self.aux_buf[:n], positions[:n], out_loc[:n], pick, rows[:bs])
 
     def post_verify(self, batch: Batch, out: torch.Tensor, emitted: torch.Tensor) -> None:
         """Context K/V of every verify row, and each request's Markov context from its last accepted row."""
@@ -251,18 +250,18 @@ class DSparkProposer(Proposer):
         full_indptr = torch.cat([rows.to(torch.int32) * width, p.new_zeros(1)])
         full_indices = table.view(-1)
         local_indptr, local_indices, n_local = window_context(table, rows, starts, c.window, kv.translate_loc_from_full_to_swa)
+        # every row of a block attends to the whole block
+        local_ends, full_ends = ((prefix + block).repeat_interleave(block) for prefix in (n_local, p))
 
         def attend(layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
             kv_layer = self.kv_base + layer
             local = layer in c.local_layers
-            prefix = n_local if local else p
             Hkv, D = c.num_kv_heads, c.head_dim
             return extend_paged_attention(
                 q, kv.k_cache(kv_layer).view(-1, Hkv, D), kv.v_cache(kv_layer).view(-1, Hkv, D),
                 qo_indptr, local_indptr if local else full_indptr, local_indices if local else full_indices,
-                prefix, block, D**-0.5, k_extend=k, v_extend=v,
-                # every row of a block attends to the whole block
-                block_ends=(prefix + block).repeat_interleave(block),
+                n_local if local else p, block, D**-0.5, k_extend=k, v_extend=v,
+                block_ends=local_ends if local else full_ends,
                 kv_format=kv.kv_format, k_scale=kv.k_scale(kv_layer), v_scale=kv.v_scale(kv_layer),
             )
 
@@ -274,7 +273,7 @@ class DSparkProposer(Proposer):
         hidden = self.draft.forward_block(anchor, positions, self.block_attention(rows, starts))
         hidden, f_rnn = hidden[:, 1 : self.width], self.f_rnn[rows]
         if not sample:
-            return self.draft.walk(hidden, anchor, f_rnn, self.softcap, lambda j, logits: logits.argmax(-1)), None, None
+            return self.draft.walk(hidden, anchor, f_rnn, self.softcap), None, None
         support, probs = [], []
         first = torch.zeros(anchor.shape[0], dtype=torch.int64, device=anchor.device)
 

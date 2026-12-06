@@ -69,7 +69,7 @@ def dense(p):
 
     def attend(layer, q, k, v):
         lo = max(0, p - c.window) if layer in c.local_layers else 0
-        kc, vc = draft.context_kv(layer, F[pos >= lo], pos[pos >= lo])
+        kc, vc = draft.context_kv(layer, draft.mix(F[pos >= lo])[layer], pos[pos >= lo])
         group = c.num_heads // c.num_kv_heads
         K = torch.cat([kc, k]).float().repeat_interleave(group, dim=1)
         V = torch.cat([vc, v]).float().repeat_interleave(group, dim=1)

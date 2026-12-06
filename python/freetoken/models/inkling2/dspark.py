@@ -15,6 +15,13 @@ from typing import Any
 
 import torch
 
+from freetoken.kernel.triton.dspark import (
+    markov_argmax,
+    markov_gate,
+    markov_logits,
+    mix_rmsnorm,
+    norm_rope_,
+)
 from freetoken.layers import (
     LinearReplicated,
     OPList,
@@ -157,24 +164,21 @@ class Inkling2DSparkAttention(BaseOP):
         self.k_norm = RMSNorm(d, c.rms_norm_eps)
         self.k_norm_ctx = RMSNorm(d, c.rms_norm_eps)
 
-    def head_norm(self, norm: RMSNorm, x: torch.Tensor, heads: int) -> torch.Tensor:
-        return norm.forward(x.reshape(-1, self.head_dim)).view(-1, heads, self.head_dim)
-
-    def forward(self, h: torch.Tensor, positions: torch.Tensor, rope, attend) -> torch.Tensor:
+    def forward(self, h: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor, attend) -> torch.Tensor:
         """``attend(q, k, v)`` runs the attention of the block rows ``h`` at ``positions``."""
-        q_size, kv_size = self.q_size, self.kv_size
+        q_size, kv_size, d = self.q_size, self.kv_size, self.head_dim
         qkv = self.qkv_proj.forward(h)
-        q = self.head_norm(self.q_norm, qkv[:, :q_size], self.num_heads)
-        k = self.head_norm(self.k_norm, qkv[:, q_size : q_size + kv_size], self.num_kv_heads)
-        v = qkv[:, q_size + kv_size :].reshape(-1, self.num_kv_heads, self.head_dim)
-        o = attend(rope(q, positions), rope(k, positions), v.contiguous())
+        norm_rope_(qkv, positions, cos_sin, self.q_norm.weight, self.k_norm.weight, self.num_heads, self.num_kv_heads, self.q_norm.eps)
+        q = qkv[:, :q_size].view(-1, self.num_heads, d)
+        k = qkv[:, q_size : q_size + kv_size].view(-1, self.num_kv_heads, d)
+        o = attend(q, k, qkv[:, q_size + kv_size :].view(-1, self.num_kv_heads, d))
         return self.o_proj.forward(o.reshape(h.shape[0], q_size))
 
-    def context_kv(self, mixed: torch.Tensor, positions: torch.Tensor, rope) -> tuple[torch.Tensor, torch.Tensor]:
-        """The context K/V ``[n, kv_heads, d]`` of the mixed target features at ``positions``."""
+    def context_kv(self, mixed: torch.Tensor, positions: torch.Tensor, cos_sin: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The context K/V ``[n, kv_heads, d]`` of the mixed target features at ``positions``, two views of one buffer."""
         kv = self.kv_proj_ctx.forward(mixed)
-        k = self.head_norm(self.k_norm_ctx, kv[:, : self.kv_size], self.num_kv_heads)
-        return rope(k, positions), kv[:, self.kv_size :].reshape(-1, self.num_kv_heads, self.head_dim)
+        norm_rope_(kv, positions, cos_sin, None, self.k_norm_ctx.weight, 0, self.num_kv_heads, self.k_norm_ctx.eps)
+        return kv[:, : self.kv_size].view(-1, self.num_kv_heads, self.head_dim), kv[:, self.kv_size :].view(-1, self.num_kv_heads, self.head_dim)
 
 
 class Inkling2DSparkMLP(BaseOP):
@@ -198,9 +202,9 @@ class Inkling2DSparkLayer(BaseOP):
         self.self_attn = Inkling2DSparkAttention(c, prefix=f"{prefix}.self_attn")
         self.mlp = Inkling2DSparkMLP(c, prefix=f"{prefix}.mlp")
 
-    def forward(self, x: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor, rope, attend) -> tuple[torch.Tensor, torch.Tensor]:
+    def forward(self, x: torch.Tensor, residual: torch.Tensor | None, positions: torch.Tensor, cos_sin: torch.Tensor, attend) -> tuple[torch.Tensor, torch.Tensor]:
         h, residual = self.input_layernorm.forward(x, residual)
-        h, residual = self.post_attention_layernorm.forward(self.self_attn.forward(h, positions, rope, attend), residual)
+        h, residual = self.post_attention_layernorm.forward(self.self_attn.forward(h, positions, cos_sin, attend), residual)
         return self.mlp.forward(h), residual
 
 
@@ -231,24 +235,22 @@ class Inkling2DSparkMarkovHead(BaseOP):
             self._fold_weight[lo : lo + 8192] = rows @ proj
             self._fold_bias[lo : lo + 8192] = rows @ b
 
-
     def context(self, hidden: torch.Tensor, f_rnn: torch.Tensor) -> torch.Tensor:
         """fp32 ``rnn_proj`` bias plus its ``[hidden, f_rnn]`` term, ``[bs, steps, 3r]``."""
         inputs = torch.cat([hidden, f_rnn[:, None].expand_as(hidden)], dim=-1)
         return (inputs.float() @ self._rnn_context.T) + self._rnn_bias
 
-    def step(self, state: torch.Tensor, prev: torch.Tensor, context: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The new state and the bf16 vocab bias after the previous token ``prev``."""
-        r, dtype = self.rank, state.dtype
-        inputs = torch.cat([state, self.markov_w1[prev.long()]], dim=-1)
-        raw = (context + inputs.float() @ self._rnn_step.T).to(dtype).float()
-        # each op rounds to bf16 like the reference's bf16 torch ops
-        rnd = lambda t: t.to(dtype).float()  # noqa: E731
-        gate, cand, out = raw[:, :r], raw[:, r : 2 * r], raw[:, 2 * r :]
-        gate, cand = rnd(torch.sigmoid(gate)), rnd(torch.tanh(cand))
-        new_state = (rnd(gate * state.float()) + rnd(rnd(1.0 - gate) * cand)).to(dtype)
-        latent = torch.tanh(out).to(dtype)
-        return new_state, torch.addmm(self._fold_bias, latent, self._fold_weight.T)
+    def start(self, anchor: torch.Tensor) -> torch.Tensor:
+        """The first step's fp32 ``[state, emb(anchor)]``: a zero state."""
+        w1 = self.markov_w1
+        inputs = torch.zeros(anchor.shape[0], 2 * self.rank, dtype=torch.float32, device=w1.device)
+        inputs[:, self.rank :] = w1[anchor.long()]
+        return inputs
+
+    def step(self, inputs: torch.Tensor, context: torch.Tensor) -> torch.Tensor:
+        """The latent after the previous token; ``inputs`` holds the state, which the new one replaces in place, and that token's embedding."""
+        # each op of the gate rounds to bf16 like the reference's bf16 torch ops
+        return markov_gate(inputs @ self._rnn_step.T, context, inputs[:, : self.rank], self.markov_w1.dtype)
 
 
 class Inkling2DSparkDraft(BaseOP):
@@ -305,6 +307,8 @@ class Inkling2DSparkDraft(BaseOP):
         self._lm_head = target_model.lm_head
         # row i mixes the taps for layer i, the last row for the Markov head; rounded like the reference's buffer
         self._fuse_alpha = torch.softmax(self.fuse_weight.float(), dim=-1).to(self.fuse_weight.dtype)
+        # the RMSNorm weight of each fuse_alpha row's mix
+        self._mix_norm_weight = torch.stack([layer.dflare_norm.weight for layer in self.layers.op_list] + [self.markov_head.dflare_norm.weight])
         self.markov_head.build_tables(target_model.lm_head.weight)
 
     @property
@@ -323,31 +327,20 @@ class Inkling2DSparkDraft(BaseOP):
         freqs = torch.arange(max_position, dtype=torch.float, device=self.device)[:, None] * inv_freq[None, :]
         self._cos_sin = torch.cat((freqs.cos(), freqs.sin()), dim=-1)
 
-    def rope(self, x: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """NeoX rotary of ``x [n, heads, d]`` in fp32."""
-        half = x.shape[-1] // 2
-        cs = self._cos_sin[positions.long()]
-        cos, sin = cs[:, None, :half], cs[:, None, half:]
-        x1, x2 = x[..., :half].float(), x[..., half:].float()
-        return torch.cat((x1 * cos - x2 * sin, x2 * cos + x1 * sin), dim=-1).to(x.dtype)
-
     # ---------------------------------------------------------------- target features
 
-    def mix(self, features: torch.Tensor, row: int, norm: RMSNorm) -> torch.Tensor:
-        """RMSNorm of the ``fuse_alpha[row]``-weighted sum of the taps in ``features [n, taps*H]``, in fp32."""
+    def mix(self, features: torch.Tensor, pick: torch.Tensor | None = None, f_rnn: torch.Tensor | None = None,
+            rows: torch.Tensor | None = None) -> torch.Tensor:
+        """Each layer's RMSNorm of its ``fuse_alpha``-weighted sum of the taps in ``features [n, taps*H]``, ``[layers, n, H]``.
+
+        With ``pick``, also the Markov head's context of the rows ``features[pick]`` (the tokens before the anchors) into ``f_rnn[rows]``.
+        """
         c = self.config
-        taps = features.view(features.shape[0], c.num_taps, c.hidden_size).float()
-        mixed = (taps * self._fuse_alpha[row].float()[None, :, None]).sum(1)
-        return (mixed * torch.rsqrt(mixed.pow(2).mean(-1, keepdim=True) + c.rms_norm_eps) * norm.weight.float()).to(self.dtype)
+        return mix_rmsnorm(features, self._fuse_alpha, self._mix_norm_weight, c.rms_norm_eps, c.num_layers, pick, f_rnn, rows)
 
-    def context_kv(self, layer: int, features: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """Layer ``layer``'s context K/V ``[n, kv_heads, d]`` of the target features at ``positions``."""
-        op = self.layers.op_list[layer]
-        return op.self_attn.context_kv(self.mix(features, layer, op.dflare_norm), positions, self.rope)
-
-    def f_rnn(self, features: torch.Tensor) -> torch.Tensor:
-        """The Markov head's context from the features of the token before the anchor."""
-        return self.mix(features, -1, self.markov_head.dflare_norm)
+    def context_kv(self, layer: int, mixed: torch.Tensor, positions: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Layer ``layer``'s context K/V ``[n, kv_heads, d]`` from its mix of the target features at ``positions``."""
+        return self.layers.op_list[layer].self_attn.context_kv(mixed, positions, self._cos_sin)
 
     # ---------------------------------------------------------------- block forward
 
@@ -365,27 +358,31 @@ class Inkling2DSparkDraft(BaseOP):
         x = x.view(bs * block, -1)
         residual = None
         for layer in self.layers.op_list:
-            x, residual = layer.forward(x, residual, positions, self.rope, lambda q, k, v, i=layer.index: attend(i, q, k, v))
+            x, residual = layer.forward(x, residual, positions, self._cos_sin, lambda q, k, v, i=layer.index: attend(i, q, k, v))
         out, _ = self.norm.forward(x, residual)
         return out.view(bs, block, -1)
 
     # ---------------------------------------------------------------- Markov head
 
     def walk(self, hidden: torch.Tensor, anchor: torch.Tensor, f_rnn: torch.Tensor, softcap: float,
-             pick: Callable[[int, torch.Tensor], torch.Tensor]) -> torch.Tensor:
-        """Tokens ``[bs, steps]`` from the mask rows' ``hidden [bs, steps, H]``; ``pick(j, logits)`` chooses step j's token."""
+             pick: Callable[[int, torch.Tensor], torch.Tensor] | None = None) -> torch.Tensor:
+        """Tokens ``[bs, steps]`` from the mask rows' ``hidden [bs, steps, H]``; ``pick(j, logits)`` chooses step j's token, the argmax without it."""
         head = self.markov_head
         bs, steps, H = hidden.shape
+        r, w1 = head.rank, head.markov_w1
         base = self._lm_head.logits(hidden.reshape(bs * steps, H)).view(bs, steps, -1)
         context = head.context(hidden, f_rnn)
-        state = hidden.new_zeros(bs, head.rank)
-        prev, tokens = anchor, []
+        inputs = head.start(anchor)
+        tokens = torch.empty(bs, steps, dtype=torch.int64, device=hidden.device)
         for j in range(steps):
-            state, bias = head.step(state, prev, context[:, j])
-            x = (base[:, j].float() + bias.float()).to(self.dtype).float()
-            prev = pick(j, (torch.tanh(x / softcap) * softcap).to(self.dtype))
-            tokens.append(prev)
-        return torch.stack(tokens, dim=1)
+            latent = head.step(inputs, context[:, j])
+            if pick is None:
+                markov_argmax(base[:, j], latent, head._fold_weight, head._fold_bias, softcap, tokens[:, j], w1, inputs)
+                continue
+            logits = markov_logits(base[:, j], torch.addmm(head._fold_bias, latent, head._fold_weight.T), softcap)
+            tokens[:, j] = prev = pick(j, logits)
+            inputs[:, r:] = w1[prev]
+        return tokens
 
 
 __all__ = ["Inkling2DSparkConfig", "Inkling2DSparkDraft", "mtp_file", "parse_dspark_config"]
