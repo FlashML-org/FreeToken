@@ -91,6 +91,8 @@ def with_draft_kv_layers(model_config, draft: Inkling2DSparkConfig):
 def window_context(table: torch.Tensor, rows: torch.Tensor, starts: torch.Tensor, window: int, to_window_slot) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     """``(indptr, slots, lengths)``: the window slots of positions ``[max(0, p - window), p)`` of each request, ``lengths[i]`` of them from ``slots[indptr[i]]``.
 
+    ``indptr`` is not a CSR offset list: ``indptr[i + 1] - indptr[i]`` can run past ``lengths[i]``, so readers bound each request by its lengths or positions.
+
     Every request gets ``window`` entries whatever its ``p``, so the shapes stay fixed for a captured graph.
     """
     bs, dev = rows.shape[0], rows.device
