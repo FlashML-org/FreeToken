@@ -141,6 +141,7 @@ REASONING_FAMILIES = {
     "dsv4": ("deepseekv32", "deepseekv32", "", "</think>"),
     "dsv4.1": ("deepseekv41", "deepseekv32", "", "</think>"),
     "qwen3.5": ("qwen3_coder", "qwen3", "", "</think>"),
+    "qwen4": ("qwen4", "qwen4", "<think>", "</think>"),
     "qwen": ("qwen25", "qwen3", "", "</think>"),
     "glm4.7": ("glm47", "glm", "", "</think>"),
     "minimax-m2": ("minimax", "minimax", "", "</think>"),

@@ -435,6 +435,26 @@ class Qwen3ReasoningParser(ThinkReasoningParser):
         )
 
 
+class Qwen4ReasoningParser(ThinkReasoningParser):
+    """Qwen4 reasoning: the generation prompt opens ``<think>`` (thinking on) and
+    only ``</think>`` closes it.
+
+    Unlike Qwen3 there is no recovery for an omitted ``</think>`` before tool
+    markup: without the closing tag the block stays reasoning text and no tool
+    call fires, matching the checkpoint's strict think-block protocol. Thinking
+    off (``enable_thinking`` false or effort ``off``/``none``) pre-closes the
+    block in the prompt, so the whole answer is content -- construct with
+    ``force_reasoning=False`` then (see ``generation._make_reasoning_parser``).
+    """
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token=None,
+        )
+
+
 def _drop_newline(text: str, *, lead: bool) -> str:
     if lead:
         return text[1:] if text.startswith("\n") else text
@@ -1118,6 +1138,7 @@ class ReasoningParser:
         "deepseekv32": DeepSeekV32ReasoningParser,
         "gpt_oss": GptOssHarmonyReasoningParser,
         "qwen3": Qwen3ReasoningParser,
+        "qwen4": Qwen4ReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,

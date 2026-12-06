@@ -205,6 +205,14 @@ class TokenizeManager:
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs.get("reasoning_effort")
+        # "none" is the cross-ecosystem spelling of thinking-off, and "off" is
+        # its explicit gear name; a checkpoint with an explicit off gear (probed,
+        # e.g. Qwen4) renders both as "off". Anything else keeps dropping them
+        # to the template default via quantize below.
+        if isinstance(raw, str) and raw.strip().lower() in ("off", "none") and self.effort_profile().off_supported:
+            sanitized = dict(chat_template_kwargs)
+            sanitized["reasoning_effort"] = "off"
+            return sanitized
         mapped = quantize_effort(raw, self.effort_profile())
         if mapped == raw:
             return chat_template_kwargs
