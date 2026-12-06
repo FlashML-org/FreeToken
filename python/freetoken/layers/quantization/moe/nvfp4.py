@@ -128,7 +128,7 @@ class EmulationNvfp4MoEKernel(TritonNvfp4MoEKernel):
             if rows.numel():
                 out_routes[rows] = (act[rows].float() @ dn[ui].float().t()).to(dt)
         if not layer.apply_router_weight_on_input:
-            out_routes = out_routes * weights.unsqueeze(1)
+            out_routes = (out_routes * weights.unsqueeze(1)).to(dt)
         return out_routes.view(m, topk, hidden_size).sum(1).view(x.shape[:-1] + (hidden_size,))
 
 

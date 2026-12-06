@@ -634,6 +634,7 @@ def test_emulation_prefill_matches_dequant_reference():
     view = ExpertView(dict(zip(cache.bank_schema, views)), n=E)
     out = layer.quant_method.apply(hidden, topk_weights, topk_ids, view, layer=layer, is_prefill=True)
     _assert_close(out, ref)
+    assert out.dtype == hidden.dtype, "the kernel must preserve the input dtype (a fp32 leak poisons the residual stream)"
 
 
 @cuda
@@ -658,6 +659,7 @@ def test_emulation_decode_matches_dequant_reference_after_prefill_stomp():
         view = ExpertView(dict(zip(cache.bank_schema, cache.pool_bank_views(layer_id))))
         out = layer.quant_method.apply(hidden, topk_weights, ids, view, layer=layer, is_prefill=False)
         _assert_close(out, ref)
+        assert out.dtype == hidden.dtype, "the kernel must preserve the input dtype (a fp32 leak poisons the residual stream)"
 
     decode(0, [3, 5])
     cache.materialize_layer(1)  # full-layer prefill overwrites every slot (S == E)
