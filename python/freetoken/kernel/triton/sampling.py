@@ -31,6 +31,7 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.backend import is_rocm
 from freetoken.kernel.triton.autotune_cache import autotune_cache_kwargs
 
 logger = logging.getLogger(__name__)
@@ -65,6 +66,12 @@ _SM_CFGS = [
     for w in (4, 8)
     for s in (1, 2)
 ]
+
+_IS_ROCM = is_rocm()
+# HIP limits gridDim.x * blockDim.x to less than 2**32. Bound every autotune
+# configuration using the maximum AMD wavefront size.
+_HIP_SOFTMAX_MAX_PROGRAMS = ((1 << 32) - 1) // (64 * max(cfg.num_warps for cfg in _SM_CFGS))
+_SOFTMAX_MAX_ROW_OFFSET = (1 << 31) - 1
 
 
 @triton.autotune(configs=_SM_CFGS, key=["CHUNK"], **autotune_cache_kwargs)
@@ -149,6 +156,25 @@ def softmax(logits, temperature=None, enable_pdl=None):
         temp_arr, has_temp, temp_scalar = None, False, float(temperature)
     pm = torch.empty(B * G, device=logits.device, dtype=torch.float32)
     pl = torch.empty(B * G, device=logits.device, dtype=torch.float32)
+    if _IS_ROCM and B * G > _HIP_SOFTMAX_MAX_PROGRAMS:
+        stride = logits.stride(0)
+        # Both kernels compute the local row offset with int32 arithmetic.
+        max_indexable_rows = _SOFTMAX_MAX_ROW_OFFSET // max(1, stride) + 1
+        max_rows = min(_HIP_SOFTMAX_MAX_PROGRAMS // G, max_indexable_rows)
+        num_launches = triton.cdiv(B, max_rows)
+        rows_per_launch = triton.cdiv(B, num_launches)
+        groups_pow2 = _next_pow2(G)
+        for start in range(0, B, rows_per_launch):
+            end = min(start + rows_per_launch, B)
+            rows = slice(start, end)
+            groups = slice(start * G, end * G)
+            logits_part, pm_part, pl_part = logits[rows], pm[groups], pl[groups]
+            temp_part = temp_arr[rows] if has_temp else None
+            grid = ((end - start) * G,)
+            _sm_partial[grid](logits_part, pm_part, pl_part, temp_part, temp_scalar, has_temp, V, G, CHUNK, stride)
+            _sm_finalize[grid](logits_part, probs[rows], pm_part, pl_part, temp_part, temp_scalar, has_temp,
+                               V, G, CHUNK, stride, groups_pow2)
+        return probs
     grid = (B * G,)
     _sm_partial[grid](logits, pm, pl, temp_arr, temp_scalar, has_temp, V, G, CHUNK, logits.stride(0))
     _sm_finalize[grid](logits, probs, pm, pl, temp_arr, temp_scalar, has_temp, V, G, CHUNK,

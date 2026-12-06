@@ -47,6 +47,7 @@ from .sample import BatchSamplingArgs, Sampler
 from .spec_protocol import SpecRuntime
 from freetoken.kvcache import create_kv_pool, resolve_pool_class
 from freetoken.kvcache.format import FP8_DS_MLA, NONE, NVFP4_DS_MLA, KVFormat
+from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.kvcache.base import CacheRebuildRejected
 from freetoken.kvcache.cache_status import _supports_swa_ratio
 from freetoken.kvcache.linear_state_pool import (
@@ -254,10 +255,17 @@ def _adjust_spec_config(config, override, windowed_kv: bool) -> None:
 
 
 def _validate_kv_format(config, model_config) -> None:
+    pool_cls = resolve_pool_class(model_config)
+    indexer_kv_dtype = getattr(config, "indexer_kv_dtype", "auto")
+    if indexer_kv_dtype not in ("auto", "bfloat16", "fp8"):
+        raise ValueError(f"--indexer-kv-dtype must be auto, bfloat16 or fp8, got {indexer_kv_dtype!r}")
+    if indexer_kv_dtype == "bfloat16" and config.dtype != torch.bfloat16:
+        raise ValueError(f"--indexer-kv-dtype bfloat16 needs --dtype bfloat16, got {config.dtype}")
+    if indexer_kv_dtype != "auto" and pool_cls is not QSAKVCache:
+        raise ValueError(f"--indexer-kv-dtype applies to QSA attention models; {model_config.model_type} has none")
     kv_format = getattr(config, "kv_format", NONE)
     if not kv_format.quantized:
         return
-    pool_cls = resolve_pool_class(model_config)
     if kv_format.name not in pool_cls.kv_formats:
         raise ValueError(f"--kv-cache-dtype {kv_format.name}: {pool_cls.__name__} only stores {sorted(pool_cls.kv_formats)}")
     if config.dtype != torch.bfloat16:
@@ -657,6 +665,7 @@ class Engine:
                 device=self.device,
                 tp_size=config.tp_info.size,
                 slot_states=config.slot_states,
+                ssm_dtype=config.ssm_state_dtype,
             )
             self.ctx.linear_state_pool = self.linear_state_pool
         else:
@@ -2217,6 +2226,8 @@ def _adjust_config(config: EngineConfig):
     _validate_attention_backend_choice(config, override, required_attn_types)
     if getattr(config, "speculative_algorithm", None) is not None:
         _adjust_spec_config(config, override, is_dsv4 or is_dsv41 or has_swa_attention)
+        # a proposer may add its own KV layers to the target's config
+        model_config = config.model_config
 
     if config.moe_cache_rate is not None:
         total_experts = config.model_config.num_moe_layers * config.model_config.num_experts

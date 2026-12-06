@@ -14,6 +14,8 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.fp4_codec import e4m3_codes
+
 
 @triton.jit
 def _compress_qsa_groups_kernel(
@@ -122,6 +124,7 @@ def _index_norm_rope_kernel(
     BLOCK_R: tl.constexpr,
     BLOCK_D: tl.constexpr,
     HAS_DEST_ROWS: tl.constexpr,
+    OUT_FP8: tl.constexpr,
 ) -> None:
     rows = tl.program_id(0) * BLOCK_R + tl.arange(0, BLOCK_R)
     live = rows < num_rows
@@ -160,6 +163,9 @@ def _index_norm_rope_kernel(
         dest_row = tl.maximum(dest, 0).to(tl.int64)
     else:
         dest_row = rows.to(tl.int64)
+    if OUT_FP8:
+        # keep the bf16 rounding: the codes must equal an e4m3 cast of the bf16 rows
+        result = e4m3_codes(tl.clamp(result.to(tl.bfloat16).to(tl.float32), -448.0, 448.0))
     tl.store(
         out_ptr + dest_row[:, None] * stride_out_row + dims[None, :],
         result.to(out_ptr.dtype.element_ty),
@@ -291,6 +297,7 @@ def qsa_index_norm_rope(
         BLOCK_R=block_r,
         BLOCK_D=triton.next_power_of_2(head_dim),
         HAS_DEST_ROWS=dest_rows is not None,
+        OUT_FP8=out.dtype == torch.uint8,
         num_warps=4,
     )
     return out

@@ -20,6 +20,7 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
+from freetoken.kernel.triton.fp4_codec import fp4_nibble_to_f32
 from freetoken.kernel.triton.kv_rows import stage_tile
 from freetoken.kvcache.dsv4.row_format import FP8_E8M0_B64_ROPE
 
@@ -45,31 +46,6 @@ def _fp8_b64_values(base, mask, offs_d, D: tl.constexpr):
         x = e4m3_u8_to_f32(v)
     # 2^(s - 127) as fp32 bits: cheaper than exp2, and s = 0 (masked lanes) gives 0
     return x * (s.to(tl.uint32) << 23).to(tl.float32, bitcast=True)
-
-
-@triton.jit
-def fp4_nibble_to_f32(nib):
-    """e2m1 code (uint8, 0..15) -> fp32: bit 3 sign, bits 2-1 exponent, bit 0 mantissa;
-    codes 0/1 are the subnormals 0 and 0.5, the rest ``(1 + m/2) * 2^(e-1)``."""
-    c = (nib & 7).to(tl.int32)
-    neg = (nib & 8) != 0
-    sub = c.to(tl.float32) * 0.5
-    normal = (1.0 + 0.5 * (c & 1).to(tl.float32)) * tl.exp2(((c >> 1) - 1).to(tl.float32))
-    mag = tl.where(c < 2, sub, normal)
-    return tl.where(neg, -mag, mag)
-
-
-@triton.jit
-def fp4_f32_to_nibble(q):
-    """fp32 value already on the e2m1 grid ({0, .5, 1, 1.5, 2, 3, 4, 6}, signed) -> e2m1 code.
-    Thresholds sit between grid points, so a value a hair off the grid still maps to its point."""
-    a = tl.abs(q)
-    c = tl.where(
-        a < 1.75,
-        tl.where(a < 0.75, tl.where(a < 0.25, 0, 1), tl.where(a < 1.25, 2, 3)),
-        tl.where(a < 3.5, tl.where(a < 2.5, 4, 5), tl.where(a < 5.0, 6, 7)),
-    )
-    return (c + tl.where(q < 0, 8, 0)).to(tl.uint8)
 
 
 @triton.jit
@@ -134,8 +110,6 @@ __all__ = [
     "FMT_FP4_E4M3_B16",
     "FMT_FP4_E8M0_B32",
     "FMT_FP8_E8M0_B64_ROPE",
-    "fp4_nibble_to_f32",
-    "fp4_f32_to_nibble",
     "load_rows",
     "load_rope_split",
 ]

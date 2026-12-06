@@ -1,9 +1,6 @@
 """The modified and original QSA Triton kernels against pure-torch references.
 
-Only kernels FreeToken changed or wrote get unit tests: the compression kernel (re-addressed
-pending ring, its own torch check) and the block top-k (original radix select, checked against
-torch.topk and, through the expansion chain, against the vLLM reference semantics). score.py
-and attend.py are vendored from vLLM and are covered by the backend and e2e tests.
+Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the compression kernel (re-addressed pending ring, its own torch check), the index-write plan (against the torch plan it replaced) and the block top-k (original radix select, checked against torch.topk and the vLLM reference semantics). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
 ``_qsa_mqa_paged_reference`` / ``_qsa_relative_topk_reference`` / ``_expand_qsa_indices_reference``
 are transcribed from ``vllm/tests/test_qsa_reference.py`` (Apache-2.0).
 """
@@ -91,7 +88,7 @@ class _Case:
         self.__dict__.update(fields)
 
 
-def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads: int = 4):
+def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads: int = 4, index_dim: int = INDEX_DIM):
     """Synthetic paged geometry: shuffled pages, the last ``rows_per_req`` queries per request."""
     device = torch.device("cuda")
     torch.manual_seed(seed)
@@ -102,7 +99,7 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
         torch.randperm(total_pages, device=device).reshape(bs, pages_per_req).to(torch.int32)
     )
     q = torch.randn(
-        bs * rows_per_req, index_heads, INDEX_DIM, device=device, dtype=torch.bfloat16,
+        bs * rows_per_req, index_heads, index_dim, device=device, dtype=torch.bfloat16,
         generator=generator,
     )
     token_to_req = torch.repeat_interleave(
@@ -132,28 +129,49 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 
 @requires_cuda
 @pytest.mark.parametrize("length", [20000])
-@pytest.mark.parametrize("bs", [1])
+@pytest.mark.parametrize("bs", [1, 3])
 @pytest.mark.parametrize("torch_topk", [False, True])
-def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool):
+@pytest.mark.parametrize("programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"])
+# verify rows: scored one program per row, or one program per request
+@pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True), (8, True), (16, True)], ids=["per-row", "grouped-4", "grouped-3", "grouped-8", "grouped-16"])
+@pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-keys", "fp8-keys"])
+# 16 is below the fp8 dot's minimum K of 32
+@pytest.mark.parametrize("index_dim", [INDEX_DIM, 16])
+def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, index_fp8: bool, index_dim: int, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
+    from freetoken.kernel.triton.qsa import score
+
+    if programs_per_sm is not None:
+        # fewer programs than column chunks, so each program strides over several
+        monkeypatch.setattr(score, "DECODE_PROGRAMS_PER_SM", programs_per_sm)
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
-    case = _paged_case(length, bs, rows_per_req=4, seed=7 * length + bs)
+    case = _paged_case(length, bs, rows_per_req=rows_per_req, seed=7 * length + bs, index_dim=index_dim)
     cache = torch.randn(
-        case.total_pages, CMP_PAGE, 1, INDEX_DIM, device=case.device,
+        case.total_pages, CMP_PAGE, 1, index_dim, device=case.device,
         dtype=torch.bfloat16, generator=case.generator,
     )
+    q = case.q
+    if index_fp8:
+        # e4m3 codes as the backend stores them; the reference scores their exact bf16 values
+        q, cache = q.to(torch.float8_e4m3fn).view(torch.uint8), cache.to(torch.float8_e4m3fn).view(torch.uint8)
+    q_ref, cache_ref = (q.view(torch.float8_e4m3fn).to(torch.bfloat16), cache.view(torch.float8_e4m3fn).to(torch.bfloat16)) if index_fp8 else (q, cache)
     rows, columns = case.q.shape[0], case.pages_per_req * CMP_PAGE
-    logits = torch.empty(rows, columns, dtype=torch.float32, device=case.device)
+    # NaN, not empty: a freed block from an earlier case can hold the right scores for a column the kernel skipped
+    logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=case.device)
     visible = torch.empty(rows, dtype=torch.int32, device=case.device)
     qsa_mqa_paged(
-        case.q, cache, case.block_table, case.token_to_req, case.query_positions,
-        case.seq_lens, RATIO, logits, visible,
+        q, cache, case.block_table, case.token_to_req, case.query_positions,
+        case.seq_lens, RATIO, logits, visible, rows_per_request=rows_per_req if grouped else 1,
     )
+    expected_visible = torch.minimum((case.query_positions + 1) // RATIO, case.seq_lens.index_select(0, case.token_to_req.long()) // RATIO)
+    assert torch.equal(visible, expected_visible)
+    written = torch.arange(columns, device=case.device) < visible.unsqueeze(1)
+    assert not logits[written].isnan().any(), "the score kernel left visible columns unwritten"
     blocks = torch.empty(rows, BUDGET // RATIO, dtype=torch.int32, device=case.device)
     reference_logits = _qsa_mqa_paged_reference(
-        case.q, cache, case.block_table, case.token_to_req, visible
+        q_ref, cache_ref, case.block_table, case.token_to_req, visible
     )
     if torch_topk:
         fixture.backend._block_topk_kernel = None
@@ -230,6 +248,84 @@ def test_compression_reads_both_sources(ring_capacity: int):
             assert torch.equal(
                 ring[ring_slot, position % ring_capacity], key(request, position).to(device)
             )
+
+
+# --------------------------------------------------------------------------------------
+# Index-write plan (kernel/triton/qsa/plan.py)
+# --------------------------------------------------------------------------------------
+
+
+def _plan_reference(out_loc, positions, token_to_req, ring_slots, cu_seqlens, ring_capacity, scratch_base, rope_positions, slot_positions, cos_sin, section_table):
+    """The torch plan the kernels replaced: slab rows, ring rows and, with mrope, the q / k rope rows."""
+    from freetoken.layers.rotary import mrope_cos_sin_rows
+
+    out_loc, positions = out_loc.long(), positions.long()
+    rope = None
+    if rope_positions is not None:
+        if rope_positions.dim() == 1:
+            rope_positions = rope_positions.unsqueeze(0).expand(3, -1)
+        rope_positions = rope_positions.to(torch.int32)
+        slot_positions.index_copy_(0, out_loc, rope_positions.t().contiguous())
+        first = slot_positions.index_select(0, out_loc - out_loc % RATIO).t()
+        rope = mrope_cos_sin_rows(cos_sin, rope_positions, section_table), mrope_cos_sin_rows(cos_sin, first, section_table)
+    rows = torch.arange(out_loc.numel(), device=out_loc.device)
+    req = token_to_req.long()
+    slots = ring_slots.long().index_select(0, req)
+    cmp_rows = torch.where(out_loc % RATIO == RATIO - 1, out_loc // RATIO, scratch_base + slots)
+    ends = cu_seqlens.long().index_select(0, req + 1)
+    ring_rows = torch.where(rows >= ends - ring_capacity, slots * ring_capacity + positions % ring_capacity, -1)
+    return cmp_rows.to(torch.int32), ring_rows.to(torch.int32), rope
+
+
+@requires_cuda
+@pytest.mark.parametrize(
+    "lens,starts",
+    [([1] * 16, [100 + 7 * i for i in range(16)]), ([4] * 16, [201 + 5 * i for i in range(16)]), ([300], [0]), ([1, 37, 4, 100], [513, 0, 62, 1000])],
+    ids=["decode", "verify", "prefill", "mixed"],
+)
+@pytest.mark.parametrize("rope", ["none", "1d", "3d"])
+def test_index_write_plan_matches_torch(lens, starts, rope):
+    """Verify and prefill rows often start their group inside the same batch, so k-rope reads slot positions this forward wrote."""
+    from freetoken.kernel.triton.qsa import qsa_plan_index_writes
+    from freetoken.layers.rotary import build_section_table
+
+    device = torch.device("cuda")
+    torch.manual_seed(0)
+    ring_capacity, scratch_base, slots, max_pos = 8, 5000, 64 * 1024, 9000
+    pages = torch.randperm(slots // PAGE_SIZE)
+    out_loc, positions, token_to_req = [], [], []
+    for request, (length, start) in enumerate(zip(lens, starts)):
+        p = torch.arange(start, start + length)
+        out_loc.append(pages[request * 32 : request * 32 + 32][p // PAGE_SIZE] * PAGE_SIZE + p % PAGE_SIZE)
+        positions.append(p)
+        token_to_req.append(torch.full((length,), request))
+    out_loc = torch.cat(out_loc).to(device)
+    positions = torch.cat(positions).to(device, torch.int32)
+    token_to_req = torch.cat(token_to_req).to(device, torch.int32)
+    ring_slots = torch.randperm(32)[: len(lens)].to(device, torch.int32)
+    cu_seqlens = torch.tensor([0, *lens]).cumsum(0).to(device, torch.int32)
+    args = (out_loc, positions, token_to_req, ring_slots, cu_seqlens)
+    n = out_loc.numel()
+    mrope = {}
+    if rope != "none":
+        other_axes = torch.randint(0, max_pos, (2, n), dtype=torch.int32, device=device)
+        mrope = dict(
+            rope_positions=positions if rope == "1d" else torch.cat([positions[None], other_axes]),
+            cos_sin=torch.randn(max_pos, 64, device=device),
+            section_table=build_section_table((11, 11, 10), "interleaved").to(device),
+        )
+    slot_ref = torch.randint(0, max_pos, (slots, 3), dtype=torch.int32, device=device)
+    slot_new = slot_ref.clone()
+    cmp_ref, ring_ref, rope_ref = _plan_reference(*args, ring_capacity, scratch_base, mrope.get("rope_positions"), slot_ref, mrope.get("cos_sin"), mrope.get("section_table"))
+    cmp_rows, ring_rows, rope_rows, q_rope, k_rope = qsa_plan_index_writes(*args, RATIO, ring_capacity, scratch_base, slot_positions=slot_new if mrope else None, **mrope)
+
+    assert torch.equal(cmp_rows, cmp_ref) and torch.equal(ring_rows, ring_ref)
+    if mrope:
+        assert torch.equal(rope_rows, torch.arange(n, dtype=torch.int32, device=device))
+        assert torch.equal(q_rope, rope_ref[0]) and torch.equal(k_rope, rope_ref[1])
+        assert torch.equal(slot_new, slot_ref)
+    else:
+        assert rope_rows is None and q_rope is None and k_rope is None
 
 
 # --------------------------------------------------------------------------------------

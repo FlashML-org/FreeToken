@@ -90,11 +90,9 @@ def parse_gguf_config(model_path: str) -> DFlashDraftConfig:
 
     if int(g("attention.value_length")) != int(g("attention.key_length")):
         raise ValueError(f"{model_path}: DFlash drafts need attention.value_length == attention.key_length")
-    # llama.cpp defaults a missing causal flag to true, so absence must not serve a causal draft
+    # without the flag llama.cpp runs the draft non-causal, though the config it was converted from then meant causal
     if "dflash.attention.causal" not in md:
-        raise ValueError(f"{model_path}: GGUF metadata lacks dflash.attention.causal; only non-causal DFlash drafts are supported")
-    if md["dflash.attention.causal"]:
-        raise ValueError(f"{model_path}: only non-causal (dflash.attention.causal false) DFlash drafts are supported")
+        raise ValueError(f"{model_path}: GGUF metadata lacks dflash.attention.causal")
     if "dflash.attention.sliding_window_pattern" not in md:
         raise ValueError(f"{model_path}: GGUF metadata lacks dflash.attention.sliding_window_pattern")
     layer_types = ["sliding_attention" if bool(x) else "full_attention" for x in md["dflash.attention.sliding_window_pattern"]]
@@ -151,7 +149,7 @@ def parse_gguf_config(model_path: str) -> DFlashDraftConfig:
             dc[hf_key] = md[f"dflash.{gguf_key}"]
     hf = SimpleNamespace(
         architectures=["DFlash2DraftModel"],
-        is_causal=False,
+        is_causal=bool(md["dflash.attention.causal"]),
         layer_types=layer_types,
         sliding_window=int(g("attention.sliding_window")),
         hidden_size=int(g("embedding_length")),
@@ -167,7 +165,7 @@ def parse_gguf_config(model_path: str) -> DFlashDraftConfig:
         dflash_config=dc,
         num_target_layers=None,
     )
-    return parse_config(hf, allow_unknown_depth=True)
+    return parse_config(hf)
 
 
 def _expected(blocks: int) -> dict[str, str]:

@@ -52,7 +52,7 @@ CUDA kernels are JIT-compiled with `nvcc` on first use unless the prebuilt `free
 
 The ggml kernels under `python/freetoken/kernel/csrc/ggml/` are copied from llama.cpp and edited in place. See `docs/ggml-kernels.md` before changing or updating them.
 
-Performance changes come with A/B numbers against `main`.
+Performance changes come with A/B numbers against `main`, measured with [`ft bench serve`](docs/cli.md#ft-bench-serve).
 
 ## Tests
 

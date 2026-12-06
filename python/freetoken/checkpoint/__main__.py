@@ -15,6 +15,7 @@ import time
 import torch
 
 from freetoken.gpu_select import assign_gpu, bind_assigned_gpu, single_gpu_arg
+from freetoken.utils import float_dtype_name
 
 from .convert import convert_checkpoint
 
@@ -35,7 +36,7 @@ def main(argv: list[str] | None = None, prog: str = "freetoken.checkpoint") -> i
     p = argparse.ArgumentParser(prog=prog, description=__doc__)
     p.add_argument("--model", required=True, help="source HF safetensors checkpoint dir")
     p.add_argument("--out", required=True, help="output FTW checkpoint dir")
-    p.add_argument("--dtype", choices=sorted(_DTYPES), default="bfloat16")
+    p.add_argument("--dtype", type=float_dtype_name, choices=sorted(_DTYPES), default="bfloat16")
     p.add_argument("--moe-backend", default="offload",
                    help="kept for compatibility: MoE experts always go to banks, which every strategy reads")
     p.add_argument("--quant-backend", type=_parse_quant_backend, default=None,

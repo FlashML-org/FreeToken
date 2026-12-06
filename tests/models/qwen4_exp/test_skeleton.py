@@ -433,8 +433,10 @@ def test_shared_gate_kernels_match_torch(num_tokens, hidden, dtype):
 
 
 @requires_cuda
-def test_decoder_stack_prefill_and_decode(monkeypatch):
-    """Ragged bs=3 prefill then a bs=3 decode step through the whole model with dummy weights."""
+@pytest.mark.parametrize("model_type", ["qwen4_exp", "qwen4_moe"])
+def test_decoder_stack_prefill_and_decode(monkeypatch, model_type):
+    """Ragged bs=3 prefill then a bs=3 decode step through the whole model with dummy weights; the prefill's DFlash tap of layer 0 is layer 0's stream mean for Qwen3.8 and layer 1's attention mix (after its PLE) for Qwen4."""
+    from freetoken.env import ENV
     from freetoken.kvcache.linear_state_pool import LinearStatePool
     from freetoken.models.qwen4_exp import model as model_module
     from freetoken.models.qwen4_exp.attention import TorchDenseQSAReference
@@ -442,7 +444,10 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
     from freetoken.utils.torch_utils import torch_dtype
 
     torch.manual_seed(8)
-    config = _config()
+    monkeypatch.setattr(ENV.DFLASH_TAP_VIA_ATTN_MIX, "value", None)
+    hf = toy_hf_config()
+    hf.model_type = model_type
+    config = parse_config(hf)
     args = config.qwen4_args
     device, dtype = torch.device("cuda"), torch.bfloat16
     monkeypatch.setattr(model_module, "build_linear_mixer", _StubLinearMixer)
@@ -481,16 +486,35 @@ def test_decoder_stack_prefill_and_decode(monkeypatch):
         [sum(len(p) for p in prompts[: i + 1]) - 1 for i in range(len(prompts))], device=device
     )
     positions = torch.cat([torch.arange(len(p)) for p in prompts]).to(device)
+    seen, taps = {}, {}
+
+    def record(name, fn):
+        def wrapped(*args):
+            out = fn(*args)
+            seen.setdefault(name, out)
+            return out
+        return wrapped
+
+    layer0, layer1 = model.model.layers.op_list[:2]
+    monkeypatch.setattr(layer0, "forward", record("output", layer0.forward))
+    monkeypatch.setattr(layer1.attn_hyper_connection, "mix", record("mix", layer1.attn_hyper_connection.mix))
+    sink = SimpleNamespace(
+        wanted_layers=frozenset({0}), final_hidden=lambda x: None,
+        layer_output=lambda i, x, residual=None, num_streams=1: taps.setdefault(i, x.float().reshape(len(x), num_streams, -1).mean(1)),
+    )
     batch = SimpleNamespace(
         padded_reqs=reqs, reqs=reqs, size=len(reqs), is_prefill=True, is_decode=False,
         input_ids=torch.tensor(flat, dtype=torch.int64, device=device),
-        positions=positions, get_attn_positions=lambda: positions, mm_embeds=None, features=None,
+        positions=positions, get_attn_positions=lambda: positions, mm_embeds=None, features=sink,
         attn_metadata=SimpleNamespace(get_last_indices=lambda bs: last[:bs]),
     )
     with ctx.forward_batch(batch):
         logits = model.forward()
     assert logits.shape == (len(prompts), config.vocab_size)
     assert torch.isfinite(logits.float()).all()
+    hc = args.hc_count
+    want = seen["mix"][0].float() if model_type == "qwen4_moe" else seen["output"].float().view(len(flat), hc, -1).mean(1)
+    assert torch.equal(taps[0], want)
 
     for r, p in zip(reqs, prompts):
         r.cached_len = len(p)

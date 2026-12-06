@@ -23,29 +23,11 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.dsv4.fp8_linear import _log2_ceil, _round_fp4
-from freetoken.kernel.triton.e4m3_compat import e4m3_f32_to_u8, e4m3_native_cx, f32_to_e4m3, round_e4m3
+from freetoken.kernel.triton.dsv4.fp8_linear import _log2_ceil
+from freetoken.kernel.triton.fp4_codec import e4m3_codes, fp4_e4m3_scale, fp4_pack_pairs
 from freetoken.kvcache.dsv4.row_format import BF16, RowFormat
 
-from .row_format import ROPE_DIM, fp4_f32_to_nibble, load_rows
-
-
-@triton.jit
-def _e4m3_codes(q):
-    """fp32 (|q| <= 448) -> e4m3 bit pattern, RNE."""
-    if e4m3_native_cx():
-        return f32_to_e4m3(q).to(tl.uint8, bitcast=True)
-    else:
-        return e4m3_f32_to_u8(round_e4m3(q))
-
-
-@triton.jit
-def _e4m3_round(q):
-    """fp32 -> nearest e4m3 value, as fp32."""
-    if e4m3_native_cx():
-        return f32_to_e4m3(q).to(tl.float32)
-    else:
-        return round_e4m3(q)
+from .row_format import ROPE_DIM, load_rows
 
 
 @triton.jit
@@ -55,7 +37,7 @@ def _fp8_e8m0_groups(x):
     e = _log2_ceil(amax * (1.0 / 448.0))
     s = tl.exp2(e.to(tl.float32))
     q = tl.clamp(tl.math.div_rn(x, s[:, None]), -448.0, 448.0)
-    return _e4m3_codes(q), e
+    return e4m3_codes(q), e
 
 
 @triton.jit
@@ -108,25 +90,14 @@ def _pack_rows_kernel(
         xo = tl.reshape(tl.load(src + 2 * offs_h + 1).to(tl.float32), [NG, HALF])
         amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
         if FMT == 2:
-            amax = tl.maximum(amax, 6.0 * (2.0 ** -9))
-            if e4m3_native_cx():
-                s = amax * (1.0 / 6.0)
-            else:
-                # Round before the emulated magic-add; fusing it changes subnormal ties.
-                s = tl.math.div_rn(amax, 6.0)
-            s = _e4m3_round(s)
-            tl.store(dst + D // 2 + offs_g, _e4m3_codes(s))
+            s = fp4_e4m3_scale(amax)
+            tl.store(dst + D // 2 + offs_g, e4m3_codes(s))
         else:
             amax = tl.maximum(amax, 6.0 * (2.0 ** -126))
             e = _log2_ceil(amax * (1.0 / 6.0))
             s = tl.exp2(e.to(tl.float32))
             tl.store(dst + D // 2 + offs_g, (e + 127).to(tl.uint8))
-        # IEEE division: the reference's CUDA ``x / s`` is correctly rounded, and with an e4m3
-        # (non power-of-two) scale triton's default approximate div would land a hair off the
-        # e2m1 midpoints and flip their round-to-even
-        qe = fp4_f32_to_nibble(_round_fp4(tl.clamp(tl.math.div_rn(xe, s[:, None]), -6.0, 6.0)))
-        qo = fp4_f32_to_nibble(_round_fp4(tl.clamp(tl.math.div_rn(xo, s[:, None]), -6.0, 6.0)))
-        tl.store(dst + offs_h, tl.reshape(qe | (qo << 4), [D // 2]))
+        tl.store(dst + offs_h, tl.reshape(fp4_pack_pairs(xe, xo, s), [D // 2]))
 
 
 @triton.jit

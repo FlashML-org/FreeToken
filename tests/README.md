@@ -66,10 +66,11 @@ checkpoint is set:
 | `FREETOKEN_INLINE_GLM_MODEL` | `tokenizer/test_tokenize.py` - local GLM-5.3 tokenizer/template; inline-system preserve policy, prefix stability and reasoning retention (no weights loaded) |
 | `FREETOKEN_INLINE_QWEN_MODEL` | `tokenizer/test_tokenize.py` - local Qwen3.6 tokenizer/template; inline-system fold policy, prefix stability and reasoning retention (no weights loaded) |
 | `FREETOKEN_MUSE_MODEL`     | `models/test_muse_glimmer_vision.py`, `tokenizer/test_mm_tokenize.py`, `tokenizer/test_tokenize.py` - local Muse-Glimmer-30B checkpoint (vision tests; tokenizer-only inline-system regressions) |
+| `FREETOKEN_QWEN4_GGUF`     | `models/qwen4_exp/test_weight.py` — local Qwen4-35B-A3B `qwen4exp` GGUF; with `FREETOKEN_QWEN4_MODEL` (a Qwen4-35B-A3B folder holding `tokenizer-compat/`), the GGUF tokenizer must give that `tokenizer.json`'s ids |
 | `FREETOKEN_MINIMAX_M3_MODEL` | `tokenizer/test_mm_tokenize.py` — local MiniMax-M3 checkpoint (start/end expansion, token budget) |
 | `FREETOKEN_TEST_MOE_CACHE_SIZE` | `e2e/test_aime.py` — >0 switches to the offload MoE backend with this cache size |
 | `FREETOKEN_TEST_MEM_RATIO` | `e2e/test_aime.py` — offload-mode memory_ratio (default `0.9`) |
-| `FREETOKEN_TEST_SPEC_ALGORITHM` | `e2e/test_aime.py` — speculative decoding method (`mtp`, `dflash`); prints the accept len of each sample (tokens committed per verify step, the bonus token included) |
+| `FREETOKEN_TEST_SPEC_ALGORITHM` | `e2e/test_aime.py` — speculative decoding method (`mtp`, `dflash`, `dspark`); prints the accept len of each sample (tokens committed per verify step, the bonus token included) |
 | `FREETOKEN_TEST_SPEC_DRAFT_PATH` | `e2e/test_aime.py` — the draft checkpoint (`--speculative-draft-model-path`) |
 | `FREETOKEN_TEST_SPEC_NUM_STEPS` | `e2e/test_aime.py` — draft tokens per step (default `0`, the method's own) |
 | `FREETOKEN_TEST_SPEC_MIN_ACCEPT` | `e2e/test_aime.py` — accept len every sample must reach (default `0`, no floor) |
@@ -77,7 +78,7 @@ checkpoint is set:
 | `FREETOKEN_REBUILD_TEST_MODEL` | `e2e/test_cache_rebuild.py` — local checkpoint directory or GGUF file; boots a real server (falls back to `FREETOKEN_TEST_MODEL`) |
 | `FREETOKEN_REBUILD_EXTRA_ARGS` | `e2e/test_cache_rebuild.py` — extra server flags, e.g. `--moe-strategy hybrid --moe-cache-size 1024 --max-running-requests 1` for offloaded MoE |
 | `FREETOKEN_RIPPLE_MODEL`, `FREETOKEN_RIPPLE_GGUF` | `models/ricursive/test_ricursive.py` — local Ripple-65B checkpoint and a GGUF of it (tokenizer, template and config parity; the parsers' round trip through the template needs only the checkpoint) |
-| `FREETOKEN_INKLING2_MODEL` | `models/inkling2/test_prefix_cache.py` — local Inkling-2-Mini checkpoint; prefix-cache continuation against a cold prefill (needs a GPU with at least 32 GiB) |
+| `FREETOKEN_INKLING2_MODEL` | `models/inkling2/test_prefix_cache.py`, `models/inkling2/test_dspark.py` — local Inkling-2-Mini checkpoint; prefix-cache continuation against a cold prefill, and the DSpark draft's paged attention and prefix reuse (needs a GPU with at least 32 GiB) |
 | `FREETOKEN_GEMMA4_GGUF_GLOB` | `models/test_gemma4_gguf_rope.py` — glob matching a local gemma-4 GGUF file |
 | `FREETOKEN_TEST_MODELS_ROOT` | `models/test_quant_config.py` — directory whose checkpoints the stored-tensor scheme scan checks (default `/mnt/nvme/models`) |
 | `FREETOKEN_DSV4_VL_MODEL` | `tokenizer/test_mm_tokenize.py` - local DeepSeek-V4 vision checkpoint |

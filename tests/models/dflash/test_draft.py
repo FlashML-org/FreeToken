@@ -152,7 +152,7 @@ def _quantized_weights(directory, w: dict[str, torch.Tensor], *, fc_q8: bool = F
     return out
 
 
-def _load_draft(tmp_path, w: dict[str, torch.Tensor], dtype=torch.bfloat16, source="safetensors"):
+def _load_draft(tmp_path, w: dict[str, torch.Tensor], dtype=torch.bfloat16, source="safetensors", causal=False):
     from freetoken.distributed import set_tp_info, try_get_tp_info
     from freetoken.layers import ParallelLMHead, VocabParallelEmbedding
     from freetoken.layers.quantization import finalize_quant
@@ -172,7 +172,7 @@ def _load_draft(tmp_path, w: dict[str, torch.Tensor], dtype=torch.bfloat16, sour
         assert config.num_target_layers is None and config.vocab_size == VOCAB
     else:
         model_path = str(path)
-        config_json = {**CONFIG, "dflash_config": {**CONFIG["dflash_config"], "selector_rank": rank}}
+        config_json = {**CONFIG, "is_causal": causal, "dflash_config": {**CONFIG["dflash_config"], "selector_rank": rank}}
         (path / "config.json").write_text(json.dumps(config_json))
         save_file(plain, str(path / "model.safetensors"))
         config = parse_config(cached_load_hf_config(model_path))
@@ -223,7 +223,7 @@ class _Reference:
         prev = F.pad(blocks[:-1], (0, 0, 0, 0, 1, 0))
         return (c[:, 0] * blocks + c[:, 1] * prev).flatten(-2), coef
 
-    def block(self, bonus, start, ctx, block):
+    def block(self, bonus, start, ctx, block, causal):
         """Final hidden ``[block, H]`` of ``[bonus, mask x (block-1)]`` at ``start``, over the context rows ``ctx`` at positions ``0 .. len(ctx)-1``."""
         w = self.w
         x = torch.cat([w["target.embed"][bonus][None], w["target.embed"][MASK][None].expand(block - 1, -1)])
@@ -243,6 +243,8 @@ class _Reference:
             key_pos = torch.cat([hist, pos])
             # a query at start+j sees the window of positions > start+j-WINDOW and the whole block
             keep = (key_pos[None, :] >= (pos - WINDOW + 1)[:, None]) | (key_pos >= start)[None, :]
+            if causal:
+                keep &= key_pos[None, :] <= pos[:, None]
             scores = torch.einsum("jhd,nhd->jhn", q, k) * HEAD_DIM**-0.5
             probs = torch.softmax(scores.masked_fill(~keep[:, None, :], float("-inf")), dim=-1)
             o = torch.einsum("jhn,nhd->jhd", probs, v).reshape(block, -1) @ w[f"{p}.self_attn.o_proj.weight"].T
@@ -300,18 +302,19 @@ def test_gguf_rope_dimension_sections(tmp_path, sections, accepted):
             parse_gguf_config(model_path)
 
 
-@pytest.mark.parametrize("dtype, source, tol", [
-    (torch.float32, "safetensors", 2**-6),
-    (torch.bfloat16, "safetensors", 2**-2),
-    (torch.bfloat16, "gguf", 2**-2),
-    (torch.bfloat16, "gguf-q8", 2**-2),
+@pytest.mark.parametrize("dtype, source, tol, causal", [
+    (torch.float32, "safetensors", 2**-6, False),
+    (torch.bfloat16, "safetensors", 2**-2, False),
+    (torch.bfloat16, "gguf", 2**-2, False),
+    (torch.bfloat16, "gguf-q8", 2**-2, False),
+    (torch.float32, "safetensors", 2**-6, True),
 ])
 @pytest.mark.parametrize("block", [4, 8])
-def test_block_forward_matches_reference(tmp_path, block, dtype, source, tol):
+def test_block_forward_matches_reference(tmp_path, block, dtype, source, tol, causal):
     """Two requests in one block forward: one with a context shorter than the window (positions before 0 masked), one longer than the ring (wrapped slots). The fp32 safetensors draft pins the math (tf32 dots); every bf16 draft, the serving dtype, is held to bf16 noise. A ring rebuilt from only the window rows gives the same hidden, bitwise. The GGUF fixtures repeat the run from the real file's tensor names, so a wrong leaf, k/v order, gate/up order or conv-base orientation cannot hide behind the safetensors reader; the Q8_0 one reads its layer matrices through the ggml kernels against the file's own dequantized values."""
     w = _weights(Q8_RANK, Q8_SEED) if source == "gguf-q8" else _weights()
     ref_w = _quantized_weights(tmp_path / "oracle", w) if source == "gguf-q8" else w
-    draft, ref = _load_draft(tmp_path, w, dtype, source), _Reference(ref_w)
+    draft, ref = _load_draft(tmp_path, w, dtype, source, causal), _Reference(ref_w)
     dflash_ring = draft.make_dflash_ring(max_rows=3, block=block, ring_len=RING, max_position=4096, device=DEV)
     torch.manual_seed(1)
     lengths, rows = (5, 100), (2, 1)
@@ -336,7 +339,7 @@ def test_block_forward_matches_reference(tmp_path, block, dtype, source, tol):
 
     assert hidden.shape == (2 * block, H) and hidden.dtype == dtype
     for b in range(2):
-        want = ref.block(int(bonus[b]), lengths[b], contexts[b], block)
+        want = ref.block(int(bonus[b]), lengths[b], contexts[b], block, causal)
         torch.testing.assert_close(hidden[b * block : (b + 1) * block].float(), want, atol=tol, rtol=tol)
 
     # a restore from the window loses nothing, and the block reads nothing older

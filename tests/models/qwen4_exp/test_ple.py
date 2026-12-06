@@ -754,3 +754,49 @@ def test_decode_graph_replay_matches_eager():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(static_out, replayed)
+
+
+# --------------------------------------------------------------------------------------
+# hash constants of a llama.cpp GGUF (Qwen4-35B-A3B's header, ggml-org Q4_K_M)
+# --------------------------------------------------------------------------------------
+
+QWEN4_GGUF_KV = {
+    "block_count": 40, "context_length": 1048576, "embedding_length": 2048, "attention.head_count": 16,
+    "attention.head_count_kv": 2, "rope.dimension_sections": [11, 11, 10, 0], "rope.freq_base": 10000000.0,
+    "attention.layer_norm_rms_epsilon": 1e-6, "expert_count": 256, "expert_used_count": 8,
+    "attention.key_length": 256, "attention.value_length": 256, "expert_feed_forward_length": 512,
+    "expert_shared_feed_forward_length": 512, "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 16,
+    "ssm.time_step_rank": 32, "ssm.inner_size": 4096, "full_attention_interval": 4, "rope.dimension_count": 64,
+    "hyper_connection.count": 4, "hyper_connection.low_rank": 256, "attention.indexer.head_count": 4,
+    "attention.indexer.key_length": 128, "attention.indexer.top_k": 2048, "attention.compress_ratios": [0, 0, 0, 4] * 10,
+    "ple.layers": [1], "ple.ngram_size": 3, "ple.heads_per_ngram": 8, "ple.conv_kernel": 4, "ple.eos_token_id": 248044,
+    "ple.image_token_id": 248056, "embedding_length_per_layer_input": 128,
+    "ple.layer_multipliers": [23703573157769, 20109073645365, 8052911324071],
+    "ple.head_offsets": [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183,
+                         100001412, 110001659, 120001912, 130002173, 140002444, 150002747],
+    "ple.head_vocab_sizes": [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223,
+                             10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339],
+}
+
+
+def test_gguf_ngram_base_derives_the_files_own_hash_constants(monkeypatch):
+    """--use-dummy-weight derives the n-gram head sizes from the config's base (model.load_host_tables); from a Qwen4 GGUF
+    they must come out as the file's own lists. Red with Qwen3.8's base of 2e7 hard-coded for every qwen4exp file."""
+    import freetoken.models.qwen4_exp.gguf as qwen4_gguf
+    from freetoken.models.gguf.config import GgufConfigShim
+    from freetoken.models.qwen4_exp.ple import derive_ngram_hash_constants
+
+    monkeypatch.setattr(qwen4_gguf, "check_scales", lambda path: None)
+    monkeypatch.setattr(qwen4_gguf, "gguf_tensor_index", lambda path: {})
+    shim = GgufConfigShim(architectures=["Qwen4ExpGGUFForCausalLM"], model_path="", model_type="qwen4exp",
+                          metadata={f"qwen4exp.{k}": v for k, v in QWEN4_GGUF_KV.items()}, vocab_size=248320,
+                          tie_word_embeddings=False)
+    config = qwen4_gguf.parse_gguf_config(shim)
+    args = config.qwen4_args
+    multipliers, sizes, offsets = derive_ngram_hash_constants(
+        vocab_size=config.vocab_size, ngram_size=args.ngram_size, num_ngram_heads=args.num_ngram_heads,
+        ngram_vocab_size_base=args.ngram_vocab_size_base, ple_layer_index=0,
+    )
+    assert sizes == QWEN4_GGUF_KV["ple.head_vocab_sizes"]
+    assert offsets == QWEN4_GGUF_KV["ple.head_offsets"]
+    assert multipliers == QWEN4_GGUF_KV["ple.layer_multipliers"]

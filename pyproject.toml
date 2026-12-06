@@ -36,7 +36,8 @@ classifiers = [
 dependencies = [
     "apache-tvm-ffi==0.1.13.post3", # pin it
     "einops>=0.8,<1",
-    "fastapi>=0.115,<1",
+    # 0.142 added built-in OpenTelemetry request telemetry; with opentelemetry-api 1.46 it fails every request
+    "fastapi>=0.115,<0.142",
     # slot_cache: the device-side LRU admission kernel behind the MoE expert cache.
     "flashlib==0.4.0", # pin it
     "huggingface_hub>=1.5,<2",

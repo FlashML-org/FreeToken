@@ -101,18 +101,23 @@ _SCRATCH_CHUNK_BYTES = 128 << 20
 # program to finish a tile's K-slices reduces the partials in-kernel, which removes the
 # separate reduce-kernel launch (a ~2us tail on every M==1 decode linear). Counters are
 # allocated zeroed and every kernel resets its slot after reducing, so the buffer is
-# reusable across launches and CUDA-graph replays with no per-call memset. Shared across
-# layers; safe because decode linears are serialized on one stream. Cached per exact size
-# so graph-captured launches keep a stable address.
+# reusable across launches and CUDA-graph replays with no per-call memset.
+# The linears of one stream run one at a time and share them; each stream gets its own, as two streams can run at once. Cached per exact size so graph-captured launches keep a stable address.
 _SPLITK_COUNTERS: dict = {}
+# counters first made inside a capture: only that graph runs their zero fill
+_ZEROED_IN_GRAPH: set = set()
 
 
 def _splitk_counters(n: int, device: torch.device) -> torch.Tensor:
-    key = (device, n)
+    key = (device, torch.cuda.current_stream(device).cuda_stream, n)
     c = _SPLITK_COUNTERS.get(key)
     if c is None:
-        c = torch.zeros(n, dtype=torch.int32, device=device)
-        _SPLITK_COUNTERS[key] = c
+        c = _SPLITK_COUNTERS[key] = torch.zeros(n, dtype=torch.int32, device=device)
+        if torch.cuda.is_current_stream_capturing():
+            _ZEROED_IN_GRAPH.add(key)
+    elif key in _ZEROED_IN_GRAPH:
+        # another graph may replay before that one, so every use zeros them first
+        c.zero_()
     return c
 
 

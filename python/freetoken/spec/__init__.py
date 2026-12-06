@@ -6,6 +6,7 @@ from freetoken.utils import Registry
 PROPOSERS = Registry[str]("Speculative proposer")
 PROPOSERS.register("mtp")("freetoken.spec.mtp.proposer:MTPProposer")
 PROPOSERS.register("dflash")("freetoken.spec.dflash.proposer:DFlashProposer")
+PROPOSERS.register("dspark")("freetoken.spec.dspark.proposer:DSparkProposer")
 
 # draft method name -> "module:Class" of the proposer it selects behind the CLI algorithm. A family
 # opts in through its spec_drafts, so these are not --spec-algo names and carry no user-facing validation

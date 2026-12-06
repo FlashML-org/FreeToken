@@ -7,7 +7,7 @@ from typing import Iterator
 import numpy as np
 import torch
 
-from freetoken.layers.quantization.ggml_types import NVFP4, is_quantized, pad_rows, scale_name, segment_param, segments
+from freetoken.layers.quantization.ggml_types import NVFP4, is_quantized, pad_rows, row_bytes, scale_name, segment_param, segments
 
 from .reader import GgufTensorInfo, gguf_tensor_index
 
@@ -43,6 +43,15 @@ def packed_rows(info: GgufTensorInfo) -> torch.Tensor:
 
 def matrix(info: GgufTensorInfo) -> torch.Tensor:
     return packed_rows(info) if is_quantized(info.ggml_type) else float_tensor(info)
+
+
+def matrix_columns(info: GgufTensorInfo, start: int, stop: int) -> torch.Tensor:
+    """Input columns ``[start, stop)`` of ``matrix(info)``: a packed row is a run of independent ggml blocks, so a block-aligned cut is exact on the bytes."""
+    rows = matrix(info)
+    if is_quantized(info.ggml_type):
+        # row_bytes refuses a cut that is not a whole number of blocks
+        start, stop = row_bytes(info.ggml_type, start), row_bytes(info.ggml_type, stop)
+    return rows[:, start:stop].contiguous()
 
 
 def table_matrix(info: GgufTensorInfo) -> torch.Tensor:
@@ -121,4 +130,4 @@ def fused(prefix: str, infos: list[GgufTensorInfo], parts: list[torch.Tensor], k
         yield f"{prefix}.ggml_scale", scales
 
 
-__all__ = ["check_scales", "dequantized_tensor", "float_tensor", "fused", "matrix", "packed_rows", "table_matrix", "weight_scale"]
+__all__ = ["check_scales", "dequantized_tensor", "float_tensor", "fused", "matrix", "matrix_columns", "packed_rows", "table_matrix", "weight_scale"]

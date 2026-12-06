@@ -14,16 +14,21 @@ from .unquantized import TorchLinearKernel
 
 DF11_KEYS = ("low8", "bitstream", "chunk_start", "lut")
 
-# decodes run one layer at a time, so every DF11 linear on a device shares one scratch sized to the largest weight
-_SCRATCH: dict[torch.device, torch.Tensor] = {}
+# decodes on one stream run one layer at a time, so the DF11 linears share one scratch per stream, sized to the largest weight on the device
+_SCRATCH: dict[tuple[torch.device, int | None], torch.Tensor] = {}
+_LARGEST: dict[torch.device, int] = {}
 _GEMM = TorchLinearKernel()
 
 
 def _scratch(n: int, device: torch.device) -> torch.Tensor:
-    buf = _SCRATCH.get(device)
+    key = (device, torch.cuda.current_stream(device).cuda_stream)
+    buf = _SCRATCH.get(key)
+    if buf is None:
+        # the first stream to decode takes the buffer finalize sized, so a single stream allocates no more than one
+        buf = _SCRATCH.pop((device, None), None)
     if buf is None or buf.numel() < n:
-        buf = torch.empty(n, dtype=torch.int16, device=device)
-        _SCRATCH[device] = buf
+        buf = torch.empty(max(n, _LARGEST.get(device, 0)), dtype=torch.int16, device=device)
+    _SCRATCH[key] = buf
     return buf[:n]
 
 
@@ -51,8 +56,12 @@ class Df11LinearKernel(LinearKernel):
         from freetoken.kernel.triton.df11 import df11_compress
 
         df11_install(layer, df11_compress(layer.weight.cuda()))
-        # sized here, not in the first forward, so a CUDA graph capture never grows it
-        _scratch(layer.out_features * layer.in_features, layer.low8.device)
+        # sized here, not in the first forward: every buffer starts at the largest size, so none grows (and frees memory a captured graph reads); a side stream gets its own inside its first capture, from the graph pool
+        device = layer.low8.device
+        _LARGEST[device] = max(_LARGEST.get(device, 0), layer.out_features * layer.in_features)
+        buf = _SCRATCH.get((device, None))
+        if buf is None or buf.numel() < _LARGEST[device]:
+            _SCRATCH[(device, None)] = torch.empty(_LARGEST[device], dtype=torch.int16, device=device)
 
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
         from freetoken.kernel.triton.df11_decode import df11_decompress

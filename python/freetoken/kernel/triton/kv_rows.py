@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import math
+
 import torch
 import triton
 import triton.language as tl
@@ -12,7 +14,8 @@ from freetoken.kernel.triton.e4m3_compat import (
     f32_to_e4m3,
     round_e4m3,
 )
-from freetoken.kvcache.format import KVFormat
+from freetoken.kernel.triton.fp4_codec import e4m3_codes, fp4_e4m3_scale, fp4_nibble_to_f32, fp4_pack_pairs
+from freetoken.kvcache.format import FP4_E4M3_B16, KVFormat
 
 
 @triton.jit
@@ -66,6 +69,20 @@ def kv_tile(ptrs, mask, FMT: tl.constexpr):
 
 
 @triton.jit
+def kv_tile_fp4(rows, scale_rows, mask, D: tl.constexpr):
+    """nvfp4 (FP4_E4M3_B16) rows as a bf16 ``[T, D]`` tile; ``rows`` / ``scale_rows`` are ``[T, 1]`` code / scale row bases."""
+    codes = tl.load(rows + tl.arange(0, D // 2)[None, :], mask=mask[:, None], other=0)
+    values = fp4_nibble_to_f32(tl.interleave(codes & 0xF, codes >> 4))
+    scale_codes = tl.load(scale_rows + tl.arange(0, D // 16)[None, :], mask=mask[:, None], other=0)
+    if e4m3_native_cx():
+        scales = scale_codes.to(tl.float8e4nv, bitcast=True).to(tl.float32)
+    else:
+        scales = e4m3_u8_to_f32(scale_codes)
+    values = tl.reshape(values, (values.shape[0], D // 16, 16)) * scales[:, :, None]
+    return tl.reshape(values, (values.shape[0], D)).to(tl.bfloat16)
+
+
+@triton.jit
 def kv_tile_rows(
     ptr, slots, head, stride_slot, stride_head, row_mask,
     D: tl.constexpr, BLOCK_D: tl.constexpr, TRANSPOSE: tl.constexpr,
@@ -112,8 +129,8 @@ def kv_tile_staged(ptrs, mask, FMT: tl.constexpr):
 
 @triton.jit
 def kv_row_scale(ptrs, mask, FMT: tl.constexpr, F16: tl.constexpr = False):
-    """Row scales of a tile; all ones without scales, so the caller's multiply folds away. ``F16`` pairs with ``_kv_tile_gfx11_f16``."""
-    if FMT == "none":
+    """Row scales of a tile; all ones without row scales, so the caller's multiply folds away. ``F16`` pairs with ``_kv_tile_gfx11_f16``."""
+    if FMT == "none" or FMT == "nvfp4":
         scale = tl.full(mask.shape, 1.0, tl.float32)
     else:
         scale = tl.load(ptrs, mask=mask, other=0.0)
@@ -139,7 +156,7 @@ def kv_scale_args(
     assert k_scale.dtype == v_scale.dtype == kv_format.scale_store_dtype
     shape = tuple(k_cache.shape[:2]) if shape is None else shape
     assert tuple(k_scale.shape[:2]) == tuple(v_scale.shape[:2]) == shape
-    assert k_scale.stride(1) == v_scale.stride(1) == 1
+    assert k_scale.stride(1) == v_scale.stride(1) == math.prod(k_scale.shape[2:])
     return k_scale, v_scale, k_scale.stride(0), v_scale.stride(0)
 
 
@@ -198,6 +215,42 @@ def _kv_store_kernel(
     tl.store(v_scale_dst + slot * stride_vs + head, v_scale)
 
 
+@triton.jit
+def _store_fp4_row(src, dst, scale_dst, D: tl.constexpr):
+    NG: tl.constexpr = D // 16
+    offs_h = tl.arange(0, D // 2)
+    xe = tl.reshape(tl.load(src + 2 * offs_h).to(tl.float32), [NG, 8])
+    xo = tl.reshape(tl.load(src + 2 * offs_h + 1).to(tl.float32), [NG, 8])
+    amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+    s = fp4_e4m3_scale(amax)
+    tl.store(scale_dst + tl.arange(0, NG), e4m3_codes(s))
+    tl.store(dst + offs_h, tl.reshape(fp4_pack_pairs(xe, xo, s), [D // 2]))
+
+
+@triton.jit
+def _kv_store_fp4_kernel(
+    k_src,
+    v_src,
+    k_dst,
+    v_dst,
+    k_scale_dst,
+    v_scale_dst,
+    slots,
+    stride_kt,
+    stride_vt,
+    stride_kd,
+    stride_vd,
+    stride_ks,
+    stride_vs,
+    D: tl.constexpr,
+):
+    token = tl.program_id(0)
+    head = tl.program_id(1)
+    slot = tl.load(slots + token).to(tl.int64)
+    _store_fp4_row(k_src + token * stride_kt + head * D, k_dst + slot * stride_kd + head * (D // 2), k_scale_dst + slot * stride_ks + head * (D // 16), D)
+    _store_fp4_row(v_src + token * stride_vt + head * D, v_dst + slot * stride_vd + head * (D // 2), v_scale_dst + slot * stride_vs + head * (D // 16), D)
+
+
 def store_kv_rows(
     fmt: KVFormat,
     k: torch.Tensor,
@@ -212,13 +265,34 @@ def store_kv_rows(
     tokens = k.shape[0]
     if tokens == 0:
         return
-    _, heads, head_dim = k_cache.shape
-    assert k.shape == v.shape == (tokens, heads * head_dim), (k.shape, v.shape, heads, head_dim)
-    assert k.stride(1) == v.stride(1) == 1 and k_cache.stride(1) == v_cache.stride(1) == head_dim
+    _, heads, elem_dim = k_cache.shape
+    head_dim = k.shape[1] // heads
+    assert k.shape == v.shape == (tokens, heads * head_dim) and elem_dim == fmt.elem_dim(head_dim), (k.shape, v.shape, k_cache.shape)
+    assert k.stride(1) == v.stride(1) == 1 and k_cache.stride(1) == v_cache.stride(1) == elem_dim
     assert k_cache.dtype == v_cache.dtype == fmt.elem_store_dtype
     assert k_scale.dtype == v_scale.dtype == fmt.scale_store_dtype
     assert k_scale.shape[:2] == k_cache.shape[:2] and v_scale.shape[:2] == v_cache.shape[:2]
-    assert k_scale.stride(1) == v_scale.stride(1) == 1
+    assert k_scale.stride(1) == v_scale.stride(1) == fmt.scale_dim(head_dim)
+    if fmt is FP4_E4M3_B16:
+        assert head_dim & (head_dim - 1) == 0 and head_dim >= 16, head_dim
+        _kv_store_fp4_kernel[(tokens, heads)](
+            k,
+            v,
+            k_cache,
+            v_cache,
+            k_scale,
+            v_scale,
+            out_loc,
+            k.stride(0),
+            v.stride(0),
+            k_cache.stride(0),
+            v_cache.stride(0),
+            k_scale.stride(0),
+            v_scale.stride(0),
+            D=head_dim,
+            num_warps=1,
+        )
+        return
     _kv_store_kernel[(tokens, heads)](
         k,
         v,

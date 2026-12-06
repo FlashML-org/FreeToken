@@ -2,7 +2,7 @@
 
 * ``extend_attention`` / ``decode_attention``: causal GQA over the paged KV cache with two
   additions no shared backend has: a per-query-token, per-head bias over the backward
-  distance ``d = q_pos - k_pos`` (read from a ``[T, H, E]`` table, zero for ``d >= E``) and a
+  distance ``d = q_pos - k_pos`` (zero for ``d >= E``; a ``[T, H, E]`` table by distance, or by key position from ``decode_bias`` in decode) and a
   per-query-token, per-head sink logit that only enlarges the softmax denominator. The
   output is gated by ``sigmoid(gate)`` before it is stored.
 * ``short_conv``: the depthwise causal convolutions with a residual (``(conv(x) + x) * scale``),
@@ -24,17 +24,15 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.e4m3_compat import e4m3_u8_to_f32
+from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 from freetoken.kernel.triton.kv_rows import kv_scale_args, kv_tile, stage_tile
 from freetoken.kvcache.format import NONE, KVFormat
 
 _LOG2E = 1.4426950408889634
 _DECODE_MIN_BLOCK_KV = 32
-# a long request takes splits of at least this many keys
-_DECODE_MIN_SPLIT_LEN = 512
 _DECODE_MAX_SPLITS = 64
-# stage 1 CTAs one SM holds for every KV format on sm_120 (8-bit: 3, bf16: 4)
-_DECODE_CTAS_PER_SM = 3
+# query rows per request decode_attention takes: one, or a verify step's k + 1
+_DECODE_MAX_ROWS = 8
 # stage 2 holds at most this many fp32 partial elements per program
 _DECODE_STAGE2_ELEMS = 2048
 
@@ -474,14 +472,30 @@ def extend_attention(
 
 
 @triton.jit
-def _request_split_log2(keys, max_kv_splits, short_splits, MIN_SPLIT_LEN: tl.constexpr, MIN_BLOCK_KV: tl.constexpr):
-    """log2 of the request's split count: the largest power of two <= its length rule, within [1, max_kv_splits]."""
-    by_len = tl.maximum(tl.cdiv(keys, MIN_SPLIT_LEN), tl.minimum(short_splits, tl.cdiv(keys, MIN_BLOCK_KV)))
-    n = tl.minimum(by_len, max_kv_splits)
-    return (n >= 2).to(tl.int32) + (n >= 4).to(tl.int32) + (n >= 8).to(tl.int32) + (n >= 16).to(tl.int32) + (n >= 32).to(tl.int32) + (n >= 64).to(tl.int32)
+def load_fp8_pairs(ptr, offsets, mask, D: tl.constexpr):
+    """``[N, D]`` bf16 rows of E4M3 codes at ``ptr + offsets``, read and converted two codes at a time."""
+    half = tl.arange(0, D // 2)
+    pair = tl.load(ptr.to(tl.pointer_type(tl.uint16)) + tl.multiple_of(offsets // 2, D // 2)[:, None] + half[None, :], mask=mask[:, None], other=0)
+    lo, hi = tl.inline_asm_elementwise("{ .reg .b32 pair; cvt.rn.f16x2.e4m3x2 pair, $2; mov.b32 {$0, $1}, pair; }", "=h,=h,h", [pair],
+                                      dtype=(tl.float16, tl.float16), is_pure=True, pack=1)
+    return tl.interleave(lo, hi).to(tl.bfloat16)
 
 
-@triton.jit(do_not_specialize=["max_kv_splits", "short_splits"])
+@triton.jit
+def decode_row_span(kv_len, q_len, SLIDING_WINDOW: tl.constexpr, REL_EXTENT: tl.constexpr, MIN_BLOCK_KV: tl.constexpr):
+    """(first row's position, first key read, key at column 0 of the request's decode bias rows)."""
+    # the rows are the request's newest q_len keys; the window of the first one bounds the keys read
+    first = kv_len - q_len
+    if SLIDING_WINDOW > 0:
+        lo = tl.maximum(first - SLIDING_WINDOW + 1, 0)
+    else:
+        lo = 0
+    # split starts sit lo + a multiple of MIN_BLOCK_KV, so bias columns of a key tile start aligned
+    base = lo + (tl.maximum(first - REL_EXTENT + 1, lo) - lo) // MIN_BLOCK_KV * MIN_BLOCK_KV
+    return first, lo, base
+
+
+@triton.jit(do_not_specialize=["max_kv_splits", "split_budget"])
 def _decode_attention_stage1(
     q_ptr,
     k_ptr,
@@ -495,7 +509,7 @@ def _decode_attention_stage1(
     part_ml_ptr,
     qk_scale,
     max_kv_splits,
-    short_splits,
+    split_budget,
     stride_qt,
     stride_qh,
     stride_ks,
@@ -506,70 +520,124 @@ def _decode_attention_stage1(
     stride_vss,
     stride_bt,
     stride_bh,
+    qo_indptr_ptr,
     GROUP: tl.constexpr,
-    GROUP_PAD: tl.constexpr,
+    BLOCK_M: tl.constexpr,
     HQ: tl.constexpr,
     D: tl.constexpr,
     BLOCK_N: tl.constexpr,
     MIN_BLOCK_KV: tl.constexpr,
-    MIN_SPLIT_LEN: tl.constexpr,
     SLIDING_WINDOW: tl.constexpr,
     REL_EXTENT: tl.constexpr,
     KV_FMT: tl.constexpr,
+    ROWS: tl.constexpr,
 ):
+    """One program reads a split of one request's keys for one KV head: its GROUP q heads, times its rows when ROWS > 1 (the M axis is row-major, padded to BLOCK_M)."""
     b = tl.program_id(0)
     kv_head = tl.program_id(1)
     split = tl.program_id(2)
 
     kv_start = tl.load(kv_indptr_ptr + b)
     kv_len = tl.load(kv_indptr_ptr + b + 1) - kv_start
-    q_pos = kv_len - 1  # one query row per request: the newest key
-    if SLIDING_WINDOW > 0:
-        lo = tl.maximum(q_pos - SLIDING_WINDOW + 1, 0)
+    if ROWS == 1:
+        q_len = 1
     else:
-        lo = 0
-    lg = _request_split_log2(kv_len - lo, max_kv_splits, short_splits, MIN_SPLIT_LEN, MIN_BLOCK_KV)
-    kv_splits = 1 << lg
-    per = tl.cdiv((kv_len - lo + kv_splits - 1) >> lg, MIN_BLOCK_KV) * MIN_BLOCK_KV
-    s_lo = lo + split * per
-    s_hi = tl.minimum(s_lo + per, kv_len)
+        q_start = tl.load(qo_indptr_ptr + b)
+        q_len = tl.load(qo_indptr_ptr + b + 1) - q_start
+        if q_len == 0:
+            return
+    # the bias column hints below hold only when every tile starts on a MIN_BLOCK_KV boundary
+    tl.static_assert(BLOCK_N % MIN_BLOCK_KV == 0)
+    first, lo, base = decode_row_span(kv_len, q_len, SLIDING_WINDOW, REL_EXTENT, MIN_BLOCK_KV)
+    if SLIDING_WINDOW > 0:
+        n_tiles = tl.cdiv(kv_len - lo, BLOCK_N)
+        n_split = tl.maximum(tl.minimum(max_kv_splits, n_tiles), 1)
+        s_lo = lo + (split * n_tiles // n_split) * BLOCK_N
+        s_hi = tl.minimum(lo + ((split + 1) * n_tiles // n_split) * BLOCK_N, kv_len)
+    else:
+        # the batch's total keys set how many splits each request takes, about split_budget per KV head in all;
+        # the request's own keys then spread evenly over its splits
+        total = tl.load(kv_indptr_ptr + tl.num_programs(0)) - tl.load(kv_indptr_ptr)
+        share = tl.maximum(tl.cdiv(tl.cdiv(total, split_budget), BLOCK_N) * BLOCK_N, BLOCK_N)
+        n_split = tl.maximum(tl.minimum(tl.cdiv(kv_len - lo, share), max_kv_splits), 1)
+        chunk = tl.cdiv(tl.cdiv(kv_len - lo, n_split), BLOCK_N) * BLOCK_N
+        s_lo = lo + split * chunk
+        s_hi = tl.minimum(s_lo + chunk, kv_len)
 
-    offs_g = tl.arange(0, GROUP_PAD)
-    mask_g = offs_g < GROUP
-    heads = kv_head * GROUP + offs_g
-    if split >= kv_splits or s_lo >= kv_len:
+    if ROWS == 1:
+        offs_g = tl.arange(0, BLOCK_M)
+        mask_g = offs_g < GROUP
+        heads = kv_head * GROUP + offs_g
+        row = b
+        q_pos = first
+    else:
+        offs_m = tl.arange(0, BLOCK_M)
+        r = offs_m // GROUP
+        mask_g = r < q_len
+        heads = kv_head * GROUP + offs_m % GROUP
+        row = q_start + r
+        q_pos = first + r
+    if s_lo >= s_hi:
         # stage 2 drops a split by its m = -inf
-        part = (b * HQ + heads) * max_kv_splits + split
-        tl.store(part_ml_ptr + part * 2, tl.full((GROUP_PAD,), -float("inf"), tl.float32), mask=mask_g)
-        tl.store(part_ml_ptr + part * 2 + 1, tl.zeros((GROUP_PAD,), tl.float32), mask=mask_g)
+        part = (row * HQ + heads) * max_kv_splits + split
+        tl.store(part_ml_ptr + part * 2, tl.full((BLOCK_M,), -float("inf"), tl.float32), mask=mask_g)
+        tl.store(part_ml_ptr + part * 2 + 1, tl.zeros((BLOCK_M,), tl.float32), mask=mask_g)
         return
 
     offs_d = tl.arange(0, D)
     offs_n = tl.arange(0, BLOCK_N)
-    q = tl.load(q_ptr + b * stride_qt + heads[:, None] * stride_qh + offs_d[None, :], mask=mask_g[:, None], other=0.0)
-    bias_rows = bias_ptr + b * stride_bt + heads[:, None] * stride_bh
+    if ROWS == 1:
+        q = tl.load(q_ptr + b * stride_qt + heads[:, None] * stride_qh + offs_d[None, :], mask=mask_g[:, None], other=0.0)
+        bias_rows = bias_ptr + b * stride_bt + heads[:, None] * stride_bh
+    else:
+        q = tl.load(q_ptr + row[:, None] * stride_qt + heads[:, None] * stride_qh + offs_d[None, :], mask=mask_g[:, None], other=0.0)
+        bias_rows = bias_ptr + q_start.to(tl.int64) * stride_bt + kv_head * GROUP * stride_bh
+        bias_off = r * stride_bt + (offs_m % GROUP) * stride_bh
 
-    m_i = tl.full((GROUP_PAD,), -float("inf"), dtype=tl.float32)
-    l_i = tl.zeros((GROUP_PAD,), dtype=tl.float32)
-    acc = tl.zeros((GROUP_PAD, D), dtype=tl.float32)
-    for start in tl.range(s_lo, s_hi, BLOCK_N):
+    m_i = tl.full((BLOCK_M,), -float("inf"), dtype=tl.float32)
+    l_i = tl.zeros((BLOCK_M,), dtype=tl.float32)
+    acc = tl.zeros((BLOCK_M, D), dtype=tl.float32)
+    # a counted loop takes fewer registers than tl.range over [s_lo, s_hi)
+    for it in range(tl.cdiv(s_hi - s_lo, BLOCK_N)):
+        start = s_lo + it * BLOCK_N
         k_pos = start + offs_n
         mask_n = k_pos < s_hi
         slots = tl.load(kv_indices_ptr + kv_start + k_pos, mask=mask_n, other=0).to(tl.int64)
-        k = kv_tile(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh + offs_d[:, None], mask_n[None, :], KV_FMT)
+        if KV_FMT == "fp8_per_token_head" and e4m3_native_cx():
+            k = load_fp8_pairs(k_ptr, slots * stride_ks + kv_head * stride_kh, mask_n, D).T
+        else:
+            k = kv_tile(k_ptr + slots[None, :] * stride_ks + kv_head * stride_kh + offs_d[:, None], mask_n[None, :], KV_FMT)
         s = tl.dot(q, k)
         if KV_FMT != "none":
             s = s * tl.load(k_scale_ptr + slots * stride_kss + kv_head, mask=mask_n, other=0.0)[None, :]
         s = s * qk_scale
-        dist = q_pos - k_pos
-        bias = tl.load(bias_rows + dist[None, :], mask=mask_g[:, None] & (mask_n & (dist < REL_EXTENT))[None, :], other=0.0)
-        s = s + bias.to(tl.float32) * 1.4426950408889634
-        s = tl.where(mask_n[None, :], s, -float("inf"))
+        if ROWS == 1:
+            dist = q_pos - k_pos
+            col = tl.multiple_of(start - base, MIN_BLOCK_KV)
+            bias = tl.load(bias_rows + (col + offs_n)[None, :], mask=mask_g[:, None] & (mask_n & (dist < REL_EXTENT))[None, :], other=0.0)
+            s = s + bias.to(tl.float32) * 1.4426950408889634
+            s = tl.where(mask_n[None, :], s, -float("inf"))
+        else:
+            # each row sees the keys up to its own position and inside its own window
+            dist = q_pos[:, None] - k_pos[None, :]
+            if SLIDING_WINDOW > 0:
+                vis = dist.to(tl.uint32, bitcast=True) < SLIDING_WINDOW
+            else:
+                vis = dist >= 0
+            # padded rows are masked out of the bias load and the store only
+            vis = vis & mask_n[None, :]
+            col = tl.multiple_of(start - base, MIN_BLOCK_KV)
+            bias = tl.load(bias_rows + (bias_off[:, None] + col + offs_n[None, :]), mask=vis & (dist < REL_EXTENT) & mask_g[:, None], other=0.0)
+            s = s + bias.to(tl.float32) * 1.4426950408889634
+            s = tl.where(vis, s, -float("inf"))
         m_new = tl.maximum(m_i, tl.max(s, axis=1))
         m_safe = tl.where(m_new == -float("inf"), 0.0, m_new)
         alpha = tl.math.exp2(m_i - m_safe)
         p = tl.math.exp2(s - m_safe[:, None])
-        v = kv_tile(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh + offs_d[None, :], mask_n[:, None], KV_FMT)
+        if KV_FMT == "fp8_per_token_head" and e4m3_native_cx():
+            v = load_fp8_pairs(v_ptr, slots * stride_vs + kv_head * stride_vh, mask_n, D)
+        else:
+            v = kv_tile(v_ptr + slots[:, None] * stride_vs + kv_head * stride_vh + offs_d[None, :], mask_n[:, None], KV_FMT)
         if KV_FMT == "none":
             acc = acc * alpha[:, None] + tl.dot(p.to(v.dtype), v)
         else:
@@ -578,7 +646,8 @@ def _decode_attention_stage1(
         l_i = l_i * alpha + tl.sum(p, axis=1)
         m_i = m_new
 
-    part = (b * HQ + heads) * max_kv_splits + split
+    # a row that sees no key of this split keeps m = -inf and l = 0
+    part = (row * HQ + heads) * max_kv_splits + split
     tl.store(part_acc_ptr + part[:, None] * D + offs_d[None, :], acc, mask=mask_g[:, None])
     tl.store(part_ml_ptr + part * 2, m_i, mask=mask_g)
     tl.store(part_ml_ptr + part * 2 + 1, l_i, mask=mask_g)
@@ -599,35 +668,22 @@ def _decode_attention_stage2(
     D: tl.constexpr,
     SPLIT_TILE: tl.constexpr,
     BLOCK_DV: tl.constexpr,
-    TWO_ROUNDS: tl.constexpr,
 ):
     b = tl.program_id(0)
     h = tl.program_id(1)
     offs_d = tl.program_id(2) * BLOCK_DV + tl.arange(0, BLOCK_DV)
     sink = tl.load(sink_ptr + b * stride_st + h).to(tl.float32) * 1.4426950408889634
-    # the first round's acc rows load without waiting for m; a row that no split wrote gets weight 0
-    FIRST: tl.constexpr = SPLIT_TILE // 2 if TWO_ROUNDS else SPLIT_TILE
-    offs_a = tl.arange(0, FIRST)
-    part_a = (b * HQ + h) * max_kv_splits + offs_a
-    valid_a = offs_a < max_kv_splits
-    m_a = tl.load(part_ml_ptr + part_a * 2, mask=valid_a, other=-float("inf"))
-    l_a = tl.load(part_ml_ptr + part_a * 2 + 1, mask=valid_a, other=0.0)
-    acc_a = tl.load(part_acc_ptr + part_a[:, None] * D + offs_d[None, :], mask=valid_a[:, None], other=0.0)
-    m = tl.maximum(sink, tl.max(m_a, axis=0))
-    if TWO_ROUNDS:
-        # short requests leave second-round splits empty: read their acc rows only where m says they ran
-        part_b = part_a + FIRST
-        m_b = tl.load(part_ml_ptr + part_b * 2)
-        l_b = tl.load(part_ml_ptr + part_b * 2 + 1)
-        acc_b = tl.load(part_acc_ptr + part_b[:, None] * D + offs_d[None, :], mask=(m_b > -float("inf"))[:, None], other=0.0)
-        m = tl.maximum(m, tl.max(m_b, axis=0))
-    w_a = tl.math.exp2(m_a - m)
-    acc = tl.sum(tl.where(w_a[:, None] > 0, acc_a * w_a[:, None], 0.0), axis=0)
-    l = tl.math.exp2(sink - m) + tl.sum(l_a * w_a, axis=0)
-    if TWO_ROUNDS:
-        w_b = tl.math.exp2(m_b - m)
-        acc += tl.sum(acc_b * w_b[:, None], axis=0)
-        l += tl.sum(l_b * w_b, axis=0)
+    offs_s = tl.arange(0, SPLIT_TILE)
+    part = (b * HQ + h) * max_kv_splits + offs_s
+    valid = offs_s < max_kv_splits
+    m_s = tl.load(part_ml_ptr + part * 2, mask=valid, other=-float("inf"))
+    l_s = tl.load(part_ml_ptr + part * 2 + 1, mask=valid, other=0.0)
+    # an empty split carries m = -inf and no acc row
+    acc_s = tl.load(part_acc_ptr + part[:, None] * D + offs_d[None, :], mask=(m_s > -float("inf"))[:, None], other=0.0)
+    m = tl.maximum(sink, tl.max(m_s, axis=0))
+    w = tl.math.exp2(m_s - m)
+    acc = tl.sum(acc_s * w[:, None], axis=0)
+    l = tl.math.exp2(sink - m) + tl.sum(l_s * w, axis=0)
     out = _gate_bf16(acc / l, gate_ptr + b * stride_gt + h * D + offs_d, offs_d < D)
     tl.store(o_ptr + b * stride_ot + h * D + offs_d, out.to(o_ptr.dtype.element_ty))
 
@@ -637,18 +693,115 @@ def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-def _pow2_floor(n: int) -> int:
-    return 1 << (max(1, n).bit_length() - 1)
+STAGE1_CTAS_PER_SM: dict = {}
 
 
-def _decode_split_caps(B: int, Hkv: int, window: int | None, device_index: int) -> tuple[int, int]:
-    """(grid splits, short-request splits), both powers of two: short requests stay within one round of stage 1 CTAs; when that leaves fewer than 8 splits per request, long requests may take two rounds."""
-    slots = _DECODE_CTAS_PER_SM * _num_sms(device_index)
-    short = _pow2_floor(min(_DECODE_MAX_SPLITS, slots // (B * Hkv)))
-    if window:
-        short = min(short, _pow2_floor(triton.cdiv(window, _DECODE_MIN_BLOCK_KV)))
-        return short, short
-    return (short if short >= 8 else _pow2_floor(2 * slots // (B * Hkv))), short
+def resident_ctas_per_sm(kernel, device_index: int) -> int:
+    """CTAs of a launched kernel one SM holds, from its registers, shared memory and warps."""
+    props = torch.cuda.get_device_properties(device_index)
+    regs = getattr(props, "regs_per_multiprocessor", 0)
+    smem = getattr(props, "shared_memory_per_multiprocessor", 0)
+    threads = getattr(props, "max_threads_per_multi_processor", 0)
+    if not (regs and smem and threads and getattr(kernel, "n_regs", 0)):
+        return 2
+    warp = getattr(kernel.metadata, "warp_size", 64 if torch.version.hip else 32)
+    warps = kernel.metadata.num_warps
+    by_regs = regs // (triton.cdiv(kernel.n_regs * warp, 256) * 256) // warps
+    by_smem = smem // (kernel.metadata.shared + 1024)
+    by_threads = threads // (warp * warps)
+    return max(1, min(by_regs, by_smem, by_threads))
+
+
+def decode_splits(B: int, Hkv: int, span: int | None, ctas_per_sm: int, device_index: int) -> tuple[int, int]:
+    """(grid splits per request and KV head, split budget per KV head), so the busy stage 1 CTAs fit in one wave of the GPU."""
+    slots = ctas_per_sm * _num_sms(device_index)
+    if span:
+        # two key tiles or more per split
+        splits = max(1, min(_DECODE_MAX_SPLITS, slots // (B * Hkv), triton.cdiv(span, 2 * _DECODE_MIN_BLOCK_KV)))
+        return splits, splits
+    # rounding adds at most one split per request to the budget
+    budget = max(1, min(_DECODE_MAX_SPLITS, slots // Hkv - B))
+    # for B <= 4 * _DECODE_MAX_SPLITS, bounds the partial buffers at 4 * _DECODE_MAX_SPLITS * max_q_len splits per query head
+    return max(1, min(budget, 4 * _DECODE_MAX_SPLITS // B)), budget
+
+
+def decode_bias_width(rel_extent: int, max_q_len: int) -> int:
+    # column 0 sits up to MIN_BLOCK_KV - 1 keys before the first row's extent; the last row is max_q_len - 1 keys past the first
+    return triton.cdiv(rel_extent + max_q_len + _DECODE_MIN_BLOCK_KV - 2, 16) * 16
+
+
+@triton.jit
+def decode_bias_kernel(
+    rel_ptr,
+    proj_ptr,
+    out_ptr,
+    kv_indptr_ptr,
+    qo_indptr_ptr,
+    stride_rt,
+    stride_rh,
+    stride_ot,
+    stride_oh,
+    HQ: tl.constexpr,
+    H_PAD: tl.constexpr,
+    DREL: tl.constexpr,
+    BLOCK_C: tl.constexpr,
+    WIDTH: tl.constexpr,
+    MIN_BLOCK_KV: tl.constexpr,
+    SLIDING_WINDOW: tl.constexpr,
+    REL_EXTENT: tl.constexpr,
+    ROWS: tl.constexpr,
+):
+    b = tl.program_id(0)
+    r = tl.program_id(1)
+    c = tl.program_id(2) * BLOCK_C + tl.arange(0, BLOCK_C)
+    kv_len = tl.load(kv_indptr_ptr + b + 1) - tl.load(kv_indptr_ptr + b)
+    if ROWS == 1:
+        q_len = 1
+        t = b
+    else:
+        q_start = tl.load(qo_indptr_ptr + b)
+        q_len = tl.load(qo_indptr_ptr + b + 1) - q_start
+        if r >= q_len:
+            return
+        t = q_start + r
+    first, _, base = decode_row_span(kv_len, q_len, SLIDING_WINDOW, REL_EXTENT, MIN_BLOCK_KV)
+    dist = first + r - base - c
+    h = tl.arange(0, H_PAD)
+    k = tl.arange(0, DREL)
+    rel = tl.load(rel_ptr + t * stride_rt + h[:, None] * stride_rh + k[None, :], mask=(h < HQ)[:, None], other=0.0)
+    proj = tl.load(proj_ptr + k[:, None] * REL_EXTENT + dist[None, :], mask=((dist >= 0) & (dist < REL_EXTENT))[None, :], other=0.0)
+    out = tl.dot(rel, proj.to(rel.dtype))
+    tl.store(out_ptr + t.to(tl.int64) * stride_ot + h[:, None] * stride_oh + c[None, :], out.to(out_ptr.dtype.element_ty),
+             mask=(h < HQ)[:, None] & (c < WIDTH)[None, :])
+
+
+def decode_bias(
+    rel: torch.Tensor,
+    rel_proj: torch.Tensor,
+    kv_indptr: torch.Tensor,
+    sliding_window: int | None,
+    *,
+    qo_indptr: torch.Tensor | None = None,
+    max_q_len: int = 1,
+) -> torch.Tensor:
+    """``rel`` [T, Hq, d_rel] -> the bias rows ``decode_attention`` reads, [T, Hq, decode_bias_width]: column ``c`` of a request's rows holds the bias of key ``base + c``, zero outside the extent, with ``base`` aligned to the request's key splits."""
+    T, Hq, drel = rel.shape
+    rel_extent = rel_proj.shape[1]
+    assert rel.stride(-1) == 1 and rel_proj.is_contiguous() and rel_proj.shape[0] == drel
+    width = decode_bias_width(rel_extent, max_q_len)
+    out = torch.empty((T, Hq, width), dtype=rel.dtype, device=rel.device)
+    # same row layout as decode_attention: one row per request unless max_q_len > 1
+    multi = qo_indptr is not None and max_q_len > 1
+    B = T if qo_indptr is None else qo_indptr.numel() - 1
+    block_c = 128
+    decode_bias_kernel[(B, max_q_len, triton.cdiv(width, block_c))](
+        rel, rel_proj, out, kv_indptr, qo_indptr if multi else kv_indptr,
+        rel.stride(0), rel.stride(1), out.stride(0), out.stride(1),
+        HQ=Hq, H_PAD=max(16, triton.next_power_of_2(Hq)), DREL=drel, BLOCK_C=block_c, WIDTH=width,
+        MIN_BLOCK_KV=_DECODE_MIN_BLOCK_KV, SLIDING_WINDOW=sliding_window or 0, REL_EXTENT=rel_extent,
+        ROWS=2 if multi else 1, num_warps=4,
+    )
+    return out
 
 
 def decode_attention(
@@ -667,28 +820,54 @@ def decode_attention(
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    *,
+    qo_indptr: torch.Tensor | None = None,
+    max_q_len: int = 1,
 ) -> torch.Tensor:
-    """One query row per request (the request's newest key): split-K over the KV range, each request taking splits by its own length up to caps set by the batch, so a captured graph serves any length."""
-    B, Hq, D = q.shape
+    """Up to ``_DECODE_MAX_ROWS`` causal query rows per request: split-K over the KV range, with full layers chunked on the device by the batch's total keys, so a captured graph serves any length.
+
+    Request ``b`` owns the query rows ``qo_indptr[b]:qo_indptr[b + 1]`` (one row each when ``qo_indptr`` is None), which are its newest keys: row ``r`` of ``q_len`` sits at position ``kv_len - q_len + r``. ``q`` / ``bias`` / ``sinks`` / ``gate`` / ``out`` hold one entry per query row; ``bias`` comes from ``decode_bias`` with the same ``kv_indptr`` / ``qo_indptr`` / ``sliding_window``.
+    """
+    T, Hq, D = q.shape
     Hkv = k_cache.shape[1]
     group = Hq // Hkv
-    cap, short = _decode_split_caps(B, Hkv, sliding_window, q.device.index)
-    part_acc = torch.empty((B * Hq * cap, D), dtype=torch.float32, device=q.device)
-    part_ml = torch.empty((B * Hq * cap, 2), dtype=torch.float32, device=q.device)
+    if qo_indptr is None:
+        assert max_q_len == 1
+        B = T
+    else:
+        B = qo_indptr.numel() - 1
+        assert kv_indptr.numel() == B + 1
+    assert 1 <= max_q_len <= _DECODE_MAX_ROWS
+    rows = triton.next_power_of_2(max_q_len)
+    assert bias.shape[-1] == decode_bias_width(rel_extent, max_q_len) and bias.stride(-1) == 1 and bias.stride(0) % 16 == 0 and bias.stride(1) % 16 == 0, bias.shape
+    assert all(c.stride(-1) == 1 and c.stride(0) % D == 0 and c.stride(1) % D == 0 for c in (k_cache, v_cache))
+    # the rows of a request read the window of its first row up to its newest key
+    span = sliding_window and sliding_window + max_q_len - 1
     k_scale, v_scale, stride_kss, stride_vss = kv_scale_args(kv_format, k_cache, v_cache, k_scale, v_scale, q)
-    _decode_attention_stage1[(B, Hkv, cap)](
-        q, k_cache, v_cache, k_scale, v_scale, bias, kv_indptr, kv_indices, part_acc, part_ml, sm_scale * _LOG2E, cap, short,
-        q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), v_cache.stride(0), v_cache.stride(1),
-        stride_kss, stride_vss, bias.stride(0), bias.stride(1),
-        GROUP=group, GROUP_PAD=max(16, triton.next_power_of_2(group)), HQ=Hq, D=D, BLOCK_N=32,
-        MIN_BLOCK_KV=_DECODE_MIN_BLOCK_KV, MIN_SPLIT_LEN=_DECODE_MIN_SPLIT_LEN, SLIDING_WINDOW=sliding_window or 0,
-        REL_EXTENT=rel_extent, KV_FMT=kv_format.name, num_warps=4, num_stages=2,
+    consts = dict(
+        GROUP=group, BLOCK_M=max(16, triton.next_power_of_2(rows * group)), HQ=Hq, D=D, BLOCK_N=_DECODE_MIN_BLOCK_KV,
+        MIN_BLOCK_KV=_DECODE_MIN_BLOCK_KV, SLIDING_WINDOW=sliding_window or 0, REL_EXTENT=rel_extent, KV_FMT=kv_format.name,
+        ROWS=rows, num_warps=4, num_stages=2,
     )
-    tile = triton.next_power_of_2(cap)
+
+    def args(part_acc, part_ml, splits, budget):
+        return (q, k_cache, v_cache, k_scale, v_scale, bias, kv_indptr, kv_indices, part_acc, part_ml, sm_scale * _LOG2E, splits, budget,
+                q.stride(0), q.stride(1), k_cache.stride(0), k_cache.stride(1), v_cache.stride(0), v_cache.stride(1),
+                stride_kss, stride_vss, bias.stride(0), bias.stride(1), kv_indptr if qo_indptr is None else qo_indptr)
+
+    # the first launch of a kernel variant splits for 2 CTAs per SM; its compiled resources then set the rest
+    key = (q.device.index, q.dtype, k_cache.dtype, bias.dtype, *sorted(consts.items()))
+    splits, budget = decode_splits(B, Hkv, span, STAGE1_CTAS_PER_SM.get(key, 2), q.device.index)
+    part_acc = torch.empty((T * Hq * splits, D), dtype=torch.float32, device=q.device)
+    part_ml = torch.empty((T * Hq * splits, 2), dtype=torch.float32, device=q.device)
+    kernel = _decode_attention_stage1[(B, Hkv, splits)](*args(part_acc, part_ml, splits, budget), **consts)
+    if key not in STAGE1_CTAS_PER_SM:
+        STAGE1_CTAS_PER_SM[key] = resident_ctas_per_sm(kernel, q.device.index)
+    tile = triton.next_power_of_2(splits)
     block_dv = max(32, min(D, _DECODE_STAGE2_ELEMS // tile))
-    _decode_attention_stage2[(B, Hq, triton.cdiv(D, block_dv))](
-        part_acc, part_ml, sinks, gate, out, cap, sinks.stride(0), gate.stride(0), out.stride(0),
-        HQ=Hq, D=D, SPLIT_TILE=tile, BLOCK_DV=block_dv, TWO_ROUNDS=cap > short, num_warps=4,
+    _decode_attention_stage2[(T, Hq, triton.cdiv(D, block_dv))](
+        part_acc, part_ml, sinks, gate, out, splits, sinks.stride(0), gate.stride(0), out.stride(0),
+        HQ=Hq, D=D, SPLIT_TILE=tile, BLOCK_DV=block_dv, num_warps=4,
     )
     return out
 
@@ -838,7 +1017,7 @@ def _short_conv_kernel(
     x = x_raw.to(tl.float32)
     acc = x * (tl.load(w_ptr + offs_c * K, mask=mask_c, other=0.0)[None, :] + 1.0)
     if DYNAMIC:
-        acc += x * tl.load(dyn_ptr + offs_t[:, None] * stride_dt + (offs_c // HEAD_DIM)[None, :] * K, mask=mask, other=0.0).to(tl.float32)
+        acc = tl.fma(x, tl.load(dyn_ptr + offs_t[:, None] * stride_dt + (offs_c // HEAD_DIM)[None, :] * K, mask=mask, other=0.0).to(tl.float32), acc)
     for lag in tl.static_range(1, K):
         in_chunk = local - lag >= 0
         prev = tl.load(x_ptr + (offs_t - lag)[:, None] * stride_xt + offs_c[None, :], mask=mask & in_chunk[:, None], other=0.0).to(tl.float32)
@@ -851,7 +1030,8 @@ def _short_conv_kernel(
         w = tl.load(w_ptr + offs_c * K + lag, mask=mask_c, other=0.0)[None, :]
         if DYNAMIC:
             w = w + tl.load(dyn_ptr + offs_t[:, None] * stride_dt + (offs_c // HEAD_DIM)[None, :] * K + lag, mask=mask, other=0.0).to(tl.float32)
-        acc += prev * w
+        # NOTE: an explicit fma, so the compiler cannot contract each element differently; attention_prologue repeats this order
+        acc = tl.fma(prev, w, acc)
     # keep this token's input for the tokens after it, if the cache gave it a row (row 0: none)
     slot = tl.load(kv_indices_ptr + base + pos, mask=mask_t, other=0).to(tl.int64)
     row = tl.load(row_map_ptr + slot, mask=mask_t, other=0)
@@ -1145,6 +1325,9 @@ __all__ = [
     "EPI_RMS_NORM",
     "attn_res",
     "decode_attention",
+    "decode_bias",
+    "decode_bias_width",
+    "decode_row_span",
     "extend_attention",
     "gate_combine",
     "gate_inputs",
