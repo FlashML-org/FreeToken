@@ -63,26 +63,26 @@ def aux_stream(index: int = 0) -> torch.cuda.Stream:
     return stream
 
 
-def if_runs_in_parallel() -> bool:
-    """Whether ``maybe_run_parallel`` runs its two functions in parallel here: only while a CUDA graph is captured."""
+def if_runs_in_parallel(stream: torch.cuda.Stream | None) -> bool:
+    """Whether ``maybe_run_parallel`` with ``stream`` runs its two functions in parallel here: only with a stream and while a CUDA graph is captured."""
     import torch
 
-    return torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()
+    return stream is not None and torch.cuda.is_current_stream_capturing()
 
 
-def maybe_run_parallel(aux_fn, main_fn, start_event: torch.cuda.Event, done_event: torch.cuda.Event, aux_index: int = 0):
-    """Return ``(aux_fn(), main_fn())``: ``aux_fn`` first, then ``main_fn``; while a CUDA graph is captured ``aux_fn`` runs in parallel on aux stream ``aux_index``.
+def maybe_run_parallel(aux_fn, main_fn, start_event: torch.cuda.Event, done_event: torch.cuda.Event, stream: torch.cuda.Stream | None = None):
+    """Return ``(aux_fn(), main_fn())``: ``aux_fn`` first, then ``main_fn``; with a ``stream`` and while a CUDA graph is captured, ``aux_fn`` runs in parallel on ``stream``.
 
     In parallel ``aux_fn`` starts after ``start_event`` recorded on the current stream, and the current stream waits for ``done_event`` recorded after it; ``main_fn`` must not write what ``aux_fn`` reads.
     The caller owns the two events and reuses them.
     """
     import torch
 
-    if not if_runs_in_parallel():
+    if not if_runs_in_parallel(stream):
         aux_out = aux_fn()
         return aux_out, main_fn()
     start_event.record()
-    with torch.cuda.stream(aux_stream(aux_index)):
+    with torch.cuda.stream(stream):
         start_event.wait()
         aux_out = aux_fn()
         done_event.record()

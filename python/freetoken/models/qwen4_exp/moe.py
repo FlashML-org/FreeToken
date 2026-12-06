@@ -5,7 +5,7 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add, shared_gate_sigmoid
 from freetoken.models.qwen3_5_moe.moe import Qwen3_5MoE
-from freetoken.utils import if_runs_in_parallel, maybe_run_parallel
+from freetoken.utils import aux_stream, if_runs_in_parallel, maybe_run_parallel
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -20,6 +20,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
     def __init__(self, config: ModelConfig, layer_id: int | None = None, *, prefix: str = ""):
         super().__init__(config, layer_id, prefix=prefix)
+        self._aux_stream = aux_stream() if torch.cuda.is_available() else None
         self._aux_events = (torch.cuda.Event(), torch.cuda.Event()) if torch.cuda.is_available() else (None, None)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
@@ -31,11 +32,11 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
         def routed():
             # in parallel the experts get their own copy: they may write into their input while the shared branch reads x
-            y = x.clone() if if_runs_in_parallel() else x
+            y = x.clone() if if_runs_in_parallel(self._aux_stream) else x
             return self.experts.forward(hidden_states=y, router_logits=self.gate.forward(y))
 
         # FIXME: TP > 1 (not loaded yet): the shared expert must skip its own all-reduce and the sum reduce once on the main stream; two collectives on two streams can replay in a different order per rank and hang NCCL
-        (shared_out, gate), routed_out = maybe_run_parallel(shared, routed, *self._aux_events)
+        (shared_out, gate), routed_out = maybe_run_parallel(shared, routed, *self._aux_events, self._aux_stream)
         return shared_gate_mul_add(routed_out, shared_out, gate).view(num_tokens, hidden_dim)
 
 

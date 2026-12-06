@@ -21,7 +21,7 @@ import torch
 from freetoken.core import get_global_ctx
 from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearReplicated
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import maybe_run_parallel, nvtx_annotate
+from freetoken.utils import aux_stream, maybe_run_parallel, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -152,6 +152,7 @@ class Qwen4ExpAttention(BaseOP):
             mrope_layout=rotary.mrope_layout,
         )
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
+        self._aux_stream = aux_stream() if torch.cuda.is_available() else None
         self._aux_events = (torch.cuda.Event(), torch.cuda.Event()) if torch.cuda.is_available() else (None, None)
 
     @nvtx_annotate("QSA")
@@ -161,6 +162,7 @@ class Qwen4ExpAttention(BaseOP):
             lambda: backend.qsa_select(self.indexer.forward(x), self.layer_id, batch),
             lambda: self._qkv(x, batch),
             *self._aux_events,
+            self._aux_stream,
         )
         o = backend.qsa_attend(q.view(-1, self.num_q, self.head_dim), k, v, indices, self.layer_id, batch)
         gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
