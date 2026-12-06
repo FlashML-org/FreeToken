@@ -122,7 +122,8 @@ class GgmlMoEKernel(MoEKernel):
         if not (is_quantized(gate_up_type) and is_quantized(down_type)) and (is_prefill or is_resident(layer)):
             from freetoken.moe.fused import try_get_optimal_moe_config
 
-            e, inter_size, hidden = gate_up.shape[0], cfg.local_intermediate, cfg.hidden
+            e = gate_up.shape[0] if view.routed_experts is None else view.routed_experts
+            inter_size, hidden = cfg.local_intermediate, cfg.hidden
             config = try_get_optimal_moe_config((e, 2 * inter_size, hidden), (e, hidden, inter_size), ids.shape[1], x.shape[0])
 
         def mul_mat_id(w: torch.Tensor, ggml_type: int, a: torch.Tensor) -> torch.Tensor:
@@ -176,13 +177,12 @@ class GgmlMoEKernel(MoEKernel):
         gate_up, down = view.tensors["gate_up"], view.tensors["down"]
         if gate_up.dtype != x.dtype:
             raise NotImplementedError(f"GGUF {type_name(ggml_type)} experts need {gate_up.dtype} activations, got {x.dtype}")
-        impl = fused_experts_impl if is_prefill or is_resident(layer) else fused_experts_decode_impl
         topk_ids = topk_ids.clamp_min(0)  # as in apply: inactive routes read slot 0 with weight 0
-        return impl(
-            x, gate_up, down, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input,
-            float(layer.alpha), limit_or_inf(layer),
-            w1_bias=view.tensors.get("gate_up_bias"), w2_bias=view.tensors.get("down_bias"),
-        )
+        args = (x, gate_up, down, topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, float(layer.alpha), limit_or_inf(layer))
+        biases = dict(w1_bias=view.tensors.get("gate_up_bias"), w2_bias=view.tensors.get("down_bias"))
+        if is_prefill or is_resident(layer):
+            return fused_experts_impl(*args, **biases, routed_experts=view.routed_experts)
+        return fused_experts_decode_impl(*args, **biases)
 
 
 @register_method(QuantKind.GGUF, LayerKind.MOE)
