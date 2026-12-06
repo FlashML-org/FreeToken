@@ -2097,6 +2097,166 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
         return StreamingParseResult(normal_text=normal_text, calls=calls)
 
 
+# Strict Qwen4 envelope, as the checkpoint's ``qwen4_detector.py`` matches it:
+# the <tool_call> wrapper and the newlines around <function=> are mandatory.
+_QWEN4_CALL_RE = re.compile(
+    r"<tool_call>\r?\n<function=(?P<name>.*?)>\r?\n"
+    r"(?P<body>.*?)</function>\r?\n</tool_call>",
+    re.DOTALL,
+)
+_QWEN4_ARG_RE = re.compile(
+    r"(?:^|\r?\n)<parameter=(?P<key>.*?)>\r?\n"
+    r"(?P<value>.*?)\r?\n</parameter>",
+    re.DOTALL,
+)
+
+
+def _qwen4_schema_type(schema: Any) -> str | None:
+    """JSON-Schema type inference, enough for OpenAI tool parameters.
+
+    Port of the checkpoint's ``qwen4_detector._schema_type``: direct type,
+    first non-null union member, anyOf/oneOf, then structural (properties ->
+    object, items -> array) and enum-shape inference.
+    """
+    if not isinstance(schema, dict):
+        return None
+    direct = schema.get("type")
+    if isinstance(direct, str):
+        return direct.lower()
+    if isinstance(direct, list):
+        return next((str(item).lower() for item in direct if item != "null"), "null")
+    for union_key in ("anyOf", "oneOf"):
+        choices = schema.get(union_key)
+        if isinstance(choices, list):
+            types = [_qwen4_schema_type(choice) for choice in choices]
+            return next((item for item in types if item and item != "null"), None)
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    if isinstance(schema.get("enum"), list):
+        values = [item for item in schema["enum"] if item is not None]
+        if not values:
+            return "null"
+        if all(isinstance(item, str) for item in values):
+            return "string"
+        if all(isinstance(item, bool) for item in values):
+            return "boolean"
+        if all(isinstance(item, int) and not isinstance(item, bool) for item in values):
+            return "integer"
+        if all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in values):
+            return "number"
+    return None
+
+
+def _qwen4_decode_value(raw: str, schema: Any = None) -> Any:
+    """Decode one parameter value: by schema type, else JSON-when-it-parses.
+
+    Port of the checkpoint's ``qwen4_detector._decode_value``. A string schema
+    keeps the raw text (``75001`` stays a string); without a schema the value
+    parses as JSON when it parses (``75001`` -> 75001); a failed conversion
+    keeps the raw text for downstream validation.
+    """
+    kind = _qwen4_schema_type(schema)
+    if kind == "string":
+        return raw
+    try:
+        value = json.loads(raw)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw
+    if kind == "integer":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return raw
+    if kind == "number":
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else raw
+    if kind == "boolean":
+        return value if isinstance(value, bool) else raw
+    if kind == "object":
+        return value if isinstance(value, dict) else raw
+    if kind == "array":
+        return value if isinstance(value, list) else raw
+    if kind == "null":
+        return None if value is None else raw
+    return value
+
+
+class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
+    """Qwen4's XML tool calls, as the checkpoint's ``qwen4_detector.py`` parses them.
+
+    Same wire format as qwen3_coder (``<tool_call><function=><parameter=>``),
+    but the ``<tool_call>`` envelope is mandatory -- a bare ``<function=`` never
+    opens a call (it is reasoning text until the envelope opens) -- and parameter
+    values decode by schema type, else JSON-when-it-parses.
+    """
+
+    toolcall_opener = "<tool_call>"
+    _ps_trim = "\n"
+    _ps_trim_single = True
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "<tool_call>"
+        self.eot_token = "</tool_call>"
+        self.tool_call_separator = "\n"
+        self._ps_outer_open = "<tool_call>"
+        self._ps_outer_close = "</tool_call>"
+        self._ps_invoke_open_prefix = "<function="
+        self._ps_invoke_open_re = re.compile(r"<function=([^>]*)>")
+        self._ps_invoke_close = "</function>"
+        self._ps_param_open_prefix = "<parameter="
+        self._ps_param_open_re = re.compile(r"<parameter=([^>]*)>")
+        self._ps_param_close = "</parameter>"
+        self._ps_reset()
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    def _decode_call(self, match: re.Match, tools: List[Tool]) -> ToolCallItem | None:
+        name = match.group("name").strip()
+        if not name:
+            return None
+        tool_indices = self._get_tool_indices(tools)
+        if name not in tool_indices and not _should_forward_unknown_tool(name):
+            logger.warning(f"Model attempted to call undefined function: {name}")
+            return None
+        schemas = self._get_param_config(name, tools)
+        arguments = {
+            arg.group("key"): _qwen4_decode_value(arg.group("value"), schemas.get(arg.group("key")))
+            for arg in _QWEN4_ARG_RE.finditer(match.group("body"))
+        }
+        return ToolCallItem(
+            tool_index=tool_indices.get(name, -1),
+            name=name,
+            parameters=json.dumps(arguments, ensure_ascii=False),
+        )
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        open_pos = text.find(self.bot_token)
+        if open_pos == -1:
+            return StreamingParseResult(normal_text=text, calls=[])
+        calls = []
+        for match in _QWEN4_CALL_RE.finditer(text):
+            item = self._decode_call(match, tools)
+            if item is not None:
+                item.tool_index = len(calls)
+                calls.append(item)
+        return StreamingParseResult(normal_text=text[:open_pos], calls=calls)
+
+    def _schema_param_type(self, param_name: str, param_config: Dict, missing: str = "string") -> str | None:
+        """Inferred kind for streaming routing: only ``string`` streams char by
+        char; every other kind (including undeclared params, which decode
+        JSON-when-it-parses) buffers until the parameter closes."""
+        schema = param_config.get(param_name) if isinstance(param_config, dict) else None
+        return _qwen4_schema_type(schema)
+
+    def _ps_convert_value(self, key: str, raw: str) -> Any:
+        schema = self._ps_param_config.get(key) if isinstance(self._ps_param_config, dict) else None
+        return _qwen4_decode_value(raw, schema)
+
+
 class Gemma4Detector(BaseFormatDetector):
     """FreeToken serving adapter for Gemma4's compact tool-call format."""
     toolcall_opener = "<|tool_call>"
@@ -3725,6 +3885,7 @@ class FunctionCallParser:
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
         "ricursive": RippleDetector,
     }
 

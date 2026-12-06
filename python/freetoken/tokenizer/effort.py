@@ -56,7 +56,10 @@ def effective_efforts(profile: EffortProfile) -> frozenset[str]:
     if not profile.consumes_effort:
         return frozenset()
     if profile.validates or profile.supported != frozenset(KNOWN_REASONING_EFFORTS):
-        return profile.supported
+        vocab = set(profile.supported)
+        if profile.off_supported:
+            vocab.add("off")
+        return frozenset(vocab)
     ladder = GRADED_EFFORT_LADDER if profile.strength_dialect else OPENAI_EFFORT_TRIPLE
     vocab = {name for name in ladder if name in profile.supported}
     if profile.default:
@@ -95,6 +98,12 @@ class EffortProfile:
     validates: bool = False
     strength_dialect: bool = False
     integer_range: tuple[int, int] | None = None
+    #: The template honors an explicit ``reasoning_effort: "off"`` gear
+    #: (rendered distinctly from the baseline). When set, direct ``off``/``none``
+    #: requests are normalized to the ``"off"`` gear instead of dropping to the
+    #: template default; templates that merely interpolate anything (or reject
+    #: the gear) keep today's drop-to-default behavior.
+    off_supported: bool = False
 
 
 @dataclass(frozen=True)
@@ -145,7 +154,7 @@ def quantize_effort(value: Any, profile: EffortProfile) -> str | int | None:
     if position is None:
         return None
     ranked = sorted(
-        (name for name in supported if name != "max"),
+        (name for name in supported if name != "max" and name in EFFORT_SCALE),
         key=lambda name: (abs(EFFORT_SCALE[name] - position), -EFFORT_SCALE[name]),
     )
     if ranked and abs(EFFORT_SCALE[ranked[0]] - position) <= _MAX_QUANTIZE_DISTANCE:
@@ -242,13 +251,25 @@ def probe_effort_profile(
         defaults = [name for name in supported if matches_baseline[name]]
         if defaults:
             default = max(defaults, key=lambda name: EFFORT_SCALE[name])
+    validates = bool(rejected) or (consumes and rejects_unknown)
+    # An explicit "off" gear is only advertised when the template validates its
+    # vocabulary (a non-validating grader would interpolate it verbatim) and
+    # renders it distinctly from the baseline.
+    off_supported = False
+    if validates:
+        try:
+            baseline = render({}, None)
+            off_supported = _renderings_differ(render({"reasoning_effort": "off"}, None), baseline)
+        except Exception:  # noqa: BLE001 -- no "off" gear: off/none requests keep dropping to the default
+            off_supported = False
     return EffortProfile(
         supported=supported,
         default=default,
         consumes_effort=consumes,
-        validates=bool(rejected) or (consumes and rejects_unknown),
+        validates=validates,
         strength_dialect=strength_dialect,
         integer_range=integer_range,
+        off_supported=off_supported,
     )
 
 
