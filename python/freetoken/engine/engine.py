@@ -57,6 +57,23 @@ def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu
         object.__setattr__(config, "cuda_graph_max_bs", 0)
 
 
+def _disable_unsafe_emulation_graphs(config: EngineConfig, model: Any) -> None:
+    """Disable decode graphs when a bound MoE kernel cannot be captured.
+
+    The emulation fallback routes rows in Python (unique + per-expert gather),
+    which syncs and invalidates CUDA-graph capture; serve it eagerly instead.
+    Kernels opt out with ``graph_capture_safe = False`` (absent means capturable).
+    """
+    def capturable(layer) -> bool:
+        return getattr(getattr(layer.quant_method, "kernel", None), "graph_capture_safe", True)
+
+    if any(not capturable(layer) for layer in iter_moe_layers(model)):
+        logger.warning_rank0("a MoE kernel is not graph-capturable (emulation fallback); disabling decode graphs")
+        # Clear explicit sizes too; GraphRunner gives them priority over max_bs, including on rebuild.
+        object.__setattr__(config, "cuda_graph_bs", [])
+        object.__setattr__(config, "cuda_graph_max_bs", 0)
+
+
 def _clamp_decode_batch_to_pools(config: EngineConfig, pool_sizes: list[int]) -> None:
     """Clamp the decode batch so every GPU-decoded layer's routed experts fit in its pool."""
     num_experts = config.model_config.num_experts
@@ -552,6 +569,7 @@ class Engine:
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
+        _disable_unsafe_emulation_graphs(config, self.model)
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 

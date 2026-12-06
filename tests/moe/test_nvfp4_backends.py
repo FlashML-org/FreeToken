@@ -612,6 +612,82 @@ def test_b12x_decode_matches_dequant_reference():
 
 
 @cuda
+def test_emulation_prefill_matches_dequant_reference():
+    """The emulation MoE kernel (dequant + torch grouped GEMM) over native
+    banks with raw routing ids, against the same torch dequant reference the
+    fast kernels check against: the sm_86 fallback must agree with them."""
+    from freetoken.layers.quantization.moe.base import ExpertView
+
+    device = torch.device("cuda")
+    layer = _bound_layer("emulation")
+    cache, ref_sources = _packed_cache(device, "emulation")
+    torch.manual_seed(3)
+    M = 16
+    hidden = torch.randn(M, H, dtype=torch.bfloat16, device=device) / 4
+    topk_ids = torch.randint(0, E, (M, TOPK), dtype=torch.int32, device=device)
+    topk_weights = torch.rand(M, TOPK, dtype=torch.float32, device=device)
+    ref = _ref_moe(ref_sources, 0, hidden, topk_weights, topk_ids)
+
+    cache.materialize_layer(0)
+    cache.copy_missing()
+    views = cache.stage_views(0, 0)
+    view = ExpertView(dict(zip(cache.bank_schema, views)), n=E)
+    out = layer.quant_method.apply(hidden, topk_weights, topk_ids, view, layer=layer, is_prefill=True)
+    _assert_close(out, ref)
+    assert out.dtype == hidden.dtype, "the kernel must preserve the input dtype (a fp32 leak poisons the residual stream)"
+
+
+@cuda
+def test_emulation_decode_matches_dequant_reference_after_prefill_stomp():
+    """The emulation kernel through the slot cache, including the
+    request-B-after-request-A pattern (a layer-1 full-layer prefill between
+    two layer-0 decodes) that must force a miss + reload."""
+    from freetoken.layers.quantization.moe.base import ExpertView
+
+    device = torch.device("cuda")
+    layer = _bound_layer("emulation")
+    cache, ref_sources = _packed_cache(device, "emulation")
+    torch.manual_seed(9)
+    hidden = torch.randn(1, H, dtype=torch.bfloat16, device=device) / 4
+    topk_weights = torch.rand(1, TOPK, dtype=torch.float32, device=device)
+
+    def decode(layer_id, experts):
+        ids = torch.tensor([experts], dtype=torch.int32, device=device)
+        ref = _ref_moe(ref_sources, layer_id, hidden, topk_weights, ids)
+        cache.ensure_experts(layer_id, ids)  # rewrites ids -> slots in place
+        cache.copy_missing()
+        view = ExpertView(dict(zip(cache.bank_schema, cache.pool_bank_views(layer_id))))
+        out = layer.quant_method.apply(hidden, topk_weights, ids, view, layer=layer, is_prefill=False)
+        _assert_close(out, ref)
+        assert out.dtype == hidden.dtype, "the kernel must preserve the input dtype (a fp32 leak poisons the residual stream)"
+
+    decode(0, [3, 5])
+    cache.materialize_layer(1)  # full-layer prefill overwrites every slot (S == E)
+    cache.copy_missing()
+    decode(0, [3, 5])  # must miss + reload, not serve layer-1 bytes
+    decode(1, [1, 2])  # pure hits on the prefilled layer
+
+
+@cuda
+def test_emulation_disables_decode_graphs():
+    """The emulation kernel routes rows in Python (unique + per-expert gather),
+    which syncs and invalidates CUDA-graph capture: binding it must turn decode
+    graphs off (the crash it otherwise causes surfaces only at capture time,
+    long after load, as a store-kernel dtype guard trip)."""
+    from types import SimpleNamespace
+
+    from freetoken.engine.engine import _disable_unsafe_emulation_graphs
+
+    config = SimpleNamespace(cuda_graph_bs=[1, 2, 4], cuda_graph_max_bs=4)
+    _disable_unsafe_emulation_graphs(config, _bound_layer("emulation"))
+    assert config.cuda_graph_bs == [] and config.cuda_graph_max_bs == 0
+
+    config = SimpleNamespace(cuda_graph_bs=[1, 2, 4], cuda_graph_max_bs=4)
+    _disable_unsafe_emulation_graphs(config, _bound_layer("triton"))
+    assert config.cuda_graph_bs == [1, 2, 4] and config.cuda_graph_max_bs == 4
+
+
+@cuda
 def test_dummy_nvfp4_banks_match_the_triton_layout():
     """--use-dummy-weight banks follow the bound kernel's layout (shapes, dtypes, pinning)."""
     from freetoken.moe.expert_banks import build_expert_banks

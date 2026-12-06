@@ -238,7 +238,7 @@ def parse_args(
         if "gemma4" in marker:
             return "gemma4"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
-            return "qwen3_coder"
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -287,7 +287,7 @@ def parse_args(
         ):
             return "deepseekv32"
         if "qwen4" in marker or "qwen3.8-flash" in marker:
-            return "qwen3"
+            return "qwen4"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
         if "glm" in marker:
@@ -688,6 +688,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
@@ -709,13 +710,13 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
             "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
-            "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
+            "<think> for qwen3/qwen4/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
             "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )
@@ -810,11 +811,11 @@ def parse_args(
     parser.add_argument(
         "--nvfp4-backend",
         action=_DeprecatedAlias,
-        new_flag="--quant-backend moe.nvfp4=<marlin|b12x|triton>",
+        new_flag="--quant-backend moe.nvfp4=<marlin|b12x|triton|emulation>",
         convert=_nvfp4_entry,
         default=argparse.SUPPRESS,
-        choices=["auto", "marlin", "flashinfer", "triton"],
-        help="[Deprecated] Use --quant-backend moe.nvfp4=<marlin|b12x|triton> ('flashinfer' is b12x).",
+        choices=["auto", "marlin", "flashinfer", "triton", "emulation"],
+        help="[Deprecated] Use --quant-backend moe.nvfp4=<marlin|b12x|triton|emulation> ('flashinfer' is b12x).",
     )
 
     parser.add_argument(

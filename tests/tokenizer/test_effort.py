@@ -9,6 +9,7 @@ from freetoken.tokenizer.effort import (
     EFFORT_SCALE,
     EffortProfile,
     KNOWN_REASONING_EFFORTS,
+    effective_efforts,
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
@@ -220,3 +221,62 @@ def test_numeric_capability_requires_validation_and_the_whole_range():
         return _numeric_render(kwargs, tools)
 
     assert probe_effort_profile(holes).integer_range is None
+
+
+# --------------------------------------------------------------------------- #
+# Explicit "off" gear (Qwen4): validated templates that render it distinctly.
+# --------------------------------------------------------------------------- #
+def _qwen4_like_render(kwargs, tools):
+    # Accepts only the checkpoint's vocabulary; "off" pre-closes the think block.
+    effort = kwargs.get("reasoning_effort", "high")
+    if effort not in ("xhigh", "high", "low", "off"):
+        raise ValueError(f"Unexpected reasoning effort {effort}")
+    if effort == "off":
+        return "Reasoning effort is set to off.|think-closed"
+    return f"Reasoning effort is set to {effort}.|think-open"
+
+
+def test_probe_learns_an_explicit_off_gear():
+    profile = probe_effort_profile(_qwen4_like_render)
+    assert profile.validates
+    assert profile.supported == frozenset({"xhigh", "high", "low"})
+    assert profile.off_supported
+    assert "off" in effective_efforts(profile)
+    # "off" passes through; "none" is mapped to "off" by sanitize, never by quantize
+    assert quantize_effort("off", profile) == "off"
+    assert quantize_effort("none", profile) is None
+
+
+def test_probe_ignores_off_for_non_validating_templates():
+    # An interpolating template renders "off" distinctly but validates nothing:
+    # preserving it would leak the literal string into the prompt.
+    profile = probe_effort_profile(lambda kw, tools: f"effort={kw.get('reasoning_effort')}")
+    assert not profile.validates
+    assert not profile.off_supported
+    assert "off" not in effective_efforts(profile)
+    assert quantize_effort("off", profile) is None
+
+
+class _Qwen4LikeTokenizer:
+    chat_template = "qwen4-shaped"
+
+    def apply_chat_template(self, messages, tokenize, add_generation_prompt, **kwargs):
+        kwargs.pop("tools", None)
+        return _qwen4_like_render(kwargs, kwargs.get("tools"))
+
+
+def test_render_prompt_preserves_explicit_off_and_maps_none_to_off():
+    manager = TokenizeManager(_Qwen4LikeTokenizer())
+    messages = [{"role": "user", "content": "hi"}]
+    want = _qwen4_like_render({"reasoning_effort": "off"}, None)
+    for kwargs in ({"reasoning_effort": "off"}, {"reasoning_effort": "none"}, {"reasoning_effort": "Off"}):
+        msg = TokenizeMsg(uid=0, text=messages, sampling_params=SamplingParams(), chat_template_kwargs=kwargs)
+        assert manager.render_prompt(msg) == want, kwargs
+
+
+def test_render_prompt_drops_off_without_an_off_gear():
+    manager = TokenizeManager(_Inkling2Tokenizer())
+    msg = TokenizeMsg(uid=0, text=[{"role": "user", "content": "hi"}], sampling_params=SamplingParams(),
+                      chat_template_kwargs={"reasoning_effort": "off"})
+    # unchanged behavior: no off gear, so the request renders the template default
+    assert manager.render_prompt(msg) == _inkling2_render({}, None)
