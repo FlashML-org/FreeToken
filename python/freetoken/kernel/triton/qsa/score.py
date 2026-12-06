@@ -17,7 +17,6 @@ from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 
 # The column axis is sized for the longest context, so most programs of a short context exit at once.
 # Decode and spec verify rows: few programs, one tile each. Prefill rows: more programs to balance rows of different lengths, 8 tiles each to feed the software pipeline.
-# Prefill calls have 128 rows or more at 1M context (128 MiB logits budget), so the decode limit stays below that.
 DECODE_MAX_ROWS = 64
 DECODE_PROGRAMS_PER_SM = 16
 PREFILL_PROGRAMS_PER_SM = 64
