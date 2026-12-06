@@ -138,7 +138,13 @@ class DSparkProposer(Proposer):
         f_rnn = (config.max_running_req + 1) * c.hidden_size * item
         # a block runs up to block_size - 1 positions past the last one a request may take
         rope = (config.max_seq_len + c.block_size) * c.head_dim * 4
-        return verify + prefill + f_rnn + rope, 0
+        # the draft attention's per-step scratch: every request's slot list and the split partials
+        bs, H = config.max_running_req, c.num_heads
+        indices = bs * (config.max_seq_len + c.block_size) * 4
+        dev = torch.cuda.current_device()
+        rows = max(b * decode_kv_split_cap(b, H, c.num_kv_heads, dev, config.kv_format) for b in range(1, bs + 1)) * c.block_size
+        partials = rows * H * (c.head_dim + 1) * 4
+        return verify + prefill + f_rnn + rope + indices + partials, 0
 
     @classmethod
     def target_may_be_windowed(cls, config) -> bool:
