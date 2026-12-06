@@ -133,7 +133,7 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
 @pytest.mark.parametrize("torch_topk", [False, True])
 @pytest.mark.parametrize("programs_per_sm", [None, 1], ids=["default-grid", "strided-grid"])
 # verify rows: scored one program per row, or one program per request
-@pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True)], ids=["per-row", "grouped-4", "grouped-3"])
+@pytest.mark.parametrize("rows_per_req,grouped", [(4, False), (4, True), (3, True), (8, True), (16, True)], ids=["per-row", "grouped-4", "grouped-3", "grouped-8", "grouped-16"])
 def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, torch_topk: bool, programs_per_sm, rows_per_req: int, grouped: bool, monkeypatch):
     from freetoken.kernel.triton.qsa import expand_qsa_block_indices, qsa_mqa_paged
     from freetoken.kernel.triton.qsa import score
@@ -157,6 +157,8 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
         case.q, cache, case.block_table, case.token_to_req, case.query_positions,
         case.seq_lens, RATIO, logits, visible, rows_per_request=rows_per_req if grouped else 1,
     )
+    expected_visible = torch.minimum((case.query_positions + 1) // RATIO, case.seq_lens.index_select(0, case.token_to_req.long()) // RATIO)
+    assert torch.equal(visible, expected_visible)
     written = torch.arange(columns, device=case.device) < visible.unsqueeze(1)
     assert not logits[written].isnan().any(), "the score kernel left visible columns unwritten"
     blocks = torch.empty(rows, BUDGET // RATIO, dtype=torch.int32, device=case.device)

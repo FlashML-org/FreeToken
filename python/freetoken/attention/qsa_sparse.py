@@ -251,7 +251,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         md.seq_lens = self._graph["kvlen"][:bs]
         md.ring_slots = self._graph["table_idx"][:bs]
         md.token_to_req = self._graph["token_to_req"][: bs * self._capture_rows_per_req]
-        md.rows_per_req = self._capture_rows_per_req
+        md.rows_per_req = _uniform_rows([self._capture_rows_per_req])
         md.cu_seqlens = self._graph["cu_seqlens"][: bs + 1]
 
     def _snapshot_decode(self, md: QSASparseMetadata, batch: Batch) -> None:
