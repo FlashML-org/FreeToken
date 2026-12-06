@@ -126,7 +126,7 @@ def markov_logits_kernel(
 
 @triton.jit
 def markov_argmax_finish_kernel(
-    part_val_ptr, part_idx_ptr, num_parts, tokens_ptr, tokens_stride, embed_ptr, inputs_ptr, inputs_stride,
+    part_val_ptr, part_idx_ptr, num_parts, vocab, tokens_ptr, tokens_stride, embed_ptr, inputs_ptr, inputs_stride,
     RANK: tl.constexpr, BLOCK_P: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
@@ -135,6 +135,8 @@ def markov_argmax_finish_kernel(
     vals = tl.load(part_val_ptr + row * num_parts + p, mask=p_ok, other=float("-inf"))
     idx = tl.load(part_idx_ptr + row * num_parts + p, mask=p_ok, other=NO_INDEX)
     token = tl.min(tl.where(vals == tl.max(vals, axis=0), idx, NO_INDEX), axis=0).to(tl.int64)
+    # NOTE: NaN logits match no lane, so clamp before the embedding read
+    token = tl.minimum(token, vocab - 1)
     tl.store(tokens_ptr + row * tokens_stride, token)
     c = tl.arange(0, RANK)
     tl.store(inputs_ptr + row * inputs_stride + RANK + c, tl.load(embed_ptr + token * RANK + c).to(tl.float32))
@@ -211,6 +213,6 @@ def markov_argmax(
             num_warps=4, enable_fp_fusion=False,
         )
     markov_argmax_finish_kernel[(bs,)](
-        part_val, part_idx, parts, tokens, tokens.stride(0), embed, inputs, inputs.stride(0),
+        part_val, part_idx, parts, vocab, tokens, tokens.stride(0), embed, inputs, inputs.stride(0),
         RANK=rank, BLOCK_P=triton.next_power_of_2(parts), num_warps=4,
     )
