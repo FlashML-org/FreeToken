@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, List
 import torch
 
 from freetoken.engine.sample import make_device_tensor
-from freetoken.kernel.triton.attention import extend_paged_attention
+from freetoken.kernel.triton.attention import decode_kv_split_cap, decode_paged_attention, extend_paged_attention, gather_kv_indices
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.utils import init_logger
 
@@ -98,7 +98,7 @@ def window_context(table: torch.Tensor, rows: torch.Tensor, starts: torch.Tensor
     lengths = torch.clamp(p, max=window)
     pos = (starts.view(-1, 1) - window + torch.arange(window, device=dev)).clamp(min=0)
     slots = to_window_slot(table[rows.view(-1, 1), pos]).view(-1)
-    indptr = torch.cat([torch.arange(bs, device=dev, dtype=torch.int32) * window + (window - lengths), p.new_zeros(1)])
+    indptr = torch.cat([torch.arange(bs, device=dev, dtype=torch.int32) * window + (window - lengths), p.new_full((1,), bs * window)])
     return indptr, slots, lengths
 
 
@@ -241,6 +241,45 @@ class DSparkProposer(Proposer):
 
     def block_attention(self, rows: torch.Tensor, starts: torch.Tensor):
         """``attend(layer, q, k, v)`` for the draft's block forward: the block's own keys plus the context below each start."""
+        if self.width < self.block:
+            # the verify allocates slots for k + 1 rows only, so the later block rows have none to store their K/V in
+            return self.extend_block_attention(rows, starts)
+        c, kv, table = self.draft_config, self.ctx.kv_cache, self.ctx.page_table
+        bs, block, dev = rows.shape[0], self.block, rows.device
+        H, Hkv, D = c.num_heads, c.num_kv_heads, c.head_dim
+        qo_indptr = torch.arange(bs + 1, device=dev, dtype=torch.int32) * block
+        # NOTE: the scheduler allocates the verify rows' slots before the draft step; post_verify overwrites the block K/V stored here
+        out_loc = table[rows.view(-1, 1), starts.view(-1, 1) + torch.arange(block, device=dev)].view(-1)
+        ends = (starts + block).to(torch.int32)
+        full_indptr = torch.cat([ends.new_zeros(1), ends.cumsum(0, dtype=torch.int32)])
+        full_indices = torch.empty(bs * table.shape[1], dtype=torch.int32, device=dev)
+        gather_kv_indices(table, rows, full_indptr.view(1, -1), full_indices.view(1, -1))
+        local_window = c.window + block
+        local_indptr, local_indices, n_local = window_context(table, rows, starts + block, local_window, kv.translate_loc_from_full_to_swa)
+        # every row sits at the block's last key, so it sees the whole block
+        full_pos, local_pos = ((n - 1).repeat_interleave(block) for n in (ends, n_local))
+        splits = decode_kv_split_cap(bs, H, Hkv, dev.index, kv.kv_format)
+        logits = torch.empty(bs * block, H, splits, D, dtype=torch.float32, device=dev)
+        lse = torch.empty(bs * block, H, splits, dtype=torch.float32, device=dev)
+
+        def attend(layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+            kv_layer = self.kv_base + layer
+            local = layer in c.local_layers
+            kv.store_kv(k.flatten(1), v.flatten(1), out_loc, kv_layer)
+            return decode_paged_attention(
+                q, kv.k_cache(kv_layer).view(-1, Hkv, D), kv.v_cache(kv_layer).view(-1, Hkv, D),
+                local_indptr if local else full_indptr, local_indices if local else full_indices,
+                local_pos if local else full_pos, logits, lse, D**-0.5,
+                # the slot list already holds just the window; the same window here only bounds the split count
+                sliding_window=local_window if local else None,
+                kv_format=kv.kv_format, k_scale=kv.k_scale(kv_layer), v_scale=kv.v_scale(kv_layer),
+                qo_indptr=qo_indptr, max_q_len=block,
+            )
+
+        return attend
+
+    def extend_block_attention(self, rows: torch.Tensor, starts: torch.Tensor):
+        """:meth:`block_attention` with the block's K/V kept out of the pool."""
         c, kv, table = self.draft_config, self.ctx.kv_cache, self.ctx.page_table
         bs, block, dev = rows.shape[0], self.block, rows.device
         qo_indptr = torch.arange(bs + 1, device=dev, dtype=torch.int32) * block
