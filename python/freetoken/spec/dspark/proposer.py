@@ -15,7 +15,7 @@ from typing import TYPE_CHECKING, ClassVar, List
 import torch
 
 from freetoken.engine.sample import make_device_tensor
-from freetoken.kernel.triton.attention import decode_kv_split_cap, decode_paged_attention, extend_paged_attention, gather_kv_indices
+from freetoken.kernel.triton.attention import MAX_DECODE_ROWS, decode_kv_split_cap, decode_paged_attention, extend_paged_attention, gather_kv_indices
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.utils import init_logger
 
@@ -241,8 +241,9 @@ class DSparkProposer(Proposer):
 
     def block_attention(self, rows: torch.Tensor, starts: torch.Tensor):
         """``attend(layer, q, k, v)`` for the draft's block forward: the block's own keys plus the context below each start."""
-        if self.width < self.block:
-            # the verify allocates slots for k + 1 rows only, so the later block rows have none to store their K/V in
+        if self.width < self.block or self.block > MAX_DECODE_ROWS:
+            # the verify allocates slots for k + 1 rows only, so the later block rows have none to store their K/V in;
+            # and the decode kernel takes at most MAX_DECODE_ROWS rows per request
             return self.extend_block_attention(rows, starts)
         c, kv, table = self.draft_config, self.ctx.kv_cache, self.ctx.page_table
         bs, block, dev = rows.shape[0], self.block, rows.device
