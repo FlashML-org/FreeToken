@@ -153,7 +153,7 @@ def tokenize_worker(
     from .detokenize import DetokenizeManager
     from .tokenize import TokenizeManager
 
-    tokenize_manager = TokenizeManager(tokenizer, get_mm_processor(tokenizer_path, mm))
+    tokenize_manager = TokenizeManager(tokenizer, get_mm_processor(tokenizer_path, mm), model_path=tokenizer_path)
     detokenize_manager = DetokenizeManager(
         tokenizer, load_eos_token_ids(tokenizer_path, tokenizer)
     )
