@@ -15,11 +15,16 @@ import triton.language as tl
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 
 
-_PROGRAMS_PER_SM = 64
+# The column axis is sized for the longest context, so most programs of a short context exit at once.
+# Decode and spec verify rows: few programs, one tile each. Prefill rows: more programs to balance rows of different lengths, 8 tiles each to feed the software pipeline.
+# Prefill calls have 128 rows or more at 1M context (128 MiB logits budget), so the decode limit stays below that.
+DECODE_MAX_ROWS = 64
+DECODE_PROGRAMS_PER_SM = 16
+PREFILL_PROGRAMS_PER_SM = 64
 
 
 @functools.cache
-def _sm_count(device_index: int) -> int:
+def sm_count(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
@@ -172,11 +177,12 @@ def qsa_mqa_paged(
     BLOCK_N = 64
     BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
     MAX_N = max(16, triton.next_power_of_2(q.shape[1]))
-    # Tuned on GB300: larger row batches provide enough parallelism to reuse Q.
-    tiles_per_program = 1 if q.shape[0] <= 32 else 8
-    # The column axis is sized for the longest context: cap the programs at 64 per SM in total and let each one stride over the chunks.
+    if q.shape[0] <= DECODE_MAX_ROWS:
+        tiles_per_program, programs_per_sm = 1, DECODE_PROGRAMS_PER_SM
+    else:
+        tiles_per_program, programs_per_sm = 8, PREFILL_PROGRAMS_PER_SM
     chunks = triton.cdiv(columns, BLOCK_N * tiles_per_program)
-    programs = min(chunks, triton.cdiv(_PROGRAMS_PER_SM * _sm_count(q.device.index), q.shape[0]))
+    programs = min(chunks, triton.cdiv(programs_per_sm * sm_count(q.device.index), q.shape[0]))
     _qsa_mqa_paged_kernel[(q.shape[0], programs)](
         q,
         k_cache,

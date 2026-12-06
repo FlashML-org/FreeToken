@@ -138,7 +138,7 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
 
     if programs_per_sm is not None:
         # fewer programs than column chunks, so each program strides over several
-        monkeypatch.setattr(score, "_PROGRAMS_PER_SM", programs_per_sm)
+        monkeypatch.setattr(score, "DECODE_PROGRAMS_PER_SM", programs_per_sm)
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=4, max_running_req=2)
