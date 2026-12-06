@@ -203,19 +203,21 @@ class HybridSWAKVCache(BaseKVCachePool):
         self._swa_free = self._swa_free[n:]
         self.full_to_swa_index_mapping[full_indices.to(torch.int64)] = swa.to(torch.int64)
 
-    def free_swa(self, full_indices: torch.Tensor) -> None:
+    def free_swa(self, full_indices: torch.Tensor, all_mapped: bool = False) -> None:
         """Return the swa slots backing ``full_indices`` to the free-list and reset their
         mapping entries to the 0 sentinel. Never touches the full pool; idempotent over the
-        sentinel (already-freed entries are filtered by ``> 0``). == sglang free_swa."""
+        sentinel (already-freed entries are filtered by ``> 0``). == sglang free_swa.
+        ``all_mapped``: every entry holds a live slot, so skip the filter and its device sync."""
         assert self._swa_paged, "free_swa requires the global-paged SWA mode"
         if full_indices.numel() == 0:
             return
         fi = full_indices.to(torch.int64)
         swa = self.full_to_swa_index_mapping[fi]
-        swa = swa[swa > 0]
+        if not all_mapped:
+            swa = swa[swa > 0]
         if swa.numel():
             self._swa_free = torch.cat([self._swa_free, swa.to(torch.int32)])
-        self.full_to_swa_index_mapping[fi] = 0
+        self.full_to_swa_index_mapping.index_fill_(0, fi, 0)
 
     def swa_available_size(self) -> int:
         return int(self._swa_free.numel())
@@ -250,19 +252,20 @@ class HybridSWAKVCache(BaseKVCachePool):
         tier.mapping[full_indices.to(torch.int64)] = tier.free[:n].to(torch.int64)
         tier.free = tier.free[n:]
 
-    def free_window(self, level: int, full_indices: torch.Tensor) -> None:
-        """Return the tier-``level`` rows behind ``full_indices``; idempotent over the sentinel."""
+    def free_window(self, level: int, full_indices: torch.Tensor, all_mapped: bool = False) -> None:
+        """Return the tier-``level`` rows behind ``full_indices``; idempotent over the sentinel unless ``all_mapped`` (see free_swa)."""
         if level == 1:
-            return self.free_swa(full_indices)
+            return self.free_swa(full_indices, all_mapped)
         if full_indices.numel() == 0:
             return
         tier = self._tier(level)
         fi = full_indices.to(torch.int64)
         rows = tier.mapping[fi]
-        rows = rows[rows > 0]
+        if not all_mapped:
+            rows = rows[rows > 0]
         if rows.numel():
             tier.free = torch.cat([tier.free, rows.to(torch.int32)])
-        tier.mapping[fi] = 0
+        tier.mapping.index_fill_(0, fi, 0)
 
     def window_available_size(self, level: int) -> int:
         return self.swa_available_size() if level == 1 else int(self._tier(level).free.numel())
