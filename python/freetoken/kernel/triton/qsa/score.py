@@ -193,7 +193,9 @@ def qsa_mqa_paged(
     if not q.shape[0] or not columns:
         return logits, visible_blocks
     BLOCK_N = 64
-    BLOCK_D = max(16, triton.next_power_of_2(q.shape[2]))
+    fp8 = k_cache.dtype == torch.uint8
+    # the fp8 dot takes K >= 32, the bf16 one K >= 16
+    BLOCK_D = max(32 if fp8 else 16, triton.next_power_of_2(q.shape[2]))
     heads_p = triton.next_power_of_2(q.shape[1])
     row_slots = max(triton.next_power_of_2(rows_per_request), triton.cdiv(16, heads_p))
     groups = q.shape[0] // rows_per_request
@@ -238,7 +240,7 @@ def qsa_mqa_paged(
         ROW_SLOTS=row_slots,
         HEADS_P=heads_p,
         COMPRESS_RATIO=compress_ratio,
-        FP8=k_cache.dtype == torch.uint8,
+        FP8=fp8,
         num_warps=2,
     )
     return logits, visible_blocks
