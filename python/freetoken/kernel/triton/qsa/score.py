@@ -31,7 +31,7 @@ def sm_count(device_index: int) -> int:
 
 @triton.jit
 def _e4m3_operand(codes):
-    """e4m3 codes as a dot operand: fp8 on sm_89+, decoded to bf16 below (exact, so both dots give the same products)."""
+    """e4m3 codes as a dot operand: fp8 on sm_89+ (an e4m3 MMA on sm_89 / sm_120, Triton converts to f16 on sm_90 / sm_100), decoded to bf16 below; the products are exact either way."""
     if e4m3_native_cx():
         return codes.to(tl.float8e4nv, bitcast=True)
     else:
@@ -194,7 +194,7 @@ def qsa_mqa_paged(
         return logits, visible_blocks
     BLOCK_N = 64
     fp8 = k_cache.dtype == torch.uint8
-    # the fp8 dot takes K >= 32, the bf16 one K >= 16
+    # Triton's fp8 dot takes K >= 32, its bf16 dot K >= 16
     BLOCK_D = max(32 if fp8 else 16, triton.next_power_of_2(q.shape[2]))
     heads_p = triton.next_power_of_2(q.shape[1])
     row_slots = max(triton.next_power_of_2(rows_per_request), triton.cdiv(16, heads_p))
@@ -241,6 +241,7 @@ def qsa_mqa_paged(
         HEADS_P=heads_p,
         COMPRESS_RATIO=compress_ratio,
         FP8=fp8,
+        # with more warps Hopper takes wgmma, whose fp8 accumulation is not exact
         num_warps=2,
     )
     return logits, visible_blocks
