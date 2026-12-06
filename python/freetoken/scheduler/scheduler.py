@@ -25,6 +25,7 @@ from freetoken.message import (
 )
 from freetoken.utils import (
     init_logger,
+    limit_torch_threads,
     load_eos_token_ids,
     load_tokenizer,
     load_toolcall_anchor_id,
@@ -308,6 +309,7 @@ class Scheduler(SchedulerIOMixin):
 
     @torch.inference_mode()
     def run_forever(self) -> NoReturn:
+        limit_torch_threads()
         # DSV4 (owned-KV) decode reads its per-token window/cmp/idx slot maps off the attention
         # backend's per-batch SNAPSHOT (staged in prepare_for_replay right before the replay, on
         # the same stream, like the generic out_loc copy_from), not the live slot maps -- so the

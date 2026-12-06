@@ -22,7 +22,6 @@ import math
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, List, Protocol, Sequence, Tuple
 
-import numpy as np
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
@@ -720,22 +719,23 @@ class PLELayer(BaseOP):
     def _prefill_indices(self, lens: List[int], device: torch.device):
         """Columns of the packed history: this forward's outputs, the state block, the next state block."""
         state_len = self.state_len
-        counts = np.asarray(lens, dtype=np.int64)
-        pad = np.arange(len(lens), dtype=np.int64) * state_len
-        base = np.cumsum(counts) - counts + pad
-        span = np.arange(state_len, dtype=np.int64)
-        n_out, n_state = int(counts.sum()), len(lens) * state_len
-        packed = torch.empty(n_out + 2 * n_state, dtype=torch.int64, pin_memory=torch.cuda.is_available())
-        # numpy, not CPU torch: torch's repeat_interleave (2+ requests) and big elementwise ops start the OpenMP pool
-        np.concatenate(
+        counts = torch.tensor(lens, dtype=torch.int64)
+        cu = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        pad = torch.arange(len(lens), dtype=torch.int64) * state_len
+        base = cu[:-1] + pad
+        out_index = torch.arange(int(cu[-1])) + torch.repeat_interleave(pad, counts)
+        span = torch.arange(state_len, dtype=torch.int64)
+        packed = torch.cat(
             [
-                np.arange(n_out) + np.repeat(pad, counts),
-                (base[:, None] + span).reshape(-1),
-                ((base + counts)[:, None] + span).reshape(-1),
-            ],
-            out=packed.numpy(),
+                out_index,
+                (base.unsqueeze(1) + span).reshape(-1),
+                ((base + counts).unsqueeze(1) + span).reshape(-1),
+            ]
         )
+        if torch.cuda.is_available():
+            packed = packed.pin_memory()
         packed = packed.to(device, non_blocking=True)
+        n_out, n_state = out_index.numel(), len(lens) * state_len
         return packed[:n_out], packed[n_out : n_out + n_state], packed[n_out + n_state :]
 
 

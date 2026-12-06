@@ -1,12 +1,16 @@
 from __future__ import annotations
 
 import functools
+import os
 from contextlib import contextmanager
 from typing import TYPE_CHECKING
+
+from .logger import init_logger
 
 if TYPE_CHECKING:
     import torch
 
+logger = init_logger(__name__)
 
 _FLOAT_DTYPE_ALIASES = {"fp32": "float32", "fp16": "float16", "bf16": "bfloat16"}
 
@@ -89,3 +93,14 @@ def maybe_run_parallel(aux_fn, main_fn, start_event: torch.cuda.Event, done_even
     main_out = main_fn()
     done_event.wait()
     return aux_out, main_out
+
+
+def limit_torch_threads() -> None:
+    """Run torch CPU ops on one thread while serving, unless OMP_NUM_THREADS is set."""
+    import torch
+
+    # after a multi-threaded CPU op the OpenMP workers spin, taking the scheduler's CPU and a container's CPU quota
+    if "OMP_NUM_THREADS" in os.environ or torch.get_num_threads() == 1:
+        return
+    logger.info_rank0(f"torch CPU threads: {torch.get_num_threads()} -> 1 for serving (set OMP_NUM_THREADS to override)")
+    torch.set_num_threads(1)
