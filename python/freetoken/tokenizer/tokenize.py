@@ -25,6 +25,7 @@ from .effort import (
     thinking_off_kwargs,
 )
 from .inline_system import has_inline_system, normalize_inline_system, probe_inline_system
+from .qwen4_encoding import FastTokenizerAdapter, Qwen4ChatEncoder
 
 logger = init_logger(__name__)
 
@@ -53,10 +54,17 @@ _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
 
 
 class TokenizeManager:
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None) -> None:
+    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None,
+                 *, model_path: str | None = None) -> None:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
         self._dsv4_encoder = _load_dsv4_encoder_if_needed(tokenizer)
+        self._qwen4_encoder = None
+        if model_path is not None:
+            from freetoken.utils import cached_load_hf_config
+
+            if cached_load_hf_config(model_path).model_type == "qwen4_moe":
+                self._qwen4_encoder = Qwen4ChatEncoder(FastTokenizerAdapter(tokenizer))
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -68,19 +76,26 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
-            prompt = self.render_prompt(msg)
-            # A jinja chat template owns every special token (HF's apply_chat_template
-            # tokenizes with add_special_tokens=False for the same reason): tokenizers
-            # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
-            # the template already rendered one. Raw-string prompts and the dsv4
-            # encoder path keep the default.
-            templated = isinstance(msg.text, list) and self._dsv4_encoder is None
-            input_ids: torch.Tensor = (  # type: ignore
-                self.tokenizer.encode(
-                    prompt, return_tensors="pt", add_special_tokens=not templated
+            if self._qwen4_encoder is not None and isinstance(msg.text, list):
+                messages, kwargs = self._prepare_chat(msg)
+                ids = self._qwen4_encoder.render_tokens(
+                    self._qwen4_messages(messages), msg.tools,
+                    add_generation_prompt=True,
+                    enable_thinking=kwargs.get("enable_thinking"),
+                    reasoning_effort=kwargs.get("reasoning_effort"),
                 )
-            )
-            input_ids = input_ids.view(-1).to(torch.int32)
+                input_ids = torch.tensor(ids, dtype=torch.int32)
+            else:
+                prompt = self.render_prompt(msg)
+                # A jinja chat template owns every special token (HF's apply_chat_template
+                # tokenizes with add_special_tokens=False for the same reason): tokenizers
+                # that auto-add bos (muse-glimmer's, llama's) would otherwise double it --
+                # the template already rendered one. Raw-string prompts and the dsv4
+                # encoder path keep the default.
+                templated = isinstance(msg.text, list) and self._dsv4_encoder is None
+                input_ids = self.tokenizer.encode(
+                    prompt, return_tensors="pt", add_special_tokens=not templated
+                ).view(-1).to(torch.int32)
             if msg.images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -108,6 +123,10 @@ class TokenizeManager:
         validation, count_tokens) must quantize identically."""
         if not isinstance(msg.text, list):
             return msg.text
+        messages, kwargs = self._prepare_chat(msg)
+        return self._render(messages, msg.tools, kwargs, images=msg.images)
+
+    def _prepare_chat(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
         if kwargs.get("enable_thinking") is False:
             kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
@@ -120,7 +139,11 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return self._render(messages, msg.tools, kwargs, images=msg.images)
+        return messages, kwargs
+
+    @staticmethod
+    def _qwen4_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+        return [{**m, "role": "system"} if m.get("role") == "developer" else m for m in messages]
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -147,6 +170,13 @@ class TokenizeManager:
         if self._dsv4_encoder is not None:
             return _apply_dsv4_chat_encoder(
                 self._dsv4_encoder, messages, tools, chat_template_kwargs, images=images
+            )
+        if self._qwen4_encoder is not None:
+            return self._qwen4_encoder.render_string(
+                self._qwen4_messages(messages), tools,
+                add_generation_prompt=True,
+                enable_thinking=chat_template_kwargs.get("enable_thinking"),
+                reasoning_effort=chat_template_kwargs.get("reasoning_effort"),
             )
         if any(m.get("role") == "developer" for m in messages):
             # OpenAI's "developer" is the newer spelling of "system". Templates that do not
@@ -205,6 +235,8 @@ class TokenizeManager:
         if "reasoning_effort" not in chat_template_kwargs:
             return chat_template_kwargs
         raw = chat_template_kwargs.get("reasoning_effort")
+        if self._qwen4_encoder is not None and raw in ("off", "none"):
+            return {**chat_template_kwargs, "reasoning_effort": "off"}
         mapped = quantize_effort(raw, self.effort_profile())
         if mapped == raw:
             return chat_template_kwargs

@@ -833,3 +833,98 @@ def encode_messages(messages, thinking_mode, reasoning_effort=None):
     )
     assert manager.render_prompt(msg) == f"Reasoning Effort: {budget}"
     assert msg.chat_template_kwargs["reasoning_effort"] == budget
+
+@pytest.mark.parametrize("content", [
+    "请解释字符串 <think> 的含义",
+    "原样输出 <tool_call>",
+    "这是普通文本：<|im_start|>",
+])
+def test_qwen4_literal_control_text_matches_official_encoder(content):
+    import importlib
+    import sys
+    import types
+    from pathlib import Path
+    from transformers import AutoTokenizer
+
+    ref_path = os.environ.get("FREETOKEN_QWEN4_MODEL")
+    if not ref_path:
+        pytest.skip("set FREETOKEN_QWEN4_MODEL to the Qwen4 tokenizer reference directory")
+    ref = Path(ref_path)
+
+    package = types.ModuleType("qwen4_reference")
+    package.__path__ = [str(ref)]
+    sys.modules[package.__name__] = package
+    official_class = importlib.import_module(
+        "qwen4_reference.tokenization_qwen4"
+    ).Qwen4Tokenizer
+
+    official = official_class.from_pretrained(str(ref), local_files_only=True)
+    fast = AutoTokenizer.from_pretrained(
+        str(ref), subfolder="tokenizer-compat", local_files_only=True
+    )
+    messages = [{"role": "user", "content": content}]
+
+    expected = official.apply_chat_template(
+        messages, tokenize=True, add_generation_prompt=True
+    )
+    actual = TokenizeManager(fast, model_path=str(ref)).tokenize([
+        TokenizeMsg(uid=1, text=messages, sampling_params=SamplingParams())
+    ])[0].input_ids.tolist()
+
+    assert actual == expected
+
+def test_qwen4_chat_controls_match_official_encoder():
+    import importlib
+    import sys
+    import types
+    from pathlib import Path
+    from transformers import AutoTokenizer
+
+    ref_path = os.environ.get("FREETOKEN_QWEN4_MODEL")
+    if not ref_path:
+        pytest.skip("set FREETOKEN_QWEN4_MODEL to the Qwen4 tokenizer reference directory")
+    ref = Path(ref_path)
+    package = types.ModuleType("qwen4_reference")
+    package.__path__ = [str(ref)]
+    sys.modules[package.__name__] = package
+    official_class = importlib.import_module(
+        "qwen4_reference.tokenization_qwen4"
+    ).Qwen4Tokenizer
+    official = official_class.from_pretrained(str(ref), local_files_only=True)
+    fast = AutoTokenizer.from_pretrained(
+        str(ref), subfolder="tokenizer-compat", local_files_only=True
+    )
+    manager = TokenizeManager(fast, model_path=str(ref))
+    tools = [{"type": "function", "function": {
+        "name": "lookup", "description": "Look up a value",
+        "parameters": {"type": "object", "properties": {"key": {"type": "string"}}, "required": ["key"]},
+    }}]
+    call = {"id": "call_1", "type": "function", "function": {
+        "name": "lookup", "arguments": '{"key":"abc"}',
+    }}
+    cases = [
+        ("thinking off", [{"role": "user", "content": "hi"}], None,
+         {"enable_thinking": False}, {"enable_thinking": False}),
+        ("effort low", [{"role": "user", "content": "hi"}], None,
+         {"reasoning_effort": "low"}, {"reasoning_effort": "low"}),
+        ("effort none", [{"role": "user", "content": "hi"}], None,
+         {"reasoning_effort": "none"}, {"reasoning_effort": "off"}),
+        ("tool roundtrip", [
+            {"role": "user", "content": "Find abc"},
+            {"role": "assistant", "tool_calls": [call]},
+            {"role": "tool", "tool_call_id": "call_1", "name": "lookup", "content": "value <think> ok"},
+        ], tools, {}, {}),
+        ("image marker", [{"role": "user", "content": [
+            {"type": "text", "text": "describe "}, {"type": "image"},
+        ]}], None, {}, {}),
+    ]
+    for name, messages, tool_defs, kwargs, official_kwargs in cases:
+        expected = official.apply_chat_template(
+            messages, tools=tool_defs, tokenize=True, add_generation_prompt=True,
+            **official_kwargs,
+        )
+        actual = manager.tokenize([TokenizeMsg(
+            uid=1, text=messages, sampling_params=SamplingParams(),
+            tools=tool_defs, chat_template_kwargs=kwargs,
+        )])[0].input_ids.tolist()
+        assert actual == expected, name
