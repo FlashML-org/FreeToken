@@ -18,6 +18,7 @@ class QuantKind(Enum):
     FP8_TENSOR = "fp8_tensor"
     FP8_BLOCK = "fp8_block"
     MXFP8 = "mxfp8"
+    INT8_GROUP = "int8_group"
     NVFP4 = "nvfp4"
     MXFP4 = "mxfp4"
     GGUF = "gguf"
@@ -31,6 +32,7 @@ FP8_BLOCK = 128  # DeepSeek-V3 style square block; V4.1 exports 32x32
 FP8_BLOCK_SIZES = (32, 128)
 NVFP4_GROUP = 16
 MX_GROUP = 32
+INT8_GROUP = 32
 
 
 @dataclass(frozen=True)
@@ -98,6 +100,10 @@ def fp8_block_size(scheme: QuantScheme) -> int:
 
 def mxfp8_scheme() -> QuantScheme:
     return QuantScheme(QuantKind.MXFP8, WeightDesc("e4m3", (1, MX_GROUP), "e8m0"), {"weight", "weight_scale_inv"})
+
+
+def int8_group_scheme() -> QuantScheme:
+    return QuantScheme(QuantKind.INT8_GROUP, WeightDesc("int8", (1, INT8_GROUP), "bf16"), {"weight", "weight_scale"})
 
 
 def nvfp4_scheme(*, input_scale: bool) -> QuantScheme:

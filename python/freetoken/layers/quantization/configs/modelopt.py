@@ -5,7 +5,7 @@ from typing import Any, ClassVar
 from ..names import ancestors, name_set
 from ..registry import register_dialect
 from ..scheme import QuantKind, QuantScheme
-from ..scheme import fp8_block_scheme, fp8_tensor_scheme, mxfp8_scheme, nvfp4_scheme
+from ..scheme import fp8_block_scheme, fp8_tensor_scheme, int8_group_scheme, mxfp8_scheme, nvfp4_scheme
 from .base import QuantConfig, Stored
 
 
@@ -23,12 +23,14 @@ class ModelOptConfig(QuantConfig):
         "FP8_PER_CHANNEL_PER_TOKEN": fp8_tensor_scheme("fp32", per_row=True),
         "FP8_PB_WO": fp8_block_scheme("fp32"),
         "MXFP8": mxfp8_scheme(),
+        "INT8_PB_WO": int8_group_scheme(),
     }
     STORAGE: ClassVar[dict[QuantKind, dict[str, str | Stored]]] = {
         QuantKind.FP8_TENSOR: {"weight": "weight", "weight_scale": "weight_scale", "input_scale": "input_scale"},
         QuantKind.FP8_BLOCK: {"weight": "weight", "weight_scale_inv": "weight_scale_inv"},
         # same e8m0 codes under either name: MiniMax-M3 exports weight_scale_inv, Qwen3.8-Flash-Next weight_scale
         QuantKind.MXFP8: {"weight": "weight", "weight_scale_inv": Stored("weight_scale_inv", aliases=("weight_scale",))},
+        QuantKind.INT8_GROUP: {"weight": "weight", "weight_scale": "weight_scale"},
         QuantKind.NVFP4: {"weight": "weight", "weight_scale": "weight_scale", "weight_global": "weight_scale_2", "input_scale": "input_scale"},
     }
 
