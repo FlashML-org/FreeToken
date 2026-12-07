@@ -32,6 +32,8 @@ LEGACY_FORMAT = {
     (QuantKind.NVFP4, "triton"): "nvfp4",
     # same banks as triton, plus the resident input scales; a "nvfp4" file reads back as triton
     (QuantKind.NVFP4, "w4a4"): "nvfp4",
+    # same banks as triton; the dequant runs in the forward, a "nvfp4" file reads back as triton
+    (QuantKind.NVFP4, "emulation"): "nvfp4",
     (QuantKind.NVFP4, "marlin"): "nvfp4_marlin",
     (QuantKind.NVFP4, "b12x"): "nvfp4_b12x",
     (QuantKind.MXFP4, "triton_gptoss"): "mxfp4_triton",

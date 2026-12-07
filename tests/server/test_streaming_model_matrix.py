@@ -78,6 +78,10 @@ CALL_BLOCKS = {
         "<tool_call><function=read><parameter=filePath>/tmp/test_calc.py</parameter>"
         "</function></tool_call>"
     ),
+    "qwen4": (
+        "<tool_call>\n<function=read>\n<parameter=filePath>\n/tmp/test_calc.py\n</parameter>\n"
+        "</function>\n</tool_call>"
+    ),
     "glm47": (
         "<tool_call>read<arg_key>filePath</arg_key><arg_value>/tmp/test_calc.py</arg_value></tool_call>"
     ),
@@ -116,6 +120,7 @@ MARKUP_MARKERS = {
     "qwen25": ["<tool_call>", "</tool_call>"],
     "ricursive": ["<tool_call>", "</tool_call>"],
     "qwen3_coder": ["<tool_call>", "<function="],
+    "qwen4": ["<tool_call>", "</tool_call>"],
     "glm47": ["<arg_key>", "<arg_value>", "</tool_call>"],
     "gemma4": ["<|tool_call>", "<tool_call|>"],
     "minimax": ["<minimax:tool_call>", "<invoke"],
