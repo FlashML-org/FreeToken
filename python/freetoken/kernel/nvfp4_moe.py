@@ -220,8 +220,13 @@ _PREFILL_TUNING = {
     ("geforce", (12, 0)): _TUNING_GEFORCE,
     ("geforce", None): replace(_TUNING_GEFORCE, tiles=_PREFILL_TILES_H100),
 }
-# steps while the Gluon kernel runs BLOCK_SIZE_M >= 64, from an RTX PRO 6000 sweep; classes without an entry keep the Triton steps
-_PREFILL_BLOCK_M_STEPS_GLUON = ((3.0, (16, 36, 96)),)
+# (rho class, compute capability) -> BLOCK_SIZE_M steps while the Gluon kernel runs BLOCK_SIZE_M >= 64;
+# classes without an entry keep the Triton steps
+_PREFILL_BLOCK_M_STEPS_GLUON = {
+    ("pro", (12, 0)): (16, 36, 96),
+    ("wide", (12, 0)): (16, 36, 96),
+    ("geforce", (8, 9)): (16, 128, _INF),
+}
 
 
 # Gluon prefill GEMM tiles: BLOCK_SIZE_N -> (BLOCK_SIZE_K, setmaxnreg of the loader / decode warps)
@@ -238,6 +243,16 @@ def _gluon_prefill_config(N: int, block_m: int, mul_routed_weight: bool) -> Dict
     return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=block_n, BLOCK_SIZE_K=block_k, GROUP_SIZE_M=8,
                 STAGES=3 if persistent else 2, W_STAGES=4, PERSISTENT=persistent, DECODE_WARPS=4, MMA_WARPS_N=4,
                 LOAD_REGS=load_regs, DECODE_REGS=decode_regs, num_warps=8)
+
+
+def _gluon_prefill_config_sm89(K: int, block_m: int, rho_class: str) -> Dict[str, Any]:
+    if block_m >= 128:
+        return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
+                    GROUP_SIZE_M=8, STAGES=2, MMA_WARPS_N=8, num_warps=8)
+    # GeForce sm_89 fits 3 CTAs/SM with BK=64 (25 KB SMEM); pro sm_89 (L4) wins with BK=128 to halve barriers
+    block_k = 64 if rho_class == "geforce" or K % 128 != 0 else 128
+    return dict(BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=128, BLOCK_SIZE_K=block_k,
+                GROUP_SIZE_M=8, STAGES=2, MMA_WARPS_N=4, num_warps=4)
 
 
 @functools.lru_cache(maxsize=None)
@@ -264,12 +279,17 @@ def _device_rho(device_index: int) -> float:
 
 
 @functools.lru_cache(maxsize=None)
+def _device_rho_class(device_index: int) -> str:
+    rho = _device_rho(device_index)
+    return "wide" if rho >= 8.0 else "pro" if rho >= 3.0 else "geforce"
+
+
+@functools.lru_cache(maxsize=None)
 def _prefill_tuning(device_index: int) -> _PrefillTuning:
     if is_rocm():
         # TODO: tune for AMD GPUs; they keep the H100 tuning
         return _TUNING_H100
-    rho = _device_rho(device_index)
-    rho_class = "wide" if rho >= 8.0 else "pro" if rho >= 3.0 else "geforce"
+    rho_class = _device_rho_class(device_index)
     cc = torch.cuda.get_device_capability(device_index)
     return _PREFILL_TUNING.get((rho_class, cc), _PREFILL_TUNING[(rho_class, None)])
 
@@ -277,9 +297,9 @@ def _prefill_tuning(device_index: int) -> _PrefillTuning:
 @functools.lru_cache(maxsize=None)
 def _prefill_block_m_steps(device_index: int) -> Tuple[float, float, float]:
     steps = _prefill_tuning(device_index).steps
-    if _gluon_prefill(device_index) is not None and torch.cuda.get_device_capability(device_index) == (12, 0):
-        rho = _device_rho(device_index)
-        steps = next((s for min_rho, s in _PREFILL_BLOCK_M_STEPS_GLUON if rho >= min_rho), steps)
+    if _gluon_prefill(device_index) is not None:
+        key = (_device_rho_class(device_index), torch.cuda.get_device_capability(device_index))
+        steps = _PREFILL_BLOCK_M_STEPS_GLUON.get(key, steps)
     return steps
 
 
@@ -341,11 +361,10 @@ def prefill_gemm(
 ) -> None:
     gluon = _gluon_prefill(a.device.index)
     if gluon is not None and cfg["BLOCK_SIZE_M"] >= 64 and gluon.supports(a, packed, scale, c):
-        gcfg = (
-            gluon.prefill_config(packed.shape[1], packed.shape[2] * 2, cfg["BLOCK_SIZE_M"], mul_routed_weight)
-            if hasattr(gluon, "prefill_config")
-            else _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight)
-        )
+        if torch.cuda.get_device_capability(a.device.index) == (8, 9):
+            gcfg = _gluon_prefill_config_sm89(packed.shape[2] * 2, cfg["BLOCK_SIZE_M"], _device_rho_class(a.device.index))
+        else:
+            gcfg = _gluon_prefill_config(packed.shape[1], cfg["BLOCK_SIZE_M"], mul_routed_weight)
         gluon.prefill_gemm(a, packed, scale, glob, c, topk_weights_flat, sorted_ids, expert_ids, num_tokens_post_padded,
                            num_valid_tokens, kernel_top_k, mul_routed_weight, gcfg)
         return

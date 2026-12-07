@@ -242,20 +242,6 @@ def _prefill_nvfp4_moe_sm89_kernel(
     gl.store(c_ptrs, acc_out.to(c_ptr.dtype.element_ty), mask=route_mask[None, :] & n_mask[:, None])
 
 
-def prefill_config(N: int, K: int, block_m: int, mul_routed_weight: bool) -> Dict[str, Any]:
-    """Tile and pipeline constexprs for :func:`prefill_gemm` on sm_89 (tuned on L4)."""
-    if block_m >= 128:
-        return dict(
-            BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=128, BLOCK_SIZE_K=64,
-            GROUP_SIZE_M=8, STAGES=2, MMA_WARPS_N=8, num_warps=8,
-        )
-    # BM=64 with BK=128 (when K % 128 == 0) halves mainloop barriers and uses 8-byte scale cp.async
-    return dict(
-        BLOCK_SIZE_M=block_m, BLOCK_SIZE_N=128, BLOCK_SIZE_K=128 if K % 128 == 0 else 64,
-        GROUP_SIZE_M=8, STAGES=2, MMA_WARPS_N=4, num_warps=4,
-    )
-
-
 def supports(a: torch.Tensor, packed: torch.Tensor, scale: torch.Tensor, c: torch.Tensor) -> bool:
     """Whether :func:`prefill_gemm` can run this GEMM on an sm_89 GPU."""
     K = packed.shape[2] * 2
