@@ -110,14 +110,14 @@ def test_axis_and_segmented_shard_specs():
     assert torch.equal(torch.cat([s0, s1], dim=0), t)
     assert s0.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
 
-    seg = ShardSpec(0, ((2, True), (2, True), (2, False)))
+    seg = ShardSpec(0, ((2, 2), (2, 2), (2, 1)))
     r0 = seg.slice(t, 0, 2)
     r1 = seg.slice(t, 1, 2)
     assert torch.equal(r0, torch.cat([t[0:1], t[2:3], t[4:6]], dim=0))
     assert torch.equal(r1, torch.cat([t[1:2], t[3:4], t[4:6]], dim=0))
 
     with pytest.raises(ValueError, match="expected 6"):
-        ShardSpec(0, ((2, True), (4, True))).slice(t[:5], 0, 2)
+        ShardSpec(0, ((2, 2), (4, 2))).slice(t[:5], 0, 2)
 
 
 class _TwoLayerMLP(BaseOP):
@@ -181,7 +181,7 @@ def test_col_parallel_merged_slices_each_segment_and_kda_private_subclass():
     for rank in range(2):
         tp = ParallelGroup(rank, 2)
         with parallel_state(tp=tp):
-            layer = _KdaInProjLinear(hidden, ((8, True), (12, True), (4, False)))
+            layer = _KdaInProjLinear(hidden, ((8, 2), (12, 2), (4, 1)))
         sharded = dict(shard_weights(layer, [("weight", full)], tp))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank], w_c], dim=0)
         assert torch.equal(sharded["weight"], want)
@@ -215,16 +215,30 @@ _KDA_PARTS = ((512, True), (256, True), (128, False))
 
 
 def _kda_in_proj(q):
+    from freetoken.distributed import get_parallel
     from freetoken.models.glm5_next.kda import _KdaInProjLinear
 
-    return _KdaInProjLinear(256, _KDA_PARTS, quant_config=q, prefix="x")
+    tp = get_parallel().tp.size
+    return _KdaInProjLinear(256, tuple((n, tp if s else 1) for n, s in _KDA_PARTS), quant_config=q, prefix="x")
 
 
 # builder, layer axis it splits, (size, split) parts of the layer along that axis
+def _qkv_merged(q):
+    from freetoken.layers import LinearQKVMerged
+
+    return LinearQKVMerged(256, head_dim=128, num_qo_heads=4, num_kv_heads=2, has_bias=True, quant_config=q, prefix="x")
+
+
+def _kv_replicated(q):
+    return LinearColParallel(256, 256, has_bias=True, num_heads=1, quant_config=q, prefix="x")
+
+
 _SPLIT_LAYERS = {
     "col": (lambda q: LinearColParallel(256, 512, has_bias=True, quant_config=q, prefix="x"), 0, ((512, True),)),
     "merged": (lambda q: LinearColParallelMerged(256, [512, 256], has_bias=True, quant_config=q, prefix="x"), 0, ((512, True), (256, True))),
     "kda": (_kda_in_proj, 0, _KDA_PARTS),
+    "qkv": (_qkv_merged, 0, ((512, True), (256, True), (256, True))),
+    "kv_rep": (_kv_replicated, 0, ((256, False),)),
     "lm_head": (lambda q: ParallelLMHead(512, 256, quant_config=q, prefix="x"), 0, ((512, True),)),
     "row": (lambda q: LinearRowParallel(512, 256, has_bias=True, quant_config=q, prefix="x"), 1, ((512, True),)),
 }
@@ -272,7 +286,8 @@ def test_split_linear_gives_each_rank_its_rows(scheme, kind):
         for key, t in got.items():
             assert t.shape == local[key].shape, key
             if key not in cut_dims:
-                assert torch.equal(t, marked[key]), key
+                expected = marked[key] if not (key == "bias" and axis == 1 and rank > 0) else torch.zeros_like(marked[key])
+                assert torch.equal(t, expected), key
                 continue
             d = cut_dims[key]
             first = t.movedim(d, 0).reshape(t.shape[d], -1)[:, 0]
@@ -401,7 +416,7 @@ def test_glm5_next_multimodal_meta_model_specs_keep_vision_replicated():
 def test_register_validate_parallel_legacy_and_validators(tmp_path):
     tp2 = ParallelGroup(0, 2)
     # Legacy families without validate_parallel return False so their own weight.py TP path runs unchanged.
-    legacy_cfg = SimpleNamespace(architectures=["Qwen3ForCausalLM"])
+    legacy_cfg = SimpleNamespace(architectures=["MiniMaxM2ForCausalLM"])
     assert validate_parallel(legacy_cfg, tp2) is False
 
     # GGUF GLM-5.3 refuses tp > 1 early.
@@ -453,3 +468,261 @@ def _rccl_engine_rank(rank, rendezvous):
 @pytest.mark.skipif(torch.version.hip is None or torch.cuda.device_count() < 2, reason="needs two ROCm GPUs")
 def test_engine_routes_gpu_and_cpu_collectives_on_rocm(tmp_path):
     torch.multiprocessing.spawn(_rccl_engine_rank, args=(f"file://{tmp_path}/rdzv",), nprocs=2)
+
+
+def test_gqa_head_replication_and_row_parallel_bias_parity():
+    from freetoken.layers import LinearOProj, LinearQKVMerged
+
+    # Head-replicated parts: 2 KV heads across 4 ranks -> [0, 0, 1, 1]
+    kv = torch.arange(24, dtype=torch.float32).view(4, 6)
+    for rank in range(4):
+        assert torch.equal(ShardSpec(0, ((4, 2),)).slice(kv, rank, 4), kv[:2] if rank < 2 else kv[2:])
+
+    # LinearQKVMerged (with bias) shards Q 4 ways and replicates 2 KV heads across 4 ranks
+    g = torch.Generator().manual_seed(19)
+    H, D, NQ, NKV = 8, 4, 4, 2
+    wq, wk, wv = torch.randn(NQ * D, H, generator=g), torch.randn(NKV * D, H, generator=g), torch.randn(NKV * D, H, generator=g)
+    bq, bk, bv = torch.randn(NQ * D, generator=g), torch.randn(NKV * D, generator=g), torch.randn(NKV * D, generator=g)
+    full_w, full_b = torch.cat([wq, wk, wv], 0), torch.cat([bq, bk, bv], 0)
+    for tp_size in (2, 4):
+        for rank in range(tp_size):
+            tp = ParallelGroup(rank, tp_size)
+            with parallel_state(tp=tp):
+                qkv = LinearQKVMerged(H, D, NQ, NKV, has_bias=True)
+                k_sep = LinearColParallel(H, NKV * D, has_bias=True, num_heads=NKV)
+            sh = dict(shard_weights(qkv, [("weight", full_w), ("bias", full_b)], tp))
+            k_idx = rank * min(NKV, tp_size) // tp_size
+            k_step = (NKV * D) // min(NKV, tp_size)
+            want_k_w = wk[k_idx * k_step : (k_idx + 1) * k_step]
+            want_v_w = wv[k_idx * k_step : (k_idx + 1) * k_step]
+            want_k_b = bk[k_idx * k_step : (k_idx + 1) * k_step]
+            want_v_b = bv[k_idx * k_step : (k_idx + 1) * k_step]
+            assert torch.equal(sh["weight"], torch.cat([wq.chunk(tp_size)[rank], want_k_w, want_v_w], 0))
+            assert torch.equal(sh["bias"], torch.cat([bq.chunk(tp_size)[rank], want_k_b, want_v_b], 0))
+            sh_sep = dict(shard_weights(k_sep, [("weight", wk), ("bias", bk)], tp))
+            assert torch.equal(sh_sep["weight"], want_k_w)
+            assert torch.equal(sh_sep["bias"], want_k_b)
+
+    # LinearOProj with bias adds bias once (rank 0 keeps bias, other ranks zero it)
+    x = torch.randn(3, 16, generator=g)
+    wo, bo = torch.randn(8, 16, generator=g), torch.randn(8, generator=g)
+    ref_y = torch.nn.functional.linear(x, wo, bo)
+    partials = []
+    for rank in range(2):
+        tp = ParallelGroup(rank, 2)
+        with parallel_state(tp=tp):
+            op = LinearOProj(16, 8, has_bias=True)
+        sh = dict(shard_weights(op, [("weight", wo), ("bias", bo)], tp))
+        assert (rank == 0 and torch.equal(sh["bias"], bo)) or (rank > 0 and torch.equal(sh["bias"], torch.zeros_like(bo)))
+        op.load_state_dict(sh)
+        partials.append(op.quant_method.apply(op, x.chunk(2, dim=-1)[rank]))
+    torch.testing.assert_close(partials[0] + partials[1], ref_y, rtol=1e-5, atol=1e-5)
+
+
+def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
+    from freetoken.checkpoint.ftw import INDEX_NAME
+    from freetoken.layers import rotary
+    from freetoken.models.config import FullAttentionGroupConfig, ModelConfig, RotaryConfig, SWAAttentionGroupConfig
+    from freetoken.models.flint.attention import FlintAttention
+    from freetoken.models.gemma4.attention import Gemma4Attention
+    from freetoken.models.glm4_moe import Glm4MoeForCausalLM
+    from freetoken.models.gpt_oss.attention import GptOssAttention
+    from freetoken.models.muse_glimmer.attention import MuseGlimmerAttention
+    from freetoken.models.qwen3_vl import Qwen3VLForConditionalGeneration, VisionConfig as QwenVLVisionConfig
+
+    rc = RotaryConfig(head_dim=64, rotary_dim=64, max_position=256, base=10000.0, scaling=None)
+    tp2, tp4 = ParallelGroup(0, 2), ParallelGroup(0, 4)
+
+    # Shared GQA validator accepts valid geometries (including KV head replication at tp=4) and rejects bad splits/FTW/GGUF
+    glm_cfg = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+        intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rotary_config=rc, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=64,
+        norm_topk_prob=True, model_type="glm4_moe", architectures=["Glm4MoeForCausalLM"],
+        moe_enabled=True, first_k_dense_replace=1, n_shared_experts=1, has_attn_bias=True, use_qk_norm=True,
+    )
+    assert validate_parallel(glm_cfg, tp2) is True
+    assert validate_parallel(glm_cfg, tp4) is True
+    with pytest.raises(ValueError, match="query heads"):
+        validate_parallel(glm_cfg, ParallelGroup(0, 3))
+    ftw = tmp_path / "bad.ftw"
+    ftw.mkdir()
+    (ftw / INDEX_NAME).write_text("{}")
+    with pytest.raises(ValueError, match="FTW checkpoint"):
+        validate_parallel(glm_cfg, tp2, model_path=str(ftw))
+    with pytest.raises(ValueError, match="GGUF"):
+        validate_parallel(SimpleNamespace(architectures=["LlamaGGUFForCausalLM"]), tp2)
+
+    saved = rotary._ROPE_DEVICE
+    rotary.set_rope_device(torch.device("cpu"))
+    rotary.get_rope.cache_clear()
+    try:
+        # GLM-4 MoE: separate q/k/v_proj (with KV replication at tp=4) + dense/shared MLP + expert_shard
+        with parallel_state(tp=tp4, expert_shard=Interval(0, 16)), torch.device("meta"):
+            glm = Glm4MoeForCausalLM(glm_cfg)
+        specs = collect_shard_specs(glm)
+        assert specs["model.layers.0.self_attn.k_proj.weight"] == ShardSpec(0, ((128, 2),))
+        assert specs["model.layers.0.self_attn.k_proj.bias"] == ShardSpec(0, ((128, 2),))
+        assert "model.layers.0.self_attn.q_norm.weight" not in specs
+        assert "model.layers.1.mlp.gate.weight" not in specs
+        assert glm.model.layers.op_list[1].mlp.experts.expert_shard == (0, 16)
+
+        # Qwen3-VL: vision tower stays completely replicated while text tower shards
+        vc = QwenVLVisionConfig(
+            depth=1, hidden_size=64, num_heads=4, intermediate_size=128, out_hidden_size=64,
+            in_channels=3, patch_size=14, temporal_patch_size=2, spatial_merge_size=2,
+            num_position_embeddings=16, deepstack_visual_indexes=(),
+        )
+        vl_cfg = ModelConfig(
+            num_layers=1, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+            intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-5, tie_word_embeddings=False,
+            rotary_config=rc, num_experts=0, num_experts_per_tok=0, moe_intermediate_size=0,
+            norm_topk_prob=False, model_type="qwen3_vl", architectures=["Qwen3VLForConditionalGeneration"],
+            vision_config=vc,
+        )
+        assert validate_parallel(vl_cfg, tp4) is True
+        with parallel_state(tp=tp4), torch.device("meta"):
+            vl = Qwen3VLForConditionalGeneration(vl_cfg)
+        vl_specs = collect_shard_specs(vl)
+        assert not any(k.startswith("visual.") for k in vl_specs)
+        assert vl_specs["model.layers.0.self_attn.qkv_proj.weight"] == ShardSpec(0, ((512, 4), (128, 2), (128, 2)))
+
+        # Flint, gpt-oss, Muse-Glimmer, and Gemma-4 attention ShardSpecs
+        swa_full = (
+            SWAAttentionGroupConfig(name="swa", layer_ids=(0,), num_kv_heads=2, head_dim=64, rotary_config=rc, sliding_window=64),
+            FullAttentionGroupConfig(name="full", layer_ids=(1,), num_kv_heads=2, head_dim=64, rotary_config=rc),
+        )
+        common = dict(
+            num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+            intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-5, tie_word_embeddings=False,
+            rotary_config=rc, num_experts=0, num_experts_per_tok=0, moe_intermediate_size=0,
+            norm_topk_prob=False, attention_groups=swa_full, has_attn_bias=True,
+        )
+        with parallel_state(tp=tp4), torch.device("meta"):
+            flint = FlintAttention(ModelConfig(**common, model_type="flint", architectures=["FlintForCausalLM"]), 0)
+            gptoss = GptOssAttention(ModelConfig(**common, model_type="gpt_oss", architectures=["GptOssForCausalLM"]), 0)
+            muse = MuseGlimmerAttention(ModelConfig(**common, model_type="muse_glimmer", architectures=["MuseGlimmerForConditionalGeneration"]), 0)
+            gemma = Gemma4Attention(ModelConfig(**common, model_type="gemma4", architectures=["Gemma4ForCausalLM"]), 0)
+        assert collect_shard_specs(flint)["softmax_offset"] == ShardSpec(0)
+        gpt_specs = collect_shard_specs(gptoss)
+        assert gpt_specs["sinks"] == ShardSpec(0) and gpt_specs["o_proj.bias"] == ShardSpec(0, once=True)
+        assert "gate_proj.weight" in collect_shard_specs(muse)
+        assert collect_shard_specs(gemma)["qkv_proj.weight"] == ShardSpec(0, ((512, 4), (128, 2), (128, 2)))
+    finally:
+        rotary.set_rope_device(saved)
+        rotary.get_rope.cache_clear()
+
+
+def _run_gqa_nccl_rank(rank: int, world_size: int, rendezvous: str, weights_path: str, out_path: str):
+    from datetime import timedelta
+
+    import torch.distributed as dist
+    from freetoken.attention import create_attention_backend
+    from freetoken.core import Batch, Context, Req, SamplingParams, set_global_ctx
+    from freetoken.distributed import ParallelState, TorchDistributedImpl, destroy_parallel_state, set_parallel_state, set_tp_info
+    from freetoken.kvcache import create_kvcache_pool
+    from freetoken.layers import set_rope_device
+    from freetoken.models.config import ModelConfig, RotaryConfig
+    from freetoken.models.qwen2 import Qwen2ForCausalLM
+    from freetoken.utils import torch_dtype
+
+    torch.cuda.set_device(rank)
+    device = torch.device(f"cuda:{rank}")
+    dist.init_process_group("nccl", init_method=rendezvous, rank=rank, world_size=world_size, timeout=timedelta(seconds=120))
+    set_tp_info(rank=rank, size=world_size)
+    tp = ParallelGroup(rank, world_size, impl=TorchDistributedImpl(group=None))
+    set_parallel_state(ParallelState(tp=tp))
+    set_rope_device(device)
+    try:
+        rc = RotaryConfig(head_dim=64, rotary_dim=64, max_position=128, base=10000.0, scaling=None)
+        cfg = ModelConfig(
+            num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=256, vocab_size=256,
+            intermediate_size=256, hidden_act="silu", rms_norm_eps=1e-6, tie_word_embeddings=False,
+            rotary_config=rc, num_experts=0, num_experts_per_tok=0, moe_intermediate_size=0,
+            norm_topk_prob=False, model_type="qwen2", architectures=["Qwen2ForCausalLM"],
+        )
+        assert validate_parallel(cfg, tp) is True
+        with torch.device("meta"), torch_dtype(torch.bfloat16):
+            model = Qwen2ForCausalLM(cfg)
+        raw = {k: v.to(device) for k, v in torch.load(weights_path).items()}
+        model.load_state_dict(dict(shard_weights(model, raw.items(), tp)))
+
+        ctx = Context(page_size=1)
+        ctx.kv_cache = create_kvcache_pool(cfg, num_pages=64, page_size=1, dtype=torch.bfloat16, device=device)
+        ctx.page_table = torch.full((4, 64), -1, dtype=torch.int32, device=device)
+        ctx.page_table[0] = torch.arange(64, dtype=torch.int32, device=device)
+        set_global_ctx(ctx)
+        ctx.attn_backend = create_attention_backend("triton", cfg)
+
+        torch.manual_seed(3)
+        prompt = torch.randint(0, cfg.vocab_size, (12,)).tolist()
+        req = Req(input_ids=torch.tensor(prompt, dtype=torch.int32), table_idx=0, cached_len=0, output_len=3, uid=1, sampling_params=SamplingParams(temperature=0.0), cache_handle=None)
+        batch = Batch(reqs=[req], phase="prefill")
+        batch.padded_reqs = batch.reqs
+        batch.input_ids = torch.tensor(prompt, dtype=torch.int32, device=device)
+        batch.positions = torch.arange(len(prompt), dtype=torch.int32, device=device)
+        batch.out_loc = torch.arange(len(prompt), dtype=torch.int32, device=device)
+        ctx.attn_backend.prepare_metadata(batch)
+        with torch.inference_mode(), ctx.forward_batch(batch):
+            prefill = model.forward().float().cpu()
+        req.complete_one()
+
+        decode, tok = [], int(prefill[-1].argmax().item())
+        for step in range(3):
+            req.append_host(torch.tensor([tok], dtype=torch.int32))
+            b = Batch(reqs=[req], phase="decode")
+            b.padded_reqs = b.reqs
+            b.input_ids = torch.tensor([tok], dtype=torch.int32, device=device)
+            b.positions = torch.tensor([len(prompt) + step], dtype=torch.int32, device=device)
+            b.out_loc = torch.tensor([len(prompt) + step], dtype=torch.int32, device=device)
+            ctx.attn_backend.prepare_metadata(b)
+            with torch.inference_mode(), ctx.forward_batch(b):
+                logits = model.forward().float().cpu()
+            decode.append(logits)
+            tok = int(logits[-1].argmax().item())
+            req.complete_one()
+        if rank == 0:
+            torch.save({"prefill": prefill, "decode": torch.cat(decode, 0)}, out_path)
+    finally:
+        destroy_parallel_state()
+        dist.destroy_process_group()
+
+
+@pytest.mark.parametrize("world_size", [
+    pytest.param(n, marks=pytest.mark.skipif(torch.cuda.device_count() < n, reason=f"needs {n} GPUs"))
+    for n in (2, 4)
+])
+def test_gqa_nccl_split_and_replicated_kv_matches_one_gpu(tmp_path, world_size):
+    """2-layer Qwen2 (QKV bias, 2 KV heads): world_size=2 splits KV heads, world_size=4 replicates them."""
+    import torch.multiprocessing as mp
+    from freetoken.layers import set_rope_device
+    from freetoken.models.config import ModelConfig, RotaryConfig
+    from freetoken.models.qwen2 import Qwen2ForCausalLM
+    from freetoken.utils import torch_dtype
+
+    rc = RotaryConfig(head_dim=64, rotary_dim=64, max_position=128, base=10000.0, scaling=None)
+    cfg = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=256, vocab_size=256,
+        intermediate_size=256, hidden_act="silu", rms_norm_eps=1e-6, tie_word_embeddings=False,
+        rotary_config=rc, num_experts=0, num_experts_per_tok=0, moe_intermediate_size=0,
+        norm_topk_prob=False, model_type="qwen2", architectures=["Qwen2ForCausalLM"],
+    )
+    set_rope_device(torch.device("cpu"))
+    with parallel_state(tp=SINGLE_GROUP), torch.device("meta"), torch_dtype(torch.bfloat16):
+        meta = Qwen2ForCausalLM(cfg)
+    gen = torch.Generator().manual_seed(5)
+    full = {
+        k: (torch.ones(v.shape, dtype=v.dtype) if "norm" in k else (torch.randn(v.shape, generator=gen) * 0.05).to(v.dtype))
+        for k, v in meta.state_dict().items()
+    }
+    w_path = str(tmp_path / "weights.pt")
+    torch.save(full, w_path)
+    one_out, multi_out = str(tmp_path / "tp1.pt"), str(tmp_path / f"tp{world_size}.pt")
+    mp.spawn(_run_gqa_nccl_rank, args=(1, f"file://{tmp_path}/r1", w_path, one_out), nprocs=1, join=True)
+    mp.spawn(_run_gqa_nccl_rank, args=(world_size, f"file://{tmp_path}/r{world_size}", w_path, multi_out), nprocs=world_size, join=True)
+    ref, got = torch.load(one_out), torch.load(multi_out)
+    for phase in ("prefill", "decode"):
+        diff = (got[phase] - ref[phase]).abs().max().item()
+        scale = ref[phase].abs().max().item() + 1e-8
+        assert diff / scale < 3e-2, f"{phase}: diff {diff} vs scale {scale}"
+        assert torch.equal(got[phase].argmax(-1), ref[phase].argmax(-1)), f"{phase}: argmax mismatch"

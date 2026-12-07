@@ -128,22 +128,30 @@ def parallel_state(
 
 @dataclass(frozen=True)
 class ShardSpec:
-    """Load-time cut of a tensor along ``axis``: each ``(size, split)`` part is cut evenly or kept whole; None = one cut part."""
+    """Load-time cut of a tensor along ``axis``: each ``(size, ways)`` part is cut into ``ways`` equal slices
+    (``1`` keeps it whole; ``1 < ways < group_size`` replicates each slice across ``group_size // ways`` ranks);
+    ``parts=None`` cuts the whole axis across all ranks. ``once=True`` keeps rank 0's tensor and zeros the rest."""
 
     axis: int
-    parts: tuple[tuple[int, bool], ...] | None = None
+    parts: tuple[tuple[int, int], ...] | None = None
+    once: bool = False
 
     def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
+        if self.once:
+            return tensor if rank == 0 else torch.zeros_like(tensor)
         n = tensor.shape[self.axis]
-        parts = self.parts or ((n, True),)
+        parts = self.parts or ((n, size),)
         if sum(p for p, _ in parts) != n:
             raise ValueError(f"tensor has size {n} along axis {self.axis}, expected {sum(p for p, _ in parts)} from parts {parts}")
         chunks = []
-        for chunk, (p, split) in zip(tensor.split([p for p, _ in parts], self.axis), parts):
-            if split:
-                if p % size:
-                    raise ValueError(f"cannot split {p} entries of axis {self.axis} of a {tuple(tensor.shape)} tensor {size} ways")
-                chunk = chunk.narrow(self.axis, rank * (p // size), p // size)
+        for chunk, (p, ways) in zip(tensor.split([p for p, _ in parts], self.axis), parts):
+            if ways > 1:
+                if size % ways or p % ways:
+                    raise ValueError(
+                        f"cannot cut {p} entries of axis {self.axis} of a {tuple(tensor.shape)} tensor {ways} ways for {size} ranks"
+                    )
+                step = p // ways
+                chunk = chunk.narrow(self.axis, (rank * ways // size) * step, step)
             chunks.append(chunk)
         # a copy, so the whole tensor's storage is not kept alive by this rank's part
         return torch.cat(chunks, self.axis) if len(chunks) > 1 else chunks[0].clone()

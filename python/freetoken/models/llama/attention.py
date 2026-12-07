@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
+from freetoken.distributed import get_parallel
 from freetoken.layers import BaseOP, LinearOProj, LinearQKVMerged, RMSNorm
 from freetoken.layers.rotary import get_rope
 from freetoken.utils import div_even, nvtx_annotate
@@ -26,7 +26,7 @@ class LlamaAttention(BaseOP):
     ):
         head_dim = config.head_dim
         self.layer_id = layer_id
-        tp_size = get_tp_info().size
+        tp_size = get_parallel().tp.size
         self.num_qo_heads = div_even(config.num_qo_heads, tp_size)
         self.num_kv_heads = div_even(config.num_kv_heads, tp_size, allow_replicate=True)
         self.qo_attn_dim = self.num_qo_heads * head_dim

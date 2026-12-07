@@ -10,7 +10,7 @@ from freetoken.layers import (
     GemmaPlusOneRMSNormFused,
     GemmaRMSNorm,
     LinearColParallelMerged,
-    LinearReplicated,
+    LinearRowParallel,
     OPList,
     ParallelLMHead,
     RMSNorm,
@@ -39,7 +39,7 @@ class MuseGlimmerMLP(BaseOP):
             quant_config=config.quant,
             prefix=f"{prefix}.gate_up_proj",
         )
-        self.down_proj = LinearReplicated(
+        self.down_proj = LinearRowParallel(
             config.intermediate_size, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
