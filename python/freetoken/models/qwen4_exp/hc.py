@@ -2,7 +2,7 @@
 
 Every layer reads and writes ``hc_count`` residual streams packed as ``R [T, hc_count*hidden]``
 (stream outer, hidden inner -- the checkpoint layout). On CUDA a decode mix of up to
-``hc_mix.MAX_TOKENS`` rows on bf16 weights is two Triton kernels (``kernel/triton/hc_mix.py``); other mixes run the
+``hc_mix.MAX_TOKENS`` rows on bf16 or int8-group weights is two Triton kernels (``kernel/triton/hc_mix.py``); other mixes run the
 vendored vLLM Triton kernels (``kernel/triton/hc.py``: grouped_gemma_rmsnorm /
 hc_combine_norm / hc_silu / hc_gate_mix / hc_combine) around two GEMMs. The pure-torch chain stays
 as the CPU path and as the reference the kernels are diffed against. Both keep fp32 intermediates and cast
@@ -87,7 +87,8 @@ class GatedResidual(BaseOP):
     Weight keys (checkpoint names, prefix stripped): ``hc_norm.weight``,
     ``input_mix_weight_down_block_inject.weight`` (loader: concat of
     ``input_mix_weight_down`` [lowrank, hc*hidden], ``block_inject_weight`` [hc_count, hc*hidden]
-    and ``pad`` zero rows), ``input_mix_weight_up.weight``.
+    and ``pad`` zero rows), ``input_mix_weight_up.weight``. When the checkpoint stores the two parts with different schemes (int8 down
+    rows, bf16 inject) they stay two linears, ``input_mix_weight_down`` and ``block_inject_weight`` (``inject_apart``).
 
     Launch budget on CUDA: a decode ``mix`` with its pending combine is 2 kernels; otherwise ``mix`` is 3 kernels around 2 GEMMs and ``combine`` is 1.
     """
@@ -100,7 +101,18 @@ class GatedResidual(BaseOP):
         self.use_combine = use_combine
         width = args.ple_state_width
         self.hc_norm = GroupedPlusOneRMSNorm(width, config.rms_norm_eps, self.hc_count)
-        if use_combine:
+        self.inject_apart = use_combine and inject_apart(config.quant, prefix)
+        if self.inject_apart:
+            self.pad_size = 0
+            self.input_mix_weight_down = LinearReplicated(
+                width, self.lowrank, has_bias=False,
+                quant_config=config.quant, prefix=f"{prefix}.input_mix_weight_down",
+            )
+            self.block_inject_weight = LinearReplicated(
+                width, self.hc_count, has_bias=False,
+                quant_config=config.quant, prefix=f"{prefix}.block_inject_weight",
+            )
+        elif use_combine:
             # 16-row alignment for the merged skinny GEMM (vLLM hyperconnection.py:98)
             self.pad_size = (-(self.lowrank + self.hc_count)) % 16
             self.input_mix_weight_down_block_inject = LinearReplicated(
@@ -123,26 +135,35 @@ class GatedResidual(BaseOP):
         """Run the down GEMM and split off the raw inject logits; the pad columns are dropped."""
         if not self.use_combine:
             return self.input_mix_weight_down.forward(rn), None
+        if self.inject_apart:
+            return self.input_mix_weight_down.forward(rn), self.block_inject_weight.forward(rn)
         down = self.input_mix_weight_down_block_inject.forward(rn)
         # both slices keep unit inner stride, so the kernels read them without a copy
         return down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
 
-    def bf16_mix_weights(self) -> Tuple[torch.Tensor, torch.Tensor] | None:
-        """The bf16 down rows (lora, then inject) and up rows ``hc_mix`` reads, or None when they are stored otherwise."""
-        if not hasattr(self, "_bf16"):
-            self._bf16 = None
-            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
-            w_down = bf16_rows(down, self.lowrank + (self.hc_count if self.use_combine else 0))
-            w_up = bf16_rows(self.input_mix_weight_up, self.hc_count * self.hidden_size)
-            if w_down is not None and w_up is not None and hc_mix.supported(self.hidden_size, self.lowrank, self.hc_count):
-                self._bf16 = (w_down, w_up)
-        return self._bf16
+    def mix_weights(self) -> dict[str, torch.Tensor] | None:
+        """The down rows (lora, then inject) and up rows ``hc_mix`` reads, with their int8 scales; None when they are stored otherwise."""
+        if not hasattr(self, "_fused"):
+            self._fused = None
+            fused = self.use_combine and not self.inject_apart
+            down = self.input_mix_weight_down_block_inject if fused else self.input_mix_weight_down
+            w_down = mix_rows(down, self.lowrank + (self.hc_count if fused else 0))
+            w_up = mix_rows(self.input_mix_weight_up, self.hc_count * self.hidden_size)
+            w_inject = mix_rows(self.block_inject_weight, self.hc_count) if self.inject_apart else (None, None)
+            if (
+                w_down is not None and w_up is not None and w_inject is not None and w_inject[1] is None
+                and hc_mix.supported(self.hidden_size, self.lowrank, self.hc_count)
+            ):
+                self._fused = dict(w_down=w_down[0], down_scale=w_down[1], w_up=w_up[0], up_scale=w_up[1], w_inject=w_inject[0])
+        return self._fused
 
     def _mix_kernel(self, R: torch.Tensor, pending):
-        bf16 = self.bf16_mix_weights()
-        if bf16 is not None and R.shape[0] <= hc_mix.MAX_TOKENS:
+        weights = self.mix_weights()
+        if weights is not None and R.shape[0] <= hc_mix.MAX_TOKENS:
             pending, shared = split_shared_output(pending)
-            return hc_mix.hc_mix(R, self.hc_norm.weight, *bf16, self.hc_norm.eps, self.hc_count, self.lowrank, pending, shared)
+            return hc_mix.hc_mix(
+                R, self.hc_norm.weight, eps=self.hc_norm.eps, hc=self.hc_count, lowrank=self.lowrank, pending=pending, shared=shared, **weights
+            )
         if pending is not None:
             R, rn = hc_combine_norm(R, dense_output(pending[0]), pending[1], self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         else:
@@ -202,15 +223,30 @@ def split_shared_output(pending):
     return (routed, s), (y_shared, gate)
 
 
-def bf16_rows(linear: LinearReplicated, n: int) -> torch.Tensor | None:
-    """The first ``n`` output rows of a projection without bias or scale if they are stored as bf16 rows, else None."""
+def inject_apart(quant, prefix: str) -> bool:
+    """Whether a layer's HC keeps ``input_mix_weight_down`` and ``block_inject_weight`` as two linears: its quant config gives them schemes one linear cannot hold."""
+    if quant is None:
+        return False
+    try:
+        quant.scheme_for(f"{prefix}.input_mix_weight_down_block_inject")
+    except ValueError:
+        return True
+    return False
+
+
+def mix_rows(linear: LinearReplicated, n: int) -> tuple[torch.Tensor, torch.Tensor | None] | None:
+    """The first ``n`` output rows of a projection without bias as ``(bf16 rows, None)`` or ``(int8 rows, bf16 group scales)``, else None."""
     from freetoken.layers.quantization.ggml_types import segment_param
     from freetoken.layers.quantization.linear.gguf import GGUFLinearMethod
+    from freetoken.layers.quantization.linear.int8_group import Int8GroupLinearMethod
     from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
 
     method = getattr(linear, "quant_method", None)
     if linear.bias is not None:
         return None
+    if isinstance(method, Int8GroupLinearMethod):
+        w, scale = linear.weight[:n], linear.weight_scale[:n]
+        return (w, scale) if w.stride(1) == 1 and scale.stride(1) == 1 else None
     w = None
     if isinstance(method, UnquantizedLinearMethod):
         w = linear.weight[:n]
@@ -218,7 +254,7 @@ def bf16_rows(linear: LinearReplicated, n: int) -> torch.Tensor | None:
         seg = linear._ggml_segments[0]
         if seg.out_start == 0 and n <= seg.rows:
             w = getattr(linear, segment_param(0))[:n]
-    return w if w is not None and w.dtype == torch.bfloat16 and w.stride(1) == 1 else None
+    return (w, None) if w is not None and w.dtype == torch.bfloat16 and w.stride(1) == 1 else None
 
 
-__all__ = ["GatedResidual", "GroupedPlusOneRMSNorm", "grouped_plus_one_rms_norm"]
+__all__ = ["GatedResidual", "GroupedPlusOneRMSNorm", "grouped_plus_one_rms_norm", "inject_apart"]
