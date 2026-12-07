@@ -435,6 +435,50 @@ class Qwen3ReasoningParser(ThinkReasoningParser):
         )
 
 
+class Qwen4ReasoningParser(BaseReasoningParser):
+    """Qwen4 reasoning, split like the checkpoint's ``parse_assistant_response_ids``.
+
+    The prompt opens ``<think>``, or pre-closes it when thinking is off, so the output never opens a block.
+    With ``force_reasoning`` the output is reasoning up to the first ``</think>`` and content after it; without it, all content.
+    Any other tag is text, and nothing is stripped.
+    """
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(
+            think_start_token=THINK_START_TOKEN,
+            think_end_token=THINK_END_TOKEN,
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+        )
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        if not self._in_reasoning:
+            return ReasoningParseResult(normal_text=text)
+        reasoning, _, content = text.partition(self.think_end_token)
+        return ReasoningParseResult(reasoning_text=reasoning, normal_text=content)
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        if not self._in_reasoning:
+            return ReasoningParseResult(normal_text=new_text)
+        text = self._buffer + new_text
+        reasoning, end, content = text.partition(self.think_end_token)
+        if end:
+            self._buffer = ""
+            self._in_reasoning = False
+            return ReasoningParseResult(reasoning_text=reasoning, normal_text=content)
+        if not self.stream_reasoning:
+            self._buffer = text
+            return ReasoningParseResult()
+        end_token = self.think_end_token
+        hold = next((k for k in range(min(len(end_token) - 1, len(text)), 0, -1) if text.endswith(end_token[:k])), 0)
+        self._buffer = text[len(text) - hold :]
+        return ReasoningParseResult(reasoning_text=text[: len(text) - hold])
+
+    def flush(self) -> ReasoningParseResult:
+        buf, self._buffer = self._buffer, ""
+        return ReasoningParseResult(reasoning_text=buf) if self._in_reasoning else ReasoningParseResult(normal_text=buf)
+
+
 def _drop_newline(text: str, *, lead: bool) -> str:
     if lead:
         return text[1:] if text.startswith("\n") else text
@@ -1118,6 +1162,7 @@ class ReasoningParser:
         "deepseekv32": DeepSeekV32ReasoningParser,
         "gpt_oss": GptOssHarmonyReasoningParser,
         "qwen3": Qwen3ReasoningParser,
+        "qwen4": Qwen4ReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,
