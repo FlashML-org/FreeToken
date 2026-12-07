@@ -179,7 +179,9 @@ def _per_instance(compiler: str, options: List[str], suffix: str):
                 src.write_text(f'#include "{JIT_PATH / path}"\ntemplate __global__ decltype({name}) {name};\n')
                 result = subprocess.run([compiler, *options, str(src), "-o", str(out)], capture_output=True, text=True)
                 if result.returncode != 0:
-                    raise RuntimeError(f"{compiler} failed to compile {name} from {path}:\n{result.stderr}")
+                    raise RuntimeError(
+                        f"{compiler} failed to compile {name} from {path}:\nstdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+                    )
                 image = out.read_bytes()
                 groups.append((image, [_elf_kernel(image)]))
         return groups
