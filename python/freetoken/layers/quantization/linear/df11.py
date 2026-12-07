@@ -73,6 +73,7 @@ class Df11LinearKernel(LinearKernel):
 @register_method(QuantKind.DF11, LayerKind.LINEAR)
 class Df11LinearMethod(LinearMethod):
     candidates = (Df11LinearKernel,)
+    split_dims = {"weight": (0, 1)}
     online = True
 
     @classmethod

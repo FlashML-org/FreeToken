@@ -51,8 +51,16 @@ class LinearKernel(ABC):
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor: ...
 
 
+# (size, split) parts of a fused dim; a part with split False stays whole on every rank
+Segments = tuple[tuple[int, bool], ...]
+
+
 class LinearMethod(QuantMethod):
     """Declares a linear layer's weights for its kind; finalize and apply go to the kernel."""
+
+    # for each tensor create_weights makes, its dims that run along the layer's (output, input); None = no such dim
+    # a method that leaves this None cannot be split across GPUs
+    split_dims: ClassVar[dict[str, tuple[int | None, int | None]] | None] = None
 
     @abstractmethod
     def create_weights(self, layer: Any) -> None: ...
@@ -62,3 +70,24 @@ class LinearMethod(QuantMethod):
 
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
         return self.kernel.apply(layer, x)
+
+    def split_layout(self, layer: Any, axis: int, segments: Segments) -> dict[str, tuple[int, Segments]]:
+        """For each tensor of ``layer`` split along ``axis`` (0 = output, 1 = input): its cut dim and ``segments`` scaled to its size there."""
+        if self.split_dims is None:
+            raise ValueError(f"{layer.prefix}: tensor parallelism cannot shard {self.kind.value} linear weights")
+        dims = {**self.split_dims, "bias": (0, None)}
+        local = layer.out_features if axis == 0 else layer.in_features
+        layout = {}
+        for name, t in vars(layer).items():
+            if name.startswith("_") or not isinstance(t, torch.Tensor):
+                continue
+            if name not in dims:
+                raise ValueError(f"{layer.prefix}: {type(self).__name__}.split_dims does not list {name}")
+            dim = dims[name][axis]
+            if dim is None:
+                continue
+            n = t.shape[dim]
+            if any(size * n % local for size, _ in segments):
+                raise ValueError(f"{layer.prefix}: parts {segments} do not map onto the {n} entries of {name} dim {dim}")
+            layout[name] = (dim, tuple((size * n // local, split) for size, split in segments))
+        return layout

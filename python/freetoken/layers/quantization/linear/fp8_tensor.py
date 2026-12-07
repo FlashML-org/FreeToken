@@ -76,6 +76,7 @@ class EmulationFp8TensorLinearKernel(LinearKernel):
 @register_method(QuantKind.FP8_TENSOR, LayerKind.LINEAR)
 class Fp8TensorLinearMethod(LinearMethod):
     candidates = (TorchFp8TensorLinearKernel, TritonFp8TensorLinearKernel, EmulationFp8TensorLinearKernel)
+    split_dims = {"weight": (0, 1), "weight_scale": (0, None), "input_scale": (None, None)}
 
     def create_weights(self, layer: Any) -> None:
         g = self.cfg

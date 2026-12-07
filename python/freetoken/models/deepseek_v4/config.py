@@ -14,11 +14,17 @@ The transformers ``AutoConfig`` for ``deepseek_v4`` drops a few keys (e.g.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import DSV4AttentionGroupConfig, ModelConfig, RotaryConfig
 
 from .args import DeepseekV4Args, load_args
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
+
+# fp8 block scales: every split edge of an fp8 weight must be a block edge
+_FP8_BLOCK = 128
 
 # ``<｜deepseek_image｜>``: the only vocab-level image token. The reference expands each
 # occurrence into a block of ``vocab_size + type`` pseudo ids; here the block keeps this
@@ -157,4 +163,33 @@ def parse_vision_config(hf_config: Any) -> DSV4VisionConfig | None:
     )
 
 
-__all__ = ["IMAGE_TOKEN_ID", "DSV4VisionConfig", "model_config_from_args", "parse_config", "parse_vision_config"]
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    """Validate DeepSeek-V4's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    a, n = model_config.dsv4_args, tp.size
+    if n == 1:
+        return
+    splits = {  # what splits -> its parts per rank must be whole
+        f"{a.o_groups} output groups (of {a.n_heads // a.o_groups} heads)": a.o_groups % n == 0,
+        f"a {a.vocab_size}-token vocab": a.vocab_size % n == 0,
+        f"wq_b, wo_b and the {a.moe_inter_dim}-wide shared expert into fp8 blocks of {_FP8_BLOCK}": all(
+            (dim // n) % _FP8_BLOCK == 0 and dim % n == 0
+            for dim in (a.n_heads * a.head_dim, a.o_groups * a.o_lora_rank, a.moe_inter_dim)
+        ),
+    }
+    for what, ok in splits.items():
+        if not ok:
+            raise ValueError(f"DeepSeek-V4 cannot split {what} {n} ways; pass a --tp that does")
+    if model_path is not None:
+        from freetoken.distributed.plan import validate_split_expert_checkpoint
+
+        validate_split_expert_checkpoint(model_path)
+
+
+__all__ = [
+    "IMAGE_TOKEN_ID",
+    "DSV4VisionConfig",
+    "model_config_from_args",
+    "parse_config",
+    "parse_vision_config",
+    "validate_parallel",
+]

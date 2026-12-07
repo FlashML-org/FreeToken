@@ -1,9 +1,12 @@
 from __future__ import annotations
 
 from abc import abstractmethod
-from typing import Any, Dict, Generic, Iterator, List, TypeAlias, TypeVar
+from typing import TYPE_CHECKING, Any, Dict, Generic, Iterator, List, TypeAlias, TypeVar
 
 import torch
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ShardSpec
 
 _STATE_DICT: TypeAlias = Dict[str, torch.Tensor]
 
@@ -16,17 +19,26 @@ class BaseOP:
     @abstractmethod
     def forward(self, *args: Any, **kwargs: Any) -> Any: ...
 
-    def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
-        result = result if result is not None else {}
+    def register_shard(self, name: str, spec: ShardSpec) -> None:
+        """Declare how tensor attribute ``name`` is cut across the TP group at load time."""
+        if not isinstance(self.__dict__.get(name), torch.Tensor):
+            raise ValueError(f"{type(self).__name__}.{name} is not a tensor attribute")
+        self.__dict__.setdefault("_shard_specs", {})[name] = spec
 
+    def _iter_tensors(self, prefix: str = "") -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
+        """Yield (state_dict key, owning op, attribute name, tensor) for each tensor under this op."""
         for name, param in self.__dict__.items():
             if name.startswith("_"):
                 continue
+            key = _concat_prefix(prefix, name)
             if isinstance(param, torch.Tensor):
-                result[_concat_prefix(prefix, name)] = param
+                yield key, self, name, param
             elif isinstance(param, BaseOP):
-                param.state_dict(prefix=_concat_prefix(prefix, name), result=result)
+                yield from param._iter_tensors(key)
 
+    def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
+        result = result if result is not None else {}
+        result.update((key, param) for key, _, _, param in self._iter_tensors(prefix))
         return result
 
     def load_state_dict(
@@ -67,8 +79,8 @@ class StateLessOP(BaseOP):
         if not _internal and state_dict:
             raise RuntimeError(f"Unexpected keys in state_dict: {list(state_dict.keys())}")
 
-    def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
-        return result if result is not None else {}
+    def _iter_tensors(self, prefix: str = "") -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
+        return iter(())
 
 
 T = TypeVar("T", bound=BaseOP)
@@ -79,11 +91,9 @@ class OPList(BaseOP, Generic[T]):
         super().__init__()
         self.op_list = ops
 
-    def state_dict(self, *, prefix: str = "", result: _STATE_DICT | None = None) -> _STATE_DICT:
-        result = result if result is not None else {}
+    def _iter_tensors(self, prefix: str = "") -> Iterator[tuple[str, BaseOP, str, torch.Tensor]]:
         for i, op in enumerate(self.op_list):
-            op.state_dict(prefix=_concat_prefix(prefix, str(i)), result=result)
-        return result
+            yield from op._iter_tensors(_concat_prefix(prefix, str(i)))
 
     def load_state_dict(
         self,

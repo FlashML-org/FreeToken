@@ -46,6 +46,7 @@ class TritonLinearKernel(TorchLinearKernel):
 @register_method(QuantKind.NONE, LayerKind.LINEAR)
 class UnquantizedLinearMethod(LinearMethod):
     candidates = (TritonLinearKernel, TorchLinearKernel)
+    split_dims = {"weight": (0, 1)}
 
     def create_weights(self, layer: Any) -> None:
         g = self.cfg
