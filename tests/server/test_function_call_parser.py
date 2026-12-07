@@ -262,6 +262,14 @@ def test_parser_accepts_family_specific_tool_call_shapes(
     assert json.loads(result.calls[0].parameters) == expected_args
 
 
+def test_qwen4_opens_a_call_only_on_tool_call():
+    text = "<function=read>\n<parameter=filePath>\n/a\n</parameter>\n</function>\n"
+    result = FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen4").parse_non_stream(text)
+    assert result.calls == []
+    _, calls = _feed(FunctionCallParser(OPENCODE_TOOLS, tool_call_parser="qwen4"), list(text))
+    assert calls == []
+
+
 # --------------------------------------------------------------------------- #
 # Streaming incremental parsing (parse_stream_chunk)
 # --------------------------------------------------------------------------- #

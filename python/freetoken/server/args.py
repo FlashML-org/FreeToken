@@ -201,6 +201,13 @@ def parse_args(
 
         return gpu_arg(value)
 
+    def _is_qwen4_gguf(model_path: str) -> bool:
+        # Qwen4 and Qwen3.8-Flash GGUFs share the qwen4exp architecture; llama.cpp's converter marks the Qwen4 tokenizer as pre "qwen4"
+        from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
+
+        src = gguf_config_source(model_path)
+        return src is not None and load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
+
     def _infer_tool_call_parser(model_path: str) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
@@ -237,8 +244,13 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if "qwen4" in marker or "qwen3.8-flash" in marker:
+        if _is_qwen4_gguf(model_path):
+            return "qwen4"
+        # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
+        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3_coder"
+        if "qwen4" in marker:
+            return "qwen4"
         if (
             "qwen3_5" in marker
             or "qwen3.5" in marker
@@ -286,8 +298,12 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if "qwen4" in marker or "qwen3.8-flash" in marker:
+        if _is_qwen4_gguf(model_path):
+            return "qwen4"
+        if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
+        if "qwen4" in marker:
+            return "qwen4"
         if "qwen3" in marker or "qwen3.5" in marker or "qwen3_5" in marker:
             return "qwen3"
         if "glm" in marker:
@@ -688,6 +704,7 @@ def parse_args(
             "qwen",
             "qwen25",
             "qwen3_coder",
+            "qwen4",
             "ricursive",
             "mistral",
             "deepseekv32",
@@ -709,13 +726,13 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "glm",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
             "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "
             "for OpenAI responses. 'auto' selects per model family (gpt-oss Harmony, "
-            "<think> for qwen3/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
+            "<think> for qwen3/qwen4/glm/minimax, <mm:think> for minimax-m3, ATEM to=self "
             "channels for muse-glimmer, gemma thought, dsv4, inkling2 message segments); 'off' disables it."
         ),
     )

@@ -78,6 +78,10 @@ CALL_BLOCKS = {
         "<tool_call><function=read><parameter=filePath>/tmp/test_calc.py</parameter>"
         "</function></tool_call>"
     ),
+    "qwen4": (
+        "<tool_call>\n<function=read>\n<parameter=filePath>\n/tmp/test_calc.py\n</parameter>\n"
+        "</function>\n</tool_call>"
+    ),
     "glm47": (
         "<tool_call>read<arg_key>filePath</arg_key><arg_value>/tmp/test_calc.py</arg_value></tool_call>"
     ),
@@ -116,6 +120,7 @@ MARKUP_MARKERS = {
     "qwen25": ["<tool_call>", "</tool_call>"],
     "ricursive": ["<tool_call>", "</tool_call>"],
     "qwen3_coder": ["<tool_call>", "<function="],
+    "qwen4": ["<tool_call>", "<function="],
     "glm47": ["<arg_key>", "<arg_value>", "</tool_call>"],
     "gemma4": ["<|tool_call>", "<tool_call|>"],
     "minimax": ["<minimax:tool_call>", "<invoke"],
@@ -136,6 +141,7 @@ REASONING_FAMILIES = {
     "dsv4": ("deepseekv32", "deepseekv32", "", "</think>"),
     "dsv4.1": ("deepseekv41", "deepseekv32", "", "</think>"),
     "qwen3.5": ("qwen3_coder", "qwen3", "", "</think>"),
+    "qwen4": ("qwen4", "qwen4", "", "</think>"),
     "qwen": ("qwen25", "qwen3", "", "</think>"),
     "glm4.7": ("glm47", "glm", "", "</think>"),
     "minimax-m2": ("minimax", "minimax", "", "</think>"),
@@ -470,6 +476,10 @@ ARGS_STREAMING_BLOCKS = {
         f"<tool_call><function=read><parameter=filePath>{LONG_VALUE}</parameter>"
         "</function></tool_call>"
     ),
+    "qwen4": (
+        f"<tool_call>\n<function=read>\n<parameter=filePath>\n{LONG_VALUE}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    ),
     "glm47": (
         f"<tool_call>read<arg_key>filePath</arg_key><arg_value>{LONG_VALUE}</arg_value></tool_call>"
     ),
@@ -710,7 +720,7 @@ def test_empty_arguments_call_emitted_exactly_once(tool, block):
 
 @pytest.mark.parametrize(
     "family",
-    ["qwen25", "qwen3_coder", "glm47", "gemma4", "minimax", "minimax_m3",
+    ["qwen25", "qwen3_coder", "qwen4", "glm47", "gemma4", "minimax", "minimax_m3",
      "deepseekv32", "gpt_oss", "muse_glimmer", "inkling2"],
 )
 def test_call_then_trailing_text_in_one_chunk_keeps_order(family):
