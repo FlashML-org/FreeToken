@@ -22,6 +22,7 @@ if TYPE_CHECKING:
 JIT_PATH = KERNEL_PATH / "jit"
 INCLUDE_PATH = KERNEL_PATH / "include"
 CACHE_DIR_ENV = "FREETOKEN_JIT_CACHE_DIR"
+COMPILER_ENV = "FREETOKEN_JIT_COMPILER"
 
 # NVRTC has no C++ standard library; map the headers device code uses onto libcu++.
 _STD_SHIM = "#pragma once\n#include <cuda/std/{0}>\nnamespace std {{ using namespace cuda::std; }}\n"
@@ -43,10 +44,10 @@ def host() -> Module:
 def load(path: str, names: List[str]) -> List[int]:
     """Kernel handles of the template instances ``names`` defined in ``csrc/jit/<path>``; compiled on first use, then read from the disk cache.
 
-    Every kernel in a JIT source must be a template: hipcc builds one code object per explicit instantiation.
+    Every kernel in a JIT source must be a template: hipcc and nvcc build one binary per explicit instantiation.
     """
     source = (JIT_PATH / path).read_text()
-    compiler = _hipcc if _is_rocm() else _nvrtc
+    compiler = _hipcc if _is_rocm() else {"nvrtc": _nvrtc, "nvcc": _nvcc}[os.getenv(COMPILER_ENV, "nvrtc")]
     return [handle for image, symbols in _cached(compiler, path, source, names) for handle in host().load_kernels(image, symbols)]
 
 
@@ -144,46 +145,70 @@ def _nvrtc():
 
 
 @functools.cache
+def _nvcc():
+    """(cache target, compile function) for the current CUDA device with the CUDA toolkit's nvcc; opt in with FREETOKEN_JIT_COMPILER=nvcc."""
+    import torch
+    from torch.utils.cpp_extension import CUDA_HOME
+
+    nvcc = shutil.which("nvcc") or str(pathlib.Path(CUDA_HOME or "/usr/local/cuda") / "bin" / "nvcc")
+    version = subprocess.run([nvcc, "--version"], capture_output=True, text=True, check=True).stdout
+    major, minor = torch.cuda.get_device_capability()
+    flags = ["-cubin", f"-arch=sm_{major}{minor}", "-O3", "-std=c++20", "--expt-relaxed-constexpr"]
+    return ["nvcc", version, *flags], _per_instance(nvcc, [*flags, f"-I{INCLUDE_PATH}"], ".cu")
+
+
+@functools.cache
 def _hipcc():
-    """(cache target, compile function) for the current ROCm device: one code object per instance, from hipcc."""
+    """(cache target, compile function) for the current ROCm device with hipcc."""
     hipcc = shutil.which("hipcc") or next(
         (str(p) for p in (home / "bin" / "hipcc" for home in _rocm_homes()) if p.exists()), "hipcc"
     )
     version = subprocess.run([hipcc, "--version"], capture_output=True, text=True, check=True).stdout
     flags = ["--genco", "--no-gpu-bundle-output", f"--offload-arch={_rocm_arch_list()[0]}", "-O3", "-std=c++20"]
-    options = [*flags, f"-I{INCLUDE_PATH}"]
+    return ["hipcc", version, *flags], _per_instance(hipcc, [*flags, f"-I{INCLUDE_PATH}"], ".hip")
+
+
+def _per_instance(compiler: str, options: List[str], suffix: str):
+    """Compile function that builds one binary per template instance and reads its kernel symbol from the ELF."""
 
     def compile_fn(path: str, source: str, names: List[str]) -> List[Tuple[bytes, List[str]]]:
         groups = []
         with tempfile.TemporaryDirectory() as tmp:
             for i, name in enumerate(names):
-                src, out = pathlib.Path(tmp) / f"{i}.hip", pathlib.Path(tmp) / f"{i}.co"
+                src, out = pathlib.Path(tmp) / f"{i}{suffix}", pathlib.Path(tmp) / f"{i}.bin"
                 src.write_text(f'#include "{JIT_PATH / path}"\ntemplate __global__ decltype({name}) {name};\n')
-                result = subprocess.run([hipcc, *options, str(src), "-o", str(out)], capture_output=True, text=True)
+                result = subprocess.run([compiler, *options, str(src), "-o", str(out)], capture_output=True, text=True)
                 if result.returncode != 0:
-                    raise RuntimeError(f"hipcc failed to compile {name} from {path}:\n{result.stderr}")
+                    raise RuntimeError(f"{compiler} failed to compile {name} from {path}:\n{result.stderr}")
                 image = out.read_bytes()
                 groups.append((image, [_elf_kernel(image)]))
         return groups
 
-    return ["hipcc", version, *flags], compile_fn
+    return compile_fn
 
 
 def _elf_kernel(image: bytes) -> str:
-    """The one defined global or weak function symbol of a single-kernel ELF64 image."""
+    """The one kernel defined in a single-instance ELF64 image: a cubin or an AMDGPU code object."""
+    (machine,) = struct.unpack_from("<H", image, 0x12)
     (shoff,) = struct.unpack_from("<Q", image, 0x28)
     shentsize, shnum = struct.unpack_from("<HH", image, 0x3A)
     sections = [struct.unpack_from("<IIQQQQIIQQ", image, shoff + i * shentsize) for i in range(shnum)]
-    kernels = []
+    symbols = []
     for _, sh_type, _, _, offset, size, link, _, _, entsize in sections:
         if sh_type != 2:  # SHT_SYMTAB
             continue
         strtab = sections[link][4]
         for j in range(size // entsize):
-            st_name, st_info, _, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", image, offset + j * entsize)
-            if st_info in (0x12, 0x22) and st_shndx != 0:  # GLOBAL or WEAK FUNC, defined
-                start = strtab + st_name
-                kernels.append(image[start:image.index(b"\0", start)].decode())
+            st_name, st_info, st_other, st_shndx, _, _ = struct.unpack_from("<IBBHQQ", image, offset + j * entsize)
+            start = strtab + st_name
+            symbols.append((image[start:image.index(b"\0", start)].decode(), st_info, st_other, st_shndx))
+    names = {name for name, *_ in symbols}
+    # global or weak defined functions; nvcc also emits non-kernel helpers, so keep CUDA entries (STO_CUDA_ENTRY)
+    # and AMDGPU kernels (those with a kernel descriptor "<name>.kd")
+    kernels = [
+        name for name, info, other, shndx in symbols
+        if info in (0x12, 0x22) and shndx != 0 and (other & 0x10 if machine == 190 else f"{name}.kd" in names)
+    ]
     if len(kernels) != 1:
         raise RuntimeError(f"expected one kernel in the code object, found {kernels}")
     return kernels[0]

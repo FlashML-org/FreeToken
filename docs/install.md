@@ -15,7 +15,7 @@ uv venv && source .venv/bin/activate
 uv pip install "freetoken[accel]"
 ```
 
-FreeToken's own CUDA kernels compile on first use with NVRTC from the pip CUDA packages; they need no CUDA toolkit. FlashInfer needs `flashinfer-cubin` and `flashinfer-jit-cache` (which `install.sh` installs) to run without one. Without the `freetoken-kernel-cache` wheel, the ggml kernels (GGUF models) build with a CUDA 13 toolkit (`nvcc` on PATH) and the radix cache builds with a C++ compiler. `--tp` (PyNCCL) always builds with `nvcc`.
+FreeToken's own CUDA kernels compile on first use with NVRTC from the pip CUDA packages; they need no CUDA toolkit (`FREETOKEN_JIT_COMPILER=nvcc` builds them with `nvcc` instead). FlashInfer needs `flashinfer-cubin` and `flashinfer-jit-cache` (which `install.sh` installs) to run without one. Without the `freetoken-kernel-cache` wheel, the ggml kernels (GGUF models) build with a CUDA 13 toolkit (`nvcc` on PATH) and the radix cache builds with a C++ compiler. `--tp` (PyNCCL) always builds with `nvcc`.
 
 ## Method 2: Install from source
 
