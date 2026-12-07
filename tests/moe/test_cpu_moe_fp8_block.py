@@ -20,7 +20,7 @@ def _nb(n: int) -> int:
 
 
 def _make_fp8_block_cache(L, E, H, I, seed=0):
-    from freetoken.kernel.aot_models import fp8_block_scale_pad
+    from freetoken.moe.offload_cache import fp8_block_scale_pad
 
     if torch.cuda.is_available():
         from freetoken.kernel.pinned import alloc_pinned_tensor
@@ -56,7 +56,7 @@ def _make_fp8_block_cache(L, E, H, I, seed=0):
 
 
 def test_cpu_fp8_block_accepts_qwen38_padded_scale_bank():
-    from freetoken.kernel.aot_models import fp8_block_scale_pad
+    from freetoken.moe.offload_cache import fp8_block_scale_pad
     from freetoken.moe.cpu_executor import CpuMoeExecutor
 
     H, I = 2560, 640
@@ -94,7 +94,7 @@ _SUBNORMAL_CODES = [c for c in range(256) if c & 0x78 == 0]
 
 
 def _make_coded_fp8_block_cache(H, I, codes, seed=0):
-    from freetoken.kernel.aot_models import fp8_block_scale_pad
+    from freetoken.moe.offload_cache import fp8_block_scale_pad
 
     if torch.cuda.is_available():
         from freetoken.kernel.pinned import alloc_pinned_tensor

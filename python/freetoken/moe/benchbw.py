@@ -58,10 +58,10 @@ from freetoken.gpu_select import (
     gpu_identity,
     single_gpu_arg,
 )
-from freetoken.kernel.aot_models import fp8_block_scale_pad
 from freetoken.kernel.pinned import alloc_pinned_tensor
 from freetoken.moe.bench_profile import PROFILE_VERSION
 from freetoken.moe.cpu_executor import physical_core_cpus, resolve_threads_and_affinity
+from freetoken.moe.offload_cache import fp8_block_scale_pad
 from freetoken.utils import init_logger
 
 logger = init_logger(__name__)

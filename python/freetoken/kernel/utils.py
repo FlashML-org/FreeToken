@@ -6,7 +6,7 @@ import os
 import pathlib
 import re
 from functools import cache
-from typing import TYPE_CHECKING, Iterator, List, NamedTuple, Tuple, TypeAlias, Union
+from typing import TYPE_CHECKING, Iterator, List, NamedTuple, Tuple
 
 if TYPE_CHECKING:
     from tvm_ffi import Module
@@ -97,15 +97,8 @@ def _hip_cflags(extra: List[str], arch_list: List[str]) -> List[str]:
     return DEFAULT_HIP_CFLAGS + extra + [f"--offload-arch={arch}" for arch in arch_list]
 
 
-@cache
-def _rocm_link_flags() -> List[str]:
-    """Make ROCm's runtime library discoverable to JIT link commands.
-
-    Traditional ROCm installs provide ``libamdhip64.so`` under ``$ROCM_HOME/lib``.
-    ROCm 7.14 Python SDK images only provide the versioned soname, while TVM-FFI
-    still links with ``-lamdhip64``. Supply a cache-local unversioned symlink via
-    an explicit linker search path without modifying the Python environment.
-    """
+def _rocm_homes() -> List[pathlib.Path]:
+    """Candidate ROCm SDK roots, most specific first."""
     candidates: list[pathlib.Path] = []
     if os.getenv("ROCM_HOME"):
         candidates.append(pathlib.Path(os.environ["ROCM_HOME"]))
@@ -120,8 +113,19 @@ def _rocm_link_flags() -> List[str]:
     if spec and spec.submodule_search_locations:
         candidates.append(pathlib.Path(next(iter(spec.submodule_search_locations))))
     candidates.append(pathlib.Path("/opt/rocm"))
+    return list(dict.fromkeys(candidates))
 
-    for rocm_home in dict.fromkeys(candidates):
+
+@cache
+def _rocm_link_flags() -> List[str]:
+    """Make ROCm's runtime library discoverable to JIT link commands.
+
+    Traditional ROCm installs provide ``libamdhip64.so`` under ``$ROCM_HOME/lib``.
+    ROCm 7.14 Python SDK images only provide the versioned soname, while TVM-FFI
+    still links with ``-lamdhip64``. Supply a cache-local unversioned symlink via
+    an explicit linker search path without modifying the Python environment.
+    """
+    for rocm_home in _rocm_homes():
         library_dir = rocm_home / "lib"
         unversioned = library_dir / "libamdhip64.so"
         link_dir = library_dir
@@ -142,14 +146,6 @@ def _rocm_link_flags() -> List[str]:
         return [f"-L{link_dir}", f"-Wl,-rpath,{library_dir}"]
 
     raise RuntimeError("Unable to locate libamdhip64 for ROCm JIT linking")
-
-
-CPP_TEMPLATE_TYPE: TypeAlias = Union[int, float, bool]
-
-
-class CppArgList(list[str]):
-    def __str__(self) -> str:
-        return ", ".join(self)
 
 
 class KernelConfig(NamedTuple):
@@ -273,22 +269,6 @@ def _load_prebuilt(name: str) -> Module | None:
     return None
 
 
-def _make_wrapper(tup: Tuple[str, str]) -> str:
-    export_name, kernel_name = tup
-    return f"TVM_FFI_DLL_EXPORT_TYPED_FUNC({export_name}, ({kernel_name}));"
-
-
-def make_cpp_args(*args: CPP_TEMPLATE_TYPE) -> CppArgList:
-    def _convert(arg: CPP_TEMPLATE_TYPE) -> str:
-        if isinstance(arg, bool):
-            return "true" if arg else "false"
-        if isinstance(arg, (int, float)):
-            return str(arg)
-        raise TypeError(f"Unsupported argument type for cpp template: {type(arg)}")
-
-    return CppArgList(_convert(arg) for arg in args)
-
-
 def load_aot(
     *args: str,
     cpp_files: List[str] | None = None,
@@ -341,77 +321,6 @@ def load_aot(
             name,
             cpp_files=cpp_files,
             cuda_files=cuda_files,
-            extra_cflags=DEFAULT_CFLAGS + extra_cflags,
-            extra_cuda_cflags=cuda_cflags,
-            extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,
-            extra_include_paths=DEFAULT_INCLUDE + extra_include_paths,
-            build_directory=build_directory,
-        )
-
-
-def load_jit(
-    *args: str,
-    cpp_files: List[str] | None = None,
-    cuda_files: List[str] | None = None,
-    cpp_wrappers: List[Tuple[str, str]] | None = None,
-    cuda_wrappers: List[Tuple[str, str]] | None = None,
-    extra_cflags: List[str] | None = None,
-    extra_cuda_cflags: List[str] | None = None,
-    extra_ldflags: List[str] | None = None,
-    extra_include_paths: List[str] | None = None,
-    build_directory: str | None = None,
-) -> Module:
-    name = _make_name(*args)
-    prebuilt = _load_prebuilt(name)
-    if prebuilt is not None:
-        return prebuilt
-
-    is_rocm = _is_rocm()
-    arch_list: List[str] = []
-    if cuda_files or cuda_wrappers:
-        if is_rocm:
-            arch_list = _rocm_arch_list()
-        else:
-            from freetoken.kernel._toolchain import check_nvcc_matches_torch
-
-            check_nvcc_matches_torch()
-            arch_list = _cuda_arch_list()
-
-    from tvm_ffi.cpp import load_inline
-
-    cpp_files = cpp_files or []
-    cuda_files = cuda_files or []
-    cpp_wrappers = cpp_wrappers or []
-    cuda_wrappers = cuda_wrappers or []
-    extra_cflags = extra_cflags or []
-    extra_cuda_cflags = extra_cuda_cflags or []
-    extra_ldflags = extra_ldflags or []
-    extra_include_paths = extra_include_paths or []
-
-    # include cpp files
-    cpp_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cpp_files]
-    cpp_sources = [f'#include "{path}"' for path in cpp_paths]
-    cpp_sources += [_make_wrapper(tup) for tup in cpp_wrappers]
-
-    # include cuda files
-    cuda_paths = [(KERNEL_PATH / "jit" / f).resolve() for f in cuda_files]
-    cuda_sources = [f'#include "{path}"' for path in cuda_paths]
-    cuda_sources += [_make_wrapper(tup) for tup in cuda_wrappers]
-
-    if is_rocm:
-        cuda_cflags = _hip_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = _rocm_link_flags()
-        arch_list_env = ROCM_ARCH_LIST_ENV
-    else:
-        cuda_cflags = _cuda_cflags(extra_cuda_cflags, arch_list)
-        runtime_ldflags = []
-        arch_list_env = CUDA_ARCH_LIST_ENV
-
-    with _pin_tvm_ffi_arch_ctx(arch_list, arch_list_env):
-        return load_inline(
-            name,
-            cpp_sources=cpp_sources,
-            cuda_sources=cuda_sources,
             extra_cflags=DEFAULT_CFLAGS + extra_cflags,
             extra_cuda_cflags=cuda_cflags,
             extra_ldflags=DEFAULT_LDFLAGS + runtime_ldflags + extra_ldflags,

@@ -28,9 +28,9 @@
 #   FREETOKEN_FLASHINFER_VERSION  one version for flashinfer-python/-cubin/-jit-cache
 #                                 (default: $DEFAULT_FLASHINFER_VERSION)
 #
-# NOTE: common TVM FFI kernels come from the kernel-cache wheel. A working CUDA
-# toolkit (nvcc) is still needed when falling back to JIT for an uncovered kernel
-# variant, a mismatched cache wheel, or development builds.
+# NOTE: most CUDA kernels compile at runtime with NVRTC from pip packages. The
+# ggml kernels come from the kernel-cache wheel; a CUDA toolkit (nvcc) is still
+# needed for PyNCCL (--tp), a mismatched cache wheel, or development builds.
 set -euo pipefail
 
 DEFAULT_WHEEL_URL=""   # filled in once GitHub Releases are live
@@ -194,9 +194,9 @@ if command -v nvcc >/dev/null 2>&1; then
     warn "cannot load. Install a CUDA $WANT_CUDA_MAJOR.x toolkit if you need the JIT fallback."
   fi
 else
-  warn "nvcc (CUDA toolkit) not found. Prebuilt kernel-cache coverage should handle"
-  warn "common kernels, but uncovered variants or cache mismatches will fail without"
-  warn "nvcc on PATH / CUDA_HOME set."
+  warn "nvcc (CUDA toolkit) not found. Most kernels compile with NVRTC and the"
+  warn "kernel-cache wheel covers ggml, but --tp (PyNCCL) or a cache mismatch will"
+  warn "fail without nvcc on PATH / CUDA_HOME set."
 fi
 
 # --- 3. Install the wheel into a managed venv ------------------------------

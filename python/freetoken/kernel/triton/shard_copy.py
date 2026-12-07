@@ -11,8 +11,6 @@ GEMMs it overlaps.
 
 from __future__ import annotations
 
-from functools import lru_cache
-
 import torch
 import triton
 import triton.language as tl
@@ -78,17 +76,12 @@ def shard_copy(
     )
 
 
-@lru_cache(maxsize=None)
-def _memcpy2d_module():
-    from freetoken.kernel.utils import load_jit
-
-    return load_jit("memcpy2d", cuda_files=["memcpy2d.cuh"], cuda_wrappers=[("memcpy2d", "&Memcpy2D::run")])
-
-
 def memcpy2d(desc: torch.Tensor, stream: int) -> None:
     """Enqueue one 2D copy per row of ``desc`` (CPU int64 ``[n, 6]``: dst, dst pitch, src, src pitch,
     width, height; src 0 zeroes the rows) on the raw ``stream`` handle."""
-    _memcpy2d_module().memcpy2d(desc, stream)
+    from freetoken.kernel import jit
+
+    jit.host().memcpy2d(desc, stream)
 
 
 __all__ = ["copy_word", "memcpy2d", "shard_copy"]

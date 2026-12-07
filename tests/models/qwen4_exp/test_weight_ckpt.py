@@ -18,7 +18,6 @@ import safetensors
 import torch
 
 from freetoken.distributed import set_tp_info, try_get_tp_info
-from freetoken.kernel.aot_models import expert_bank_row_bytes
 from freetoken.models.nvfp4_banks import iter_nvfp4_expert_pieces
 from freetoken.models.qwen4_exp.config import parse_config
 from freetoken.models.qwen4_exp.weight import (
@@ -29,6 +28,7 @@ from freetoken.models.qwen4_exp.weight import (
 )
 from freetoken.moe.expert_banks import build_expert_banks
 from freetoken.moe.host_banks import HostResidency
+from freetoken.moe.offload_cache import _BANK_BYTES_PER_EXPERT
 from freetoken.utils import cached_load_hf_config
 
 from .common import install_quant_config, meta_state_dict
@@ -44,7 +44,7 @@ NUM_LAYERS = 48
 PLE_LAYER = 1
 PLE_SHARDS, PLE_ROWS_PER_SHARD, PLE_DIM = 128, 2_500_012, 160
 PLE_BYTES = PLE_SHARDS * PLE_ROWS_PER_SHARD * PLE_DIM
-EXPERT_LAYER_BYTES = E * sum(expert_bank_row_bytes("nvfp4", H, I).values())
+EXPERT_LAYER_BYTES = E * _BANK_BYTES_PER_EXPERT["nvfp4"](H, I)
 LM = "model.language_model"
 
 

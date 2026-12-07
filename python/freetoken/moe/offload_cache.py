@@ -88,8 +88,11 @@ _BANK_SCHEMAS: dict[str, tuple[str, ...]] = {
     "mxfp8": ("gate_up", "gate_up_scale", "down", "down_scale"),
 }
 
-# lives in kernel/aot_models.py: the AOT row table shares it and must stay importable in the torch-only kernel-cache build env, which cannot import freetoken.moe
-from freetoken.kernel.aot_models import fp8_block_scale_pad
+def fp8_block_scale_pad(rows: int, cols: int) -> int:
+    """Trailing scale-bank dim padded so per-expert row bytes are 16B-aligned (fused copy)."""
+    while (rows * cols * 2) % 16:
+        cols += 1
+    return cols
 
 
 # bytes per (expert, layer) as f(hidden, moe_intermediate), from the bank shapes above; keep in sync with _BANK_SCHEMAS
@@ -705,10 +708,7 @@ class OffloadMoeCache:
     def _build_shard_copy_plan(self) -> None:
         """Device descriptors of the narrow-from-wide copy: slot and staging bases, per-layer source bases, the byte runs."""
         from freetoken.kernel.pinned import device_ptr
-        from freetoken.kernel.triton.shard_copy import _memcpy2d_module, copy_word
-
-        # build the 2D copy now, while the ranks start up together: a first-prefill JIT build outlasts the scheduler's collectives
-        _memcpy2d_module()
+        from freetoken.kernel.triton.shard_copy import copy_word
 
         self._copy_fused_ok = False
         dst = [cache.data_ptr() for _, cache in self.banks]

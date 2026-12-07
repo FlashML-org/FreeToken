@@ -15,7 +15,6 @@ import torch
 from safetensors.torch import save_file
 
 from freetoken.distributed import set_tp_info, try_get_tp_info
-from freetoken.kernel.aot_models import SUPPORTED_MODELS, expert_bank_row_bytes
 from freetoken.models.qwen4_exp.weight import (
     _ZERO_CENTERED_NORM_SUFFIXES,
     _DenseReader,
@@ -469,32 +468,6 @@ def test_read_range_into_rejects_a_short_destination(blob):
     bank = HostBank((1024,), torch.uint8)
     with pytest.raises(ValueError, match="destination holds"):
         read_range_into(bank.memoryview(), path, file_offset=0, nbytes=1 << 20)
-
-
-# ======================================================================================
-# AOT shape table
-# ======================================================================================
-
-
-def test_aot_entry_carries_the_checkpoint_geometry():
-    entry = next(m for m in SUPPORTED_MODELS
-                 if m.architecture == "Qwen4ExpForConditionalGeneration")
-    assert (entry.hidden_size, entry.moe_intermediate_size, entry.top_k) == (2560, 640, 10)
-    assert entry.kv_groups == ((2, 256),)
-    rows = expert_bank_row_bytes("nvfp4", entry.hidden_size, entry.moe_intermediate_size)
-    assert set(rows) == {"gate_up_packed", "gate_up_scale", "gate_up_global",
-                         "down_packed", "down_scale", "down_global"}
-    for name, nbytes in rows.items():
-        assert nbytes % 16 == 0, name  # fused multi-bank copy only engages on 16B multiples
-
-
-def test_every_registry_architecture_is_claimed_by_an_aot_entry():
-    from freetoken.models.register import _MODEL_REGISTRY
-
-    claimed = {m.architecture for m in SUPPORTED_MODELS}
-    claimed |= {a for m in SUPPORTED_MODELS for a in m.arch_aliases}
-    assert "Qwen4ExpForConditionalGeneration" in claimed
-    assert set(_MODEL_REGISTRY) - claimed == set()
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")

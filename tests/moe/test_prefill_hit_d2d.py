@@ -5,18 +5,12 @@ buffer slots (< 2 * num_experts), which must be re-fetched over PCIe."""
 
 from __future__ import annotations
 
-import os
-
 import pytest
 import torch
 
 from freetoken.moe.offload_cache import OffloadMoeCache
 
 CUDA = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
-JIT = pytest.mark.skipif(
-    os.getenv("FREETOKEN_DISABLE_JIT", "").strip().lower() in {"1", "true", "yes", "on"},
-    reason="batch_memcpy has no AOT prebuild; needs runtime JIT",
-)
 
 
 def _cuda_at_least(major: int, minor: int) -> bool:
@@ -59,7 +53,6 @@ def _seed_resident(cache, sources, layer_id: int, expert_id: int, slot: int) -> 
 
 
 @CUDA
-@JIT
 @BATCH_API
 def test_batch_memcpy_roundtrip():
     from freetoken.kernel.batch_memcpy import batch_memcpy_jit
@@ -79,12 +72,11 @@ def test_batch_memcpy_roundtrip():
 
 
 @CUDA
-@JIT
 @BATCH_API
 def test_batch_memcpy_probe_waits_for_current_stream():
     from freetoken.kernel.batch_memcpy import load_batch_memcpy
 
-    # Compile and initialize the binding before queuing work so JIT cannot drain it.
+    # Initialize the binding before queuing work so its probe cannot drain it.
     load_batch_memcpy()
     # Warm probe-sized allocations and the stream pool to avoid first-use syncs.
     for _ in range(4):
@@ -105,7 +97,6 @@ def test_batch_memcpy_probe_waits_for_current_stream():
 
 
 @CUDA
-@JIT
 @BATCH_API
 def test_prefill_hit_d2d_matches_sources():
     cache, sources = _make_cache()
@@ -139,7 +130,6 @@ def test_prefill_hit_d2d_matches_sources():
 
 
 @CUDA
-@JIT
 @BATCH_API
 @pytest.mark.parametrize("nhit", [0, E])
 def test_prefill_hit_d2d_pure_extremes(nhit):

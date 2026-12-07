@@ -29,9 +29,11 @@ docker run --rm -it \
 ```
 
 Inside the container, preserve the ROCm-enabled PyTorch already supplied by the
-image and disable build isolation so it is also used to compile the extensions:
+image and disable build isolation so it is also used to compile the extensions.
+Without build isolation, install tvm-ffi first; setup.py builds against its headers:
 
 ```bash
+python -m pip install apache-tvm-ffi==0.1.13.post3
 python -m pip install --no-build-isolation -e .
 ```
 

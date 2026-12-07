@@ -1,36 +1,29 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Tuple
+from typing import TYPE_CHECKING, Callable, Tuple
 
-from .utils import KernelConfig, load_jit, make_cpp_args
+from . import jit
+from .utils import KernelConfig
 
 if TYPE_CHECKING:
     import torch
-    from tvm_ffi import Module
 
 DEFAULT_INDEX_KERNEL_CONFIG = KernelConfig(num_threads=128, max_occupancy=1, use_pdl=False)
 
 
 @functools.cache
-def _jit_index_module(
-    element_size: int,
-    *,
-    num_splits: int = 1,
-    config: KernelConfig = DEFAULT_INDEX_KERNEL_CONFIG,
-) -> Module:
-    args = make_cpp_args(element_size, num_splits, *config)
-    return load_jit(
-        "index",
-        *args,
-        cuda_files=["index.cu"],
-        cuda_wrappers=[("launch", f"IndexKernel<{args}>::run")],
-    )
+def _index_fn(element_size: int) -> Callable[..., None]:
+    config = DEFAULT_INDEX_KERNEL_CONFIG
+    num_splits = num_splits_for(element_size)
+    args = f"{config.template_args},{element_size},{num_splits}"
+    names = [f"{kernel}<{args},std::int{bits}_t>" for kernel in ("index_kernel", "masked_index_kernel") for bits in (32, 64)]
+    handles = jit.load("index.cu", names)
+    return jit.host().index_bind(*handles, element_size, num_splits, config.num_threads, config.use_pdl)
 
 
 def num_splits_for(element_size: int) -> int:
-    """Split factor for a row of ``element_size`` bytes; also used by the AOT
-    shape table (kernel/aot_models.py), which must reproduce it exactly."""
+    """Split factor for a row of ``element_size`` bytes."""
     if element_size % 2048 == 0:
         return 4
     if element_size % 1024 == 0:
@@ -49,6 +42,5 @@ def indexing(
         output = weights.new_empty(indices.shape[0], weights.shape[1], device=indices.device)
 
     element_size = weights.shape[1] * weights.element_size()
-    module = _jit_index_module(element_size, num_splits=num_splits_for(element_size))
-    module.launch(weights, indices, output, vocab_range)
+    _index_fn(element_size)(weights, indices, output, vocab_range)
     return output

@@ -1,6 +1,6 @@
 #include <freetoken/nccl227.h>
 #include <freetoken/tensor.h>
-#include <freetoken/utils.cuh>
+#include <freetoken/launch.h>
 #include <freetoken/utils.h>
 
 #include <dlpack/dlpack.h>

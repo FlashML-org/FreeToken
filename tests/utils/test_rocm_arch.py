@@ -74,7 +74,6 @@ def test_rocm_loaders_pin_tvm_ffi_to_resolved_arch(monkeypatch):
     tvm_ffi.__path__ = []
     tvm_ffi_cpp = types.ModuleType("tvm_ffi.cpp")
     tvm_ffi_cpp.load = record_build
-    tvm_ffi_cpp.load_inline = record_build
     monkeypatch.setitem(sys.modules, "tvm_ffi", tvm_ffi)
     monkeypatch.setitem(sys.modules, "tvm_ffi.cpp", tvm_ffi_cpp)
     monkeypatch.setenv(utils.DISABLE_KERNEL_CACHE_ENV, "1")
@@ -84,10 +83,8 @@ def test_rocm_loaders_pin_tvm_ffi_to_resolved_arch(monkeypatch):
     monkeypatch.setattr(utils, "_rocm_link_flags", lambda: [])
 
     utils.load_aot("test_rocm_aot_arch", cuda_files=["unused.cu"])
-    utils.load_jit("test_rocm_jit_arch", cuda_files=["unused.cu"])
 
     assert builds == [
-        ("gfx1201", [*utils.DEFAULT_HIP_CFLAGS, "--offload-arch=gfx1201"]),
         ("gfx1201", [*utils.DEFAULT_HIP_CFLAGS, "--offload-arch=gfx1201"]),
     ]
     assert os.environ[utils.ROCM_ARCH_LIST_ENV] == "gfx1100 gfx1200"
