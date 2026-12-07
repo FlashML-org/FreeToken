@@ -153,6 +153,61 @@ def test_qwen3_closed_reasoning_keeps_literal_tool_marker_in_reasoning():
     assert content == "Visible answer"
 
 
+# ----------------------------------------------------------------------- qwen4
+def test_qwen4_splits_explicit_think_block():
+    parser = ReasoningParser("qwen4", force_reasoning=True)
+    reasoning, content = parser.parse_non_stream("<think>Let me think.</think>The answer.")
+    assert reasoning == "Let me think."
+    assert content == "The answer."
+
+
+def test_qwen4_thinking_off_leaves_the_whole_answer_as_content():
+    # Thinking off pre-closes <think> in the prompt, so the model emits no think
+    # tags at all; without force nothing may be mislabeled as reasoning.
+    parser = ReasoningParser("qwen4", force_reasoning=False)
+    assert parser.parse_non_stream("Just the answer.") == ("", "Just the answer.")
+
+
+def test_qwen4_missing_think_closer_keeps_tool_markup_in_reasoning():
+    # Strict protocol, the opposite of qwen3's recovery: without </think> the
+    # tool block never reaches the tool-call parser.
+    parser = ReasoningParser("qwen4", force_reasoning=True)
+    text = "I need a shell.<tool_call>\n<function=run_command>\n</function>\n</tool_call>"
+    reasoning, content = parser.parse_non_stream(text)
+    assert content == ""
+    assert "<tool_call>" in reasoning
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"enable_thinking": True},
+        {"reasoning_effort": "high"},
+        {"enable_thinking": True, "reasoning_effort": "low"},
+    ],
+)
+def test_qwen4_force_reasoning_matches_thinking_on_prompt(kwargs):
+    spec = GenSpec(messages=[], sampling_params=SimpleNamespace(), chat_template_kwargs=kwargs, template_tools=None)
+    state = SimpleNamespace(config=SimpleNamespace(reasoning_parser="qwen4"))
+    assert _make_reasoning_parser(spec, state).detector._in_reasoning is True
+
+
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {"enable_thinking": False},
+        {"reasoning_effort": "off"},
+        {"reasoning_effort": "none"},
+        {"enable_thinking": False, "reasoning_effort": "off"},
+    ],
+)
+def test_qwen4_force_reasoning_matches_thinking_off_prompt(kwargs):
+    spec = GenSpec(messages=[], sampling_params=SimpleNamespace(), chat_template_kwargs=kwargs, template_tools=None)
+    state = SimpleNamespace(config=SimpleNamespace(reasoning_parser="qwen4"))
+    assert _make_reasoning_parser(spec, state).detector._in_reasoning is False
+
+
 # ----------------------------------------------------------------------- gemma
 def test_gemma_thought_split():
     parser = ReasoningParser("gemma4", force_reasoning=True)
