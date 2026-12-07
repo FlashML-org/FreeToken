@@ -36,7 +36,7 @@ classifiers = [
 dependencies = [
     "apache-tvm-ffi==0.1.13.post3", # pin it
     "cuda-bindings>=13.5,<14",
-    "cuda-toolkit[cccl]>=13.0.3,<14",
+    "cuda-toolkit[cccl,cudart]>=13.0.3,<14",
     "einops>=0.8,<1",
     # 0.142 added built-in OpenTelemetry request telemetry; with opentelemetry-api 1.46 it fails every request
     "fastapi>=0.115,<0.142",
