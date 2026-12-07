@@ -25,6 +25,11 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         num_tokens, hidden_dim = hidden_states.shape
+        return shared_gate_mul_add(*self.forward_parts(hidden_states)).view(num_tokens, hidden_dim)
+
+    def forward_parts(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """The output as ``(routed, shared, gate)``: ``forward`` is ``routed + gate[:, None] * shared``, which a consumer may form itself."""
+        hidden_dim = hidden_states.shape[-1]
         x = hidden_states.view(-1, hidden_dim)
 
         def shared():
@@ -37,7 +42,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
 
         # FIXME: TP > 1 (not loaded yet): the shared expert must skip its own all-reduce and the sum reduce once on the main stream; two collectives on two streams can replay in a different order per rank and hang NCCL
         (shared_out, gate), routed_out = maybe_run_parallel(shared, routed, *self._aux_events, self._aux_stream)
-        return shared_gate_mul_add(routed_out, shared_out, gate).view(num_tokens, hidden_dim)
+        return routed_out, shared_out, gate
 
 
 __all__ = ["Qwen4ExpMoE"]

@@ -1,10 +1,11 @@
 """Hyper-connection (gated residual) blocks for Qwen3.8-Flash-Next.
 
 Every layer reads and writes ``hc_count`` residual streams packed as ``R [T, hc_count*hidden]``
-(stream outer, hidden inner -- the checkpoint layout). On CUDA the mix/combine bodies are the
-vendored vLLM Triton kernels (``kernel/triton/hc.py``: grouped_gemma_rmsnorm / hc_silu /
-hc_gate_mix / hc_combine) around two ``F.linear`` GEMMs; the pure-torch chain stays as the CPU
-path and as the reference the kernels are diffed against. Both keep fp32 intermediates and cast
+(stream outer, hidden inner -- the checkpoint layout). On CUDA a decode mix of up to
+``hc_mix.MAX_TOKENS`` rows on bf16 weights is two Triton kernels (``kernel/triton/hc_mix.py``); other mixes run the
+vendored vLLM Triton kernels (``kernel/triton/hc.py``: grouped_gemma_rmsnorm /
+hc_combine_norm / hc_silu / hc_gate_mix / hc_combine) around two GEMMs. The pure-torch chain stays
+as the CPU path and as the reference the kernels are diffed against. Both keep fp32 intermediates and cast
 back at the store, so they agree to fp32 rounding.
 """
 
@@ -14,12 +15,15 @@ from typing import TYPE_CHECKING, Tuple
 
 import torch
 import torch.nn.functional as F
+from freetoken.kernel.triton import hc_mix
 from freetoken.kernel.triton.hc import (
     grouped_gemma_rmsnorm,
     hc_combine,
+    hc_combine_norm,
     hc_gate_mix,
     hc_silu,
 )
+from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
 from freetoken.layers import BaseOP, LinearReplicated
 
 if TYPE_CHECKING:
@@ -59,11 +63,14 @@ class GroupedPlusOneRMSNorm(BaseOP):
 class GatedResidual(BaseOP):
     """One hyper-connection block: ``mix`` reads the residual streams, ``combine`` writes a block output back.
 
-    Frozen API (HF ``Qwen4ExpTextGatedResidual``, formulas at modeling_qwen4_exp.py:959-969)::
+    API (HF ``Qwen4ExpTextGatedResidual``, formulas at modeling_qwen4_exp.py:959-969)::
 
-        x, s = hc.mix(R)          # R [T, hc_count*hidden] -> x [T, hidden], s [T, hc_count] or None
-        y    = block(x)           # attention / GDN / MoE, plain [T, hidden] -> [T, hidden]
-        R    = hc.combine(R, y, s)
+        R, x, s = hc.mix(R)       # R [T, hc_count*hidden] -> x [T, hidden], s [T, hc_count] or None
+        y       = block(x)        # attention / GDN / MoE, plain [T, hidden] -> [T, hidden]
+        R       = hc.combine(R, y, s)
+
+    ``next_hc.mix(R, (y, s))`` applies that combine inside the next mix and returns the combined ``R``.
+    ``y`` may also be a gated shared-expert output ``(routed, shared, gate)``, i.e. ``routed + gate[:, None] * shared``.
 
         Rn      = groupRMSNorm(R) * (1 + hc_norm.weight)        # per hidden-size stream, fp32 stats
         lora, s = input_mix_weight_down_block_inject(Rn)        # merged GEMM: [lowrank | hc_count | pad]
@@ -82,7 +89,7 @@ class GatedResidual(BaseOP):
     ``input_mix_weight_down`` [lowrank, hc*hidden], ``block_inject_weight`` [hc_count, hc*hidden]
     and ``pad`` zero rows), ``input_mix_weight_up.weight``.
 
-    Launch budget on CUDA: ``mix`` is 3 kernels around 2 GEMMs, ``combine`` is 1.
+    Launch budget on CUDA: a decode ``mix`` with its pending combine is 2 kernels; otherwise ``mix`` is 3 kernels around 2 GEMMs and ``combine`` is 1.
     """
 
     def __init__(self, config: ModelConfig, use_combine: bool = True, *, prefix: str = "") -> None:
@@ -120,11 +127,29 @@ class GatedResidual(BaseOP):
         # both slices keep unit inner stride, so the kernels read them without a copy
         return down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
 
-    def _mix_kernel(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
-        rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+    def _bf16_weights(self) -> Tuple[torch.Tensor, torch.Tensor] | None:
+        """The bf16 down rows (lora, then inject) and up rows ``hc_mix`` reads, or None when they are stored otherwise."""
+        if not hasattr(self, "_bf16"):
+            self._bf16 = None
+            down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
+            w_down = _bf16_rows(down, self.lowrank + (self.hc_count if self.use_combine else 0))
+            w_up = _bf16_rows(self.input_mix_weight_up, self.hc_count * self.hidden_size)
+            if w_down is not None and w_up is not None and hc_mix.supported(self.hidden_size, self.lowrank, self.hc_count):
+                self._bf16 = (w_down, w_up)
+        return self._bf16
+
+    def _mix_kernel(self, R: torch.Tensor, pending):
+        bf16 = self._bf16_weights()
+        if bf16 is not None and R.shape[0] <= hc_mix.MAX_TOKENS:
+            pending, shared = _split_shared(pending)
+            return hc_mix.hc_mix(R, self.hc_norm.weight, *bf16, self.hc_norm.eps, self.hc_count, self.lowrank, pending, shared)
+        if pending is not None:
+            R, rn = hc_combine_norm(R, _dense(pending[0]), pending[1], self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+        else:
+            rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         lora, s = self._down(rn)
         gate = self.input_mix_weight_up.forward(hc_silu(lora, self.hc_count))
-        return hc_gate_mix(rn, gate, self.hc_count), s
+        return R, hc_gate_mix(rn, gate, self.hc_count), s
 
     def _mix_torch(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
         rn = grouped_plus_one_rms_norm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
@@ -141,15 +166,59 @@ class GatedResidual(BaseOP):
         out = out + y.float().unsqueeze(-2) * inject.unsqueeze(-1)
         return out.flatten(-2).to(R.dtype)
 
-    def mix(self, R: torch.Tensor) -> Tuple[torch.Tensor, torch.Tensor | None]:
-        """Return the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine)."""
-        return self._mix_kernel(R) if R.is_cuda else self._mix_torch(R)
+    def mix(
+        self, R: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor] | None = None
+    ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+        """Apply the ``pending`` ``(y, s)`` combine of the block before, then return ``(R, x, s)``: the residual, the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine)."""
+        if R.is_cuda:
+            return self._mix_kernel(R, pending)
+        if pending is not None:
+            R = self._combine_torch(R, _dense(pending[0]), pending[1])
+        return (R, *self._mix_torch(R))
 
     def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         """Inject the block output ``y [T, hidden]`` back into every stream of ``R``."""
+        y = _dense(y)
         if R.is_cuda:
             return hc_combine(R, y, s, self.hc_count)
         return self._combine_torch(R, y, s)
+
+
+def _dense(y):
+    """A block output as one tensor: a gated shared-expert output ``(routed, shared, gate)`` is summed."""
+    if not isinstance(y, tuple):
+        return y
+    routed, shared, gate = y
+    if routed.is_cuda:
+        return shared_gate_mul_add(routed, shared, gate)
+    return (routed.float() + gate.float().unsqueeze(-1) * shared.float()).to(routed.dtype)
+
+
+def _split_shared(pending):
+    """``pending`` with a gated shared-expert output ``((routed, shared, gate), s)`` split into ``(routed, s), (shared, gate)``."""
+    if pending is None or not isinstance(pending[0], tuple):
+        return pending, None
+    (routed, y_shared, gate), s = pending
+    return (routed, s), (y_shared, gate)
+
+
+def _bf16_rows(linear: LinearReplicated, n: int) -> torch.Tensor | None:
+    """The first ``n`` output rows of a projection without bias or scale if they are stored as bf16 rows, else None."""
+    from freetoken.layers.quantization.ggml_types import segment_param
+    from freetoken.layers.quantization.linear.gguf import GGUFLinearMethod
+    from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
+
+    method = getattr(linear, "quant_method", None)
+    if linear.bias is not None:
+        return None
+    w = None
+    if isinstance(method, UnquantizedLinearMethod):
+        w = linear.weight[:n]
+    elif isinstance(method, GGUFLinearMethod) and getattr(linear, "ggml_scale", None) is None:
+        seg = linear._ggml_segments[0]
+        if seg.out_start == 0 and n <= seg.rows:
+            w = getattr(linear, segment_param(0))[:n]
+    return w if w is not None and w.dtype == torch.bfloat16 and w.stride(1) == 1 else None
 
 
 __all__ = ["GatedResidual", "GroupedPlusOneRMSNorm", "grouped_plus_one_rms_norm"]
