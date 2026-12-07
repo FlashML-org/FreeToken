@@ -174,8 +174,6 @@ def iter_weights(
 
     config = parse_config(cached_load_hf_config(model_path))
     tp_info = get_tp_info()
-    if tp_info.size > 1:
-        raise NotImplementedError("Gemma 4 weight loading currently supports TP=1 only")
 
     k_eq_v_layers = {
         layer_id
@@ -299,9 +297,6 @@ def iter_weights_parallel(
         "gemma4 parallel reader is experts-only (used by the expert piece reader)"
     )
     from freetoken.models.weight import iter_expert_tensors_parallel
-
-    if get_tp_info().size > 1:
-        raise NotImplementedError("Gemma 4 weight loading currently supports TP=1 only")
 
     def _expert_name(raw_name: str) -> str | None:
         if raw_name.startswith("model.language_model.") or raw_name.startswith("language_model."):

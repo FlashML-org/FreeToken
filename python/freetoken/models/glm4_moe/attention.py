@@ -3,9 +3,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 from freetoken.core import get_global_ctx
-from freetoken.layers import BaseOP, LinearReplicated, RMSNorm
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, LinearColParallel, LinearOProj, RMSNorm
 from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     import torch
@@ -14,7 +15,7 @@ if TYPE_CHECKING:
 
 
 class Glm4MoeAttention(BaseOP):
-    """GLM-4 MoE attention (single-device / TP=1).
+    """GLM-4 MoE attention.
 
     Matches HuggingFace ``Glm4MoeAttention``:
     - separate q/k/v projections with bias, bias-free o_proj;
@@ -25,17 +26,24 @@ class Glm4MoeAttention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         head_dim = config.head_dim
         self.layer_id = layer_id
-        self.num_qo_heads = config.num_qo_heads
-        self.num_kv_heads = config.num_kv_heads
+        tp = get_parallel().tp
+        self.num_qo_heads = div_even(config.num_qo_heads, tp.size)
+        self.num_kv_heads = div_even(config.num_kv_heads, tp.size, allow_replicate=True)
         self.qo_attn_dim = self.num_qo_heads * head_dim
         self.kv_attn_dim = self.num_kv_heads * head_dim
         self.head_dim = head_dim
 
         quant, bias = config.quant, config.has_attn_bias
-        self.q_proj = LinearReplicated(config.hidden_size, self.qo_attn_dim, bias, quant_config=quant, prefix=f"{prefix}.q_proj")
-        self.k_proj = LinearReplicated(config.hidden_size, self.kv_attn_dim, bias, quant_config=quant, prefix=f"{prefix}.k_proj")
-        self.v_proj = LinearReplicated(config.hidden_size, self.kv_attn_dim, bias, quant_config=quant, prefix=f"{prefix}.v_proj")
-        self.o_proj = LinearReplicated(self.qo_attn_dim, config.hidden_size, False, quant_config=quant, prefix=f"{prefix}.o_proj")
+        full_qo = config.num_qo_heads * head_dim
+        full_kv = config.num_kv_heads * head_dim
+        self.q_proj = LinearColParallel(config.hidden_size, full_qo, bias, quant_config=quant, prefix=f"{prefix}.q_proj")
+        self.k_proj = LinearColParallel(
+            config.hidden_size, full_kv, bias, num_heads=config.num_kv_heads, quant_config=quant, prefix=f"{prefix}.k_proj"
+        )
+        self.v_proj = LinearColParallel(
+            config.hidden_size, full_kv, bias, num_heads=config.num_kv_heads, quant_config=quant, prefix=f"{prefix}.v_proj"
+        )
+        self.o_proj = LinearOProj(full_qo, config.hidden_size, False, quant_config=quant, prefix=f"{prefix}.o_proj")
 
         if config.use_qk_norm:
             self.q_norm = RMSNorm(head_dim, eps=config.rms_norm_eps)
