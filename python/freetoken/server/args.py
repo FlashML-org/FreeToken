@@ -205,8 +205,11 @@ def parse_args(
         # Qwen4 and Qwen3.8-Flash GGUFs share the qwen4exp architecture; llama.cpp's converter marks the Qwen4 tokenizer as pre "qwen4"
         from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
 
-        src = gguf_config_source(model_path)
-        return src is not None and load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
+        try:
+            src = gguf_config_source(model_path)
+            return src is not None and load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
+        except Exception:
+            return False  # an unreadable file fails later with the loader's own error
 
     def _infer_tool_call_parser(model_path: str) -> str:
         try:

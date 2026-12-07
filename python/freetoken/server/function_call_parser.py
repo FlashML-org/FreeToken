@@ -2192,10 +2192,10 @@ class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
         self._ps_outer_close = "</tool_call>"
         self._ps_invoke_open_prefix = "<function="
         # an opening tag takes the newline after it; without one it still matches in place, once the next char has arrived
-        self._ps_invoke_open_re = re.compile(r"<function=([^>]*)>(?:\n|(?!\Z))")
+        self._ps_invoke_open_re = re.compile(r"<function=([^>]*)>(?:\r?\n|(?!\r?\Z))")
         self._ps_invoke_close = "</function>"
         self._ps_param_open_prefix = "<parameter="
-        self._ps_param_open_re = re.compile(r"<parameter=([^>]*)>(?:\n|(?!\Z))")
+        self._ps_param_open_re = re.compile(r"<parameter=([^>]*)>(?:\r?\n|(?!\r?\Z))")
         self._ps_param_close = "\n</parameter>"
         self._ps_reset()
 
@@ -2228,19 +2228,28 @@ class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
         return _qwen4_schema_type(param_config.get(param_name))
 
     def _ps_convert_value(self, key: str, raw: str) -> Any:
-        return _qwen4_decode_value(raw, self._ps_param_config.get(key))
+        return _qwen4_decode_value(raw.replace("\r\n", "\n"), self._ps_param_config.get(key))
 
-    # (tag, chars it consumes): a value missing the newline before </parameter> still ends at the next tag
-    _qwen4_param_closes = (("\n</parameter>", 13), ("</parameter>\n<parameter=", 12), ("</parameter>\n</function>", 12))
+    @staticmethod
+    def _json_escape_chunk(text: str) -> str:
+        # values keep \n line ends, as the checkpoint's detector does; a chunk never ends in \r, since that may start an end tag
+        return json.dumps(text.replace("\r\n", "\n"), ensure_ascii=False)[1:-1]
+
+    # a value ends at "\n</parameter>"; without that newline, at a "</parameter>" that the next tag follows
+    _qwen4_value_end = re.compile(r"\r?\n</parameter>|</parameter>(?=\s*(?:<parameter=|</function>))")
 
     def _ps_find_param_close(self, buf: str) -> Tuple[int, int]:
-        hits = [(i, n) for i, n in ((buf.find(tag), n) for tag, n in self._qwen4_param_closes) if i != -1]
-        if hits:
-            return min(hits)
-        longest = max(len(tag) for tag, _ in self._qwen4_param_closes)
-        for i in range(min(len(buf), longest - 1), 0, -1):  # longest tail that may still grow into a tag
-            if any(tag.startswith(buf[-i:]) for tag, _ in self._qwen4_param_closes):
-                return -1, i
+        m = self._qwen4_value_end.search(buf)
+        if m:
+            return m.start(), len(m.group())
+        last = buf.rfind("</parameter>")
+        if last != -1:
+            rest = buf[last + len("</parameter>"):].lstrip()
+            if "<parameter=".startswith(rest) or "</function>".startswith(rest):
+                return -1, len(buf) - last
+        for n in range(min(len(buf), len("\r\n</parameter>") - 1), 0, -1):  # longest tail that may still grow into an end tag
+            if any(tag.startswith(buf[-n:]) for tag in ("\r\n</parameter>", "\n</parameter>", "</parameter>")):
+                return -1, n
         return -1, 0
 
 
