@@ -46,7 +46,7 @@ def load(path: str, names: List[str]) -> List[int]:
 
     Every kernel in a JIT source must be a template: hipcc and nvcc build one binary per explicit instantiation.
     """
-    source = (JIT_PATH / path).read_text()
+    source = (JIT_PATH / path).read_text(encoding="utf-8")
     compiler = _hipcc if _is_rocm() else {"nvrtc": _nvrtc, "nvcc": _nvcc}[os.getenv(COMPILER_ENV, "nvrtc")]
     return [handle for image, symbols in _cached(compiler, path, source, names) for handle in host().load_kernels(image, symbols)]
 
@@ -84,9 +84,9 @@ def _cached(compiler, path: str, source: str, names: List[str]) -> List[Tuple[by
                 tmp.chmod(0o755)
                 for i, (image, _) in enumerate(groups):
                     (tmp / f"{i}.bin").write_bytes(image)
-                (tmp / "symbols.json").write_text(json.dumps([symbols for _, symbols in groups]))
+                (tmp / "symbols.json").write_text(json.dumps([symbols for _, symbols in groups]), encoding="utf-8")
                 os.replace(tmp, entry)
-    symbols = json.loads((entry / "symbols.json").read_text())
+    symbols = json.loads((entry / "symbols.json").read_text(encoding="utf-8"))
     return [((entry / f"{i}.bin").read_bytes(), group) for i, group in enumerate(symbols)]
 
 
@@ -119,7 +119,8 @@ def _nvrtc():
 
     def compile_fn(path: str, source: str, names: List[str]) -> List[Tuple[bytes, List[str]]]:
         program = check(nvrtc.nvrtcCreateProgram(
-            source.encode(), str(JIT_PATH / path).encode(), len(_NVRTC_HEADERS),
+            # relative: nvrtcGetLoweredName fails when the program name holds non-UTF-8 bytes
+            source.encode(), path.encode(), len(_NVRTC_HEADERS),
             [v.encode() for v in _NVRTC_HEADERS.values()], [k.encode() for k in _NVRTC_HEADERS],
         ))
         try:
@@ -176,7 +177,7 @@ def _per_instance(compiler: str, options: List[str], suffix: str):
         with tempfile.TemporaryDirectory() as tmp:
             for i, name in enumerate(names):
                 src, out = pathlib.Path(tmp) / f"{i}{suffix}", pathlib.Path(tmp) / f"{i}.bin"
-                src.write_text(f'#include "{JIT_PATH / path}"\ntemplate __global__ decltype({name}) {name};\n')
+                src.write_text(f'#include "{JIT_PATH / path}"\ntemplate __global__ decltype({name}) {name};\n', encoding="utf-8")
                 result = subprocess.run([compiler, *options, str(src), "-o", str(out)], capture_output=True, text=True)
                 if result.returncode != 0:
                     raise RuntimeError(
