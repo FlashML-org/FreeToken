@@ -2,15 +2,15 @@ from __future__ import annotations
 
 import math
 import os
-from functools import lru_cache
+from functools import cache
 from typing import TYPE_CHECKING
 
 import torch
 
-from .utils import load_jit, make_cpp_args
+from . import jit
 
 if TYPE_CHECKING:
-    from tvm_ffi import Module
+    from collections.abc import Callable
 
 
 DEFAULT_NUM_BLOCKS = 4
@@ -22,40 +22,35 @@ def _skip_fast_index_copy_enabled() -> bool:
     return os.getenv(SKIP_FAST_INDEX_COPY_ENV, "").strip().lower() in _TRUE_VALUES
 
 
-@lru_cache(maxsize=None)
-def _jit_update_flag_module() -> Module:
-    return load_jit(
-        "fast_index_copy_update_flag",
-        cuda_files=["fast_index_copy.cuh"],
-        cuda_wrappers=[("update_copy_flag", "update_copy_flag")],
-    )
+_NUM_THREADS = 1024
+_PRIORITY_MODES = {None: 0, "high": 1, "normal": 2}
 
 
-@lru_cache(maxsize=None)
-def _jit_fast_index_copy_module(
-    *,
-    feature_size: int,
-    worker_threads: int,
-    worker_feature_size: int,
-    num_block: int,
-) -> Module:
-    args = make_cpp_args(
-        feature_size,
-        worker_threads,
-        worker_feature_size,
-        1024,
-        num_block,
-        1,
-    )
-    return load_jit(
-        "fast_index_copy",
-        *args,
-        cuda_files=["fast_index_copy.cuh"],
-        cuda_wrappers=[
-            ("launch", f"&FastIndexCopyKernel<{args}>::run"),
-            ("launch_high", f"&FastIndexCopyKernel<{args}>::run_high"),
-            ("launch_normal", f"&FastIndexCopyKernel<{args}>::run_normal"),
-        ],
+@cache
+def _flag_kernel() -> int:
+    (flag,) = jit.load("fast_index_copy.cu", ["update_copy_flag_kernel<std::int32_t>"])
+    return flag
+
+
+@cache
+def _update_flag_fn() -> Callable[..., None]:
+    return jit.host().update_copy_flag_bind(_flag_kernel())
+
+
+@cache
+def _copy_kernels(feature_size: int, worker_threads: int, worker_feature_size: int, num_block: int, wait: bool) -> list[int]:
+    args = f"{feature_size},{worker_threads},{worker_feature_size},{_NUM_THREADS},{num_block},1,{'true' if wait else 'false'}"
+    return jit.load("fast_index_copy.cu", [f"fast_index_copy<std::int{bits}_t,{args}>" for bits in (32, 64)])
+
+
+@cache
+def _fast_index_copy_fn(
+    feature_size: int, worker_threads: int, worker_feature_size: int, num_block: int, priority: str | None
+) -> Callable[..., None]:
+    i32, i64 = _copy_kernels(feature_size, worker_threads, worker_feature_size, num_block, priority == "normal")
+    flag = _flag_kernel() if priority == "high" else 0
+    return jit.host().fast_index_copy_bind(
+        i32, i64, flag, feature_size, _NUM_THREADS, num_block, _PRIORITY_MODES[priority]
     )
 
 
@@ -73,19 +68,6 @@ def _shrink_worker_feature_size(feature_size: int, worker_feature_size: int) -> 
     while feature_size % worker_feature_size != 0 and worker_feature_size > 128:
         worker_feature_size //= 2
     return worker_feature_size
-
-
-def default_worker_args(feature_size: int) -> tuple[int, int, int]:
-    """(worker_threads, worker_feature_size, num_block) of the default call path.
-
-    The AOT spec builder (kernel/aot.py) compiles with exactly these values, so a
-    default ``fast_index_copy_jit`` call hits the prebuilt cache by name.
-    """
-    return (
-        _default_worker_threads(feature_size),
-        _shrink_worker_feature_size(feature_size, 2048),
-        DEFAULT_NUM_BLOCKS,
-    )
 
 
 def fast_index_copy_jit(
@@ -121,33 +103,20 @@ def fast_index_copy_jit(
     assert worker_threads in (8, 16, 32)
     assert feature_size % worker_feature_size == 0
 
-    module = _jit_fast_index_copy_module(
-        feature_size=feature_size,
-        worker_threads=worker_threads,
-        worker_feature_size=worker_feature_size,
-        num_block=num_block,
-    )
+    assert priority in _PRIORITY_MODES
+    fn = _fast_index_copy_fn(feature_size, worker_threads, worker_feature_size, num_block, priority)
     if priority is None:
-        module.launch(dst, dst_indices, src, src_indices, num_indices)
+        fn(dst, dst_indices, src, src_indices, num_indices)
         return
-
-    assert priority in ("high", "normal")
     assert sync_flag is not None
-    if priority == "high":
-        module.launch_high(dst, dst_indices, src, src_indices, num_indices, sync_flag)
-        return
-    module.launch_normal(dst, dst_indices, src, src_indices, num_indices, sync_flag)
+    fn(dst, dst_indices, src, src_indices, num_indices, sync_flag)
 
 
-@lru_cache(maxsize=None)
-def _jit_fast_index_copy_multi_module(*, num_threads: int, blocks_per_bank: int) -> Module:
-    args = make_cpp_args(num_threads, blocks_per_bank)
-    return load_jit(
-        "fast_index_copy_multi",
-        *args,
-        cuda_files=["fast_index_copy.cuh"],
-        cuda_wrappers=[("launch", f"&MultiIndexCopyKernel<{args}>::run")],
-    )
+@cache
+def _fast_index_copy_multi_fn(num_threads: int, blocks_per_bank: int) -> Callable[..., None]:
+    names = [f"fast_index_copy_multi<std::int{bits}_t,{num_threads},{blocks_per_bank}>" for bits in (32, 64)]
+    i32, i64 = jit.load("fast_index_copy.cu", names)
+    return jit.host().fast_index_copy_multi_bind(i32, i64, num_threads, blocks_per_bank)
 
 def default_blocks_per_bank(device: torch.device) -> int:
     """H2D gather grid width per bank. The link's bandwidth-delay product sets how many
@@ -200,14 +169,13 @@ def fast_index_copy_multi_jit(
     """
     if _skip_fast_index_copy_enabled():
         return
-    module = _jit_fast_index_copy_multi_module(
-        num_threads=num_threads, blocks_per_bank=blocks_per_bank
+    _fast_index_copy_multi_fn(num_threads, blocks_per_bank)(
+        dst_ptrs, src_ptrs, feat_bytes, dst_indices, src_indices, num_indices, wait_flag
     )
-    module.launch(dst_ptrs, src_ptrs, feat_bytes, dst_indices, src_indices, num_indices, wait_flag)
 
 
 def update_copy_flag_jit(sync_flag: torch.Tensor, delta: int) -> None:
     assert sync_flag.is_cuda
     assert sync_flag.numel() == 1
     assert sync_flag.dtype == torch.int32
-    _jit_update_flag_module().update_copy_flag(sync_flag, delta)
+    _update_flag_fn()(sync_flag, delta)

@@ -7,6 +7,7 @@ from pathlib import Path
 
 import sys
 
+import tvm_ffi.libinfo
 from setuptools import Extension, setup
 from setuptools.command.build_clib import build_clib
 from torch.utils.cpp_extension import BuildExtension, CUDA_HOME, CppExtension, ROCM_HOME
@@ -280,6 +281,18 @@ setup(
             library_dirs=runtime_library_dirs,
             libraries=[runtime_lib],
             extra_compile_args={"cxx": extra_compile + ["-pthread"], "nvcc": device_compile},
+            extra_link_args=runtime_link_args,
+        ),
+        # host halves of the JIT kernels: tensor checks and launches of device code compiled at runtime by kernel/jit.py
+        Extension(
+            name="freetoken.kernel._host",
+            sources=[
+                *sorted(str(p.relative_to(ROOT)) for d in ("host", "jit") for p in (ROOT / "python/freetoken/kernel/csrc" / d).glob("*.cpp")),
+            ],
+            include_dirs=[KERNEL_INCLUDE, tvm_ffi.libinfo.find_include_path(), tvm_ffi.libinfo.find_dlpack_include_path(), *runtime_include_dirs],
+            library_dirs=[str(Path(tvm_ffi.libinfo.find_libtvm_ffi()).parent), *runtime_library_dirs],
+            libraries=["tvm_ffi", runtime_lib],
+            extra_compile_args=extra_compile,
             extra_link_args=runtime_link_args,
         ),
         # disk-backed row store (PLE / Engram tables); Linux-only until the TableFile/BatchReader seams grow Windows bodies

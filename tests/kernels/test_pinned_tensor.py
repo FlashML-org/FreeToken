@@ -79,7 +79,7 @@ def test_fast_index_copy_skip_env_noops_without_jit(monkeypatch):
         raise AssertionError("skip env should bypass fast_index_copy JIT")
 
     monkeypatch.setenv(fast_index_copy.SKIP_FAST_INDEX_COPY_ENV, "1")
-    monkeypatch.setattr(fast_index_copy, "_jit_fast_index_copy_module", fail_jit_load)
+    monkeypatch.setattr(fast_index_copy, "_fast_index_copy_fn", fail_jit_load)
 
     fast_index_copy.fast_index_copy_jit(output, dst_indices, source, src_indices)
 

@@ -216,16 +216,6 @@ def test_registry_resolves_architecture():
     assert [(e.kind, e.config_key, e.modalities) for e in spec.encoders] == [("vision", "vision_config", ("image",))]
 
 
-def test_aot_table_covers_the_checkpoints():
-    from freetoken.kernel.aot_models import SUPPORTED_MODELS
-
-    entry = next(m for m in SUPPORTED_MODELS if m.architecture == "MuseGlimmerForConditionalGeneration")
-    assert entry.hidden_size == 6656
-    assert entry.kv_groups == ((2, 128),)
-    assert entry.expert_formats == ()  # dense
-    assert "RedHatAI/Muse-Glimmer-30B-NVFP4" in entry.aliases
-
-
 def test_weight_rename_and_fusion():
     import torch
 

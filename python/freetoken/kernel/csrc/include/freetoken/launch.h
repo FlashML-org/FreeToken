@@ -6,63 +6,10 @@
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/extra/c_env_api.h>
 
-#include <concepts>
 #include <cstddef>
+#include <cstdint>
 #include <source_location>
 #include <type_traits>
-
-namespace device {
-
-inline constexpr auto kWarpThreads = 32u;
-
-template <std::integral T, std::integral U>
-__always_inline __device__ constexpr auto div_ceil(T a, U b) {
-  return (a + b - 1) / b;
-}
-
-namespace pointer {
-
-// we only allow void * pointer arithmetic for safety
-
-template <typename T, std::integral... U>
-__always_inline __device__ auto offset(T *ptr, U... offset) -> void * {
-  static_assert(std::is_same_v<T, void>,
-                "Pointer arithmetic is only allowed for void* pointers");
-  return static_cast<char *>(ptr) + (... + offset);
-}
-
-template <typename T, std::integral... U>
-__always_inline __device__ auto offset(const T *ptr, U... offset) -> const
-    void * {
-  static_assert(std::is_same_v<T, void>,
-                "Pointer arithmetic is only allowed for void* pointers");
-  return static_cast<const char *>(ptr) + (... + offset);
-}
-
-} // namespace pointer
-
-namespace PDL {
-
-// griddepcontrol needs sm_90+; older archs and HIP keep normal stream ordering.
-template <bool kUsePDL> __always_inline __device__ void wait() {
-#if !FREETOKEN_USE_ROCM && __CUDA_ARCH__ >= 900
-  if constexpr (kUsePDL) {
-    asm volatile("griddepcontrol.wait;" ::: "memory");
-  }
-#endif
-}
-
-template <bool kUsePDL> __always_inline __device__ void launch() {
-#if !FREETOKEN_USE_ROCM && __CUDA_ARCH__ >= 900
-  if constexpr (kUsePDL) {
-    asm volatile("griddepcontrol.launch_dependents;" :::);
-  }
-#endif
-}
-
-} // namespace PDL
-
-} // namespace device
 
 namespace host {
 
@@ -82,17 +29,31 @@ CUDA_CHECK(std::source_location location = std::source_location::current())
   return CUDA_CHECK(::cudaGetLastError(), location);
 }
 
-template <auto F> inline void set_smem_once(std::size_t smem_size) {
-  static const auto last_smem_size = [&] {
-    CUDA_CHECK(::cudaFuncSetAttribute(
-        F, ::cudaFuncAttributeMaxDynamicSharedMemorySize, smem_size));
-    return smem_size;
-  }();
-  RuntimeCheck(
-      smem_size <= last_smem_size,
-      "Dynamic shared memory size exceeds the previously set maximum size: ",
-      last_smem_size, " bytes");
-}
+// A kernel handle from a JIT image, typed by the kernel's device signature.
+// Every parameter is 8 bytes, so a type that differs from the device declaration still packs the same argument buffer.
+template <typename F> struct Kernel;
+
+template <typename... Params> struct Kernel<void(Params...)> {
+  static_assert(((std::is_pointer_v<Params> || (std::is_integral_v<Params> && sizeof(Params) == 8)) && ...),
+                "JIT kernel parameters must be pointers or 64-bit integers");
+  explicit Kernel(std::int64_t handle) : handle(reinterpret_cast<void *>(handle)) {
+#if !FREETOKEN_USE_ROCM
+    // the device code is compiled at runtime, so only the loaded kernel can tell whether this signature still matches it
+    auto offset = std::size_t{}, size = std::size_t{};
+    for (auto i = std::size_t{}; i < sizeof...(Params); ++i) {
+      CUDA_CHECK(::cudaFuncGetParamInfo(this->handle, i, &offset, &size));
+      RuntimeCheck(size == 8, "JIT kernel parameter ", i, " is ", size, " bytes, expected 8");
+    }
+    const auto extra = ::cudaFuncGetParamInfo(this->handle, sizeof...(Params), &offset, &size);
+    ::cudaGetLastError();
+    RuntimeCheck(extra != ::cudaSuccess, "JIT kernel takes more than ", sizeof...(Params), " parameters");
+#endif
+  }
+  void *handle;
+};
+
+template <typename T> inline constexpr bool is_jit_kernel = false;
+template <typename F> inline constexpr bool is_jit_kernel<Kernel<F>> = true;
 
 struct LaunchKernel {
 public:
@@ -115,9 +76,24 @@ public:
   LaunchKernel &operator=(const LaunchKernel &) = delete;
 
   template <typename T, typename... Args>
+    requires(!is_jit_kernel<std::remove_cvref_t<T>>)
   auto operator()(T &&kernel, Args &&...args) const -> void {
+    // unqualified so host-only TUs, which lack the templated overload from cuda_runtime.h, still parse
     CUDA_CHECK(
-        ::cudaLaunchKernelEx(&m_config, kernel, std::forward<Args>(args)...));
+        cudaLaunchKernelEx(&m_config, kernel, std::forward<Args>(args)...));
+  }
+
+  template <typename... Params>
+  auto operator()(const Kernel<void(Params...)> &kernel, std::type_identity_t<Params>... args) const -> void {
+    void *arg_ptrs[] = {static_cast<void *>(&args)...};
+#if FREETOKEN_USE_ROCM
+    CUDA_CHECK(::hipModuleLaunchKernel(static_cast<hipFunction_t>(kernel.handle), m_config.gridDim.x,
+                                       m_config.gridDim.y, m_config.gridDim.z, m_config.blockDim.x,
+                                       m_config.blockDim.y, m_config.blockDim.z, m_config.dynamicSmemBytes,
+                                       m_config.stream, arg_ptrs, nullptr));
+#else
+    CUDA_CHECK(::cudaLaunchKernelExC(&m_config, kernel.handle, arg_ptrs));
+#endif
   }
 
   auto with_attr(bool use_pdl) -> LaunchKernel & {

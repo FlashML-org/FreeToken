@@ -12,7 +12,7 @@ FP8 = torch.float8_e4m3fn
 
 
 def _pad_scale(rows: int, cols: int) -> int:
-    from freetoken.kernel.aot_models import fp8_block_scale_pad
+    from freetoken.moe.offload_cache import fp8_block_scale_pad
 
     return fp8_block_scale_pad(rows, cols)
 

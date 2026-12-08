@@ -1,23 +1,8 @@
 from __future__ import annotations
 
-from functools import lru_cache
-from typing import TYPE_CHECKING
-
 import torch
 
-from .utils import load_jit
-
-if TYPE_CHECKING:
-    from tvm_ffi import Module
-
-
-@lru_cache(maxsize=None)
-def _jit_batch_memcpy_module() -> Module:
-    return load_jit(
-        "batch_memcpy",
-        cuda_files=["batch_memcpy.cuh"],
-        cuda_wrappers=[("batch_memcpy", "&BatchMemcpy::run")],
-    )
+from . import jit
 
 
 def _probe(fn) -> None:
@@ -43,19 +28,19 @@ def _probe(fn) -> None:
 
 
 def load_batch_memcpy():
-    """Build (once), probe, and return the batch-memcpy entry point, or raise.
+    """Probe and return the batch-memcpy entry point, or raise.
 
     The 8-argument cudaMemcpyBatchAsync signature this binding uses is CUDA 13.0's
-    (12.8/12.9 had an extra failIdx parameter); gate on the torch runtime version
-    before paying for the JIT build, then verify with a real copy.
-    HIP uses its own signature, checked by building and probing a real copy.
+    (12.8/12.9 had an extra failIdx parameter); gate on the torch runtime version,
+    then verify with a real copy.
+    HIP uses its own signature, checked by probing a real copy.
     """
     cuda = torch.version.cuda
     if torch.version.hip is None and (
         cuda is None or tuple(int(x) for x in cuda.split(".")[:2]) < (13, 0)
     ):
         raise RuntimeError(f"cudaMemcpyBatchAsync binding requires CUDA >= 13.0 (torch built with {cuda})")
-    fn = _jit_batch_memcpy_module().batch_memcpy
+    fn = jit.host().batch_memcpy
     _probe(fn)
     return fn
 
