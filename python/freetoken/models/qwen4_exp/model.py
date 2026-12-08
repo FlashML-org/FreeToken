@@ -5,17 +5,18 @@ The residual state is ``R [T, hc_count*hidden]`` end to end: the embedding is re
 its output back, and the top-level mixer collapses them once before ``lm_head``. There is no
 input/post layernorm and no final ``model.norm`` -- the hyper-connection norms are the only ones.
 
-Layer contract (frozen): ``forward(R [T, hc*hidden], batch) -> R' [T, hc*hidden]`` with an
-immediate combine::
+Layer contract: ``forward(R [T, hc*hidden], batch, pending) -> (R, (y, s))``. Each combine is
+left to the next mix, which applies it with its own norm (``layer.combine`` applies the last one)::
 
-    R  = R + ple(R, batch)                 # zero-based layer 1 only
-    x, s = attn_hc.mix(R); y = (GDN | QSA)(x); R = attn_hc.combine(R, y, s)
-    x, s = mlp_hc.mix(R);  y = MoE(x);        R = mlp_hc.combine(R, y, s)
+    R  = R + ple(R, batch)                 # zero-based layer 1 only, after the pending combine
+    R, x, s = attn_hc.mix(R, pending);  y = (GDN | QSA)(x)
+    R, x, s = mlp_hc.mix(R, (y, s));    y = MoE(x)
+    return R, (y, s)
 """
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, List
+from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
@@ -76,20 +77,35 @@ class Qwen4ExpDecoderLayer(BaseOP):
         )
 
     @nvtx_annotate("Layer_{}", layer_id_field="_layer_id")
-    def forward(self, hidden: torch.Tensor, batch: Batch, features: FeatureSink | None = None) -> torch.Tensor:
-        """``features`` takes this layer's attention mix as the tap of the layer before."""
+    def forward(
+        self,
+        hidden: torch.Tensor,
+        batch: Batch,
+        features: FeatureSink | None = None,
+        pending: Tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> Tuple[torch.Tensor, Tuple[torch.Tensor, torch.Tensor]]:
+        """Return the residual and this layer's MoE ``(y, s)`` combine, which the next mix applies; ``pending`` is the one of the layer before.
+
+        ``features`` takes this layer's attention mix as the tap of the layer before.
+        """
         if self.ple is not None:
+            if pending is not None:
+                hidden = self.attn_hyper_connection.combine(hidden, *pending)
+                pending = None
             hidden = hidden + self.ple.forward(hidden, batch)
-        block_input, inject = self.attn_hyper_connection.mix(hidden)
+        hidden, block_input, inject = self.attn_hyper_connection.mix(hidden, pending)
         if features is not None:
             features.layer_output(self._layer_id - 1, block_input)
         if self._is_linear:
             block_output = self.linear_attn.forward(block_input)
         else:
             block_output = self.self_attn.forward(block_input, batch)
-        hidden = self.attn_hyper_connection.combine(hidden, block_output, inject)
-        block_input, inject = self.mlp_hyper_connection.mix(hidden)
-        return self.mlp_hyper_connection.combine(hidden, self.mlp.forward(block_input), inject)
+        hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
+        return hidden, (self.mlp.forward_parts(block_input), inject)
+
+    def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        """Apply the MoE combine that ``forward`` returns."""
+        return self.mlp_hyper_connection.combine(hidden, *pending)
 
 
 class Qwen4ExpModel(BaseOP):
@@ -132,12 +148,14 @@ class Qwen4ExpModel(BaseOP):
         layers = self.layers.op_list
         if self.tap_via_attn_mix:
             assert len(layers) - 1 not in wanted, "the last layer has no next layer to tap"
+        pending = None
         for i, layer in enumerate(layers):
             if self.tap_via_attn_mix:
-                hidden = layer.forward(hidden, batch, features if i - 1 in wanted else None)
+                hidden, pending = layer.forward(hidden, batch, features if i - 1 in wanted else None, pending)
                 continue
-            hidden = layer.forward(hidden, batch)
+            hidden, pending = layer.forward(hidden, batch, None, pending)
             if i in wanted:
+                hidden, pending = layer.combine(hidden, pending), None
                 features.layer_output(i, hidden, num_streams=self.hc_count)
         if meta is not None and meta.is_verify:
             # the commit rolls the context by the accepted rows only
@@ -147,9 +165,11 @@ class Qwen4ExpModel(BaseOP):
             # prefetch sees the un-rolled window
             commit_ngram_context(meta, getattr(batch, "fla_metadata", None))
         if features is not None:
+            if pending is not None:
+                hidden, pending = layers[-1].combine(hidden, pending), None
             # a draft reads the residual streams before the final mix
             features.final_hidden(hidden)
-        return self.hyper_connection_mixer.mix(hidden)[0]
+        return self.hyper_connection_mixer.mix(hidden, pending)[1]
 
 
 class Qwen4ExpForCausalLM(BaseLLMModel):
