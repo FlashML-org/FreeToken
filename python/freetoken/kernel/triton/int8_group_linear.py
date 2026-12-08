@@ -139,6 +139,7 @@ def _int8_gemm_kernel(
     else:
         tile = offs_m[:, None] * N + offs_n[None, :]
         tl.store(part_ptr + pid_k * BLOCK_M * N + tile, acc, mask=out_mask)
+        tl.debug_barrier()
         if tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel") == SPLIT_K - 1:
             total = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
             for k in tl.static_range(SPLIT_K):
