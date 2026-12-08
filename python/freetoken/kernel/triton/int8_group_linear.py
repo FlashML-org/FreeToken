@@ -53,8 +53,9 @@ def _int8_gemv_rows_kernel(
     offs_k = tl.arange(0, K_PAD)
     k_mask = offs_k < K
     offs_g = tl.arange(0, G)
-    w = tl.load(w_ptr + offs_n[:, None] * stride_wn + offs_k[None, :], mask=n_mask[:, None] & k_mask[None, :], other=0)
-    scale = tl.load(s_ptr + offs_n[:, None] * stride_sn + offs_g[None, :], mask=n_mask[:, None] & (offs_g * 32 < K)[None, :], other=0.0).to(tl.float32)
+    rows = offs_n.to(tl.int64)[:, None]
+    w = tl.load(w_ptr + rows * stride_wn + offs_k[None, :], mask=n_mask[:, None] & k_mask[None, :], other=0)
+    scale = tl.load(s_ptr + rows * stride_sn + offs_g[None, :], mask=n_mask[:, None] & (offs_g * 32 < K)[None, :], other=0.0).to(tl.float32)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
     wf = tl.reshape(tl.reshape(w.to(tl.float32), (BLOCK_N, G, 32)) * scale[:, :, None], (BLOCK_N, K_PAD))
@@ -109,19 +110,21 @@ def _int8_gemm_kernel(
     pid_n = (pid % group) // rows
     offs_m = pid_m * BLOCK_M + tl.arange(0, BLOCK_M)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
+    x_rows = offs_m.to(tl.int64)[:, None]
+    w_rows = offs_n.to(tl.int64)[:, None]
     m_mask = offs_m < M
     n_mask = offs_n < N
     offs_kk = tl.arange(0, BLOCK_K)
     offs_g = tl.arange(0, KB32)
     k_begin = pid_k * KB_PER * BLOCK_K
     k_end = tl.minimum(k_begin + KB_PER * BLOCK_K, K)
-    w = tl.load(w_ptr + offs_n[:, None] * stride_wn + (k_begin + offs_kk)[None, :], mask=n_mask[:, None] & (k_begin + offs_kk < K)[None, :], other=0)
-    sc = tl.load(s_ptr + offs_n[:, None] * stride_sn + (k_begin // 32 + offs_g)[None, :], mask=n_mask[:, None] & (k_begin + offs_g * 32 < K)[None, :], other=0.0)
+    w = tl.load(w_ptr + w_rows * stride_wn + (k_begin + offs_kk)[None, :], mask=n_mask[:, None] & (k_begin + offs_kk < K)[None, :], other=0)
+    sc = tl.load(s_ptr + w_rows * stride_sn + (k_begin // 32 + offs_g)[None, :], mask=n_mask[:, None] & (k_begin + offs_g * 32 < K)[None, :], other=0.0)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
     acc = tl.zeros((BLOCK_M, BLOCK_N), dtype=tl.float32)
     for k0 in range(k_begin, k_end, BLOCK_K):
-        x = tl.load(x_ptr + offs_m[:, None] * stride_xm + (k0 + offs_kk)[None, :], mask=m_mask[:, None] & (k0 + offs_kk < K)[None, :], other=0.0)
+        x = tl.load(x_ptr + x_rows * stride_xm + (k0 + offs_kk)[None, :], mask=m_mask[:, None] & (k0 + offs_kk < K)[None, :], other=0.0)
         if x.dtype == tl.bfloat16:
             # q * s rounded once either way; the bf16 product skips the fp32 round trip
             ws = tl.reshape(tl.reshape(w.to(tl.bfloat16), (BLOCK_N, KB32, 32)) * sc[:, :, None], (BLOCK_N, BLOCK_K))
@@ -130,10 +133,10 @@ def _int8_gemm_kernel(
         acc = tl.dot(x, tl.trans(ws), acc)
         nk = k0 + BLOCK_K
         more = nk < k_end
-        w = tl.load(w_ptr + offs_n[:, None] * stride_wn + (nk + offs_kk)[None, :], mask=n_mask[:, None] & ((nk + offs_kk < K) & more)[None, :], other=0)
-        sc = tl.load(s_ptr + offs_n[:, None] * stride_sn + (nk // 32 + offs_g)[None, :], mask=n_mask[:, None] & ((nk + offs_g * 32 < K) & more)[None, :], other=0.0)
+        w = tl.load(w_ptr + w_rows * stride_wn + (nk + offs_kk)[None, :], mask=n_mask[:, None] & ((nk + offs_kk < K) & more)[None, :], other=0)
+        sc = tl.load(s_ptr + w_rows * stride_sn + (nk // 32 + offs_g)[None, :], mask=n_mask[:, None] & ((nk + offs_g * 32 < K) & more)[None, :], other=0.0)
     out_mask = m_mask[:, None] & n_mask[None, :]
-    y_ptrs = y_ptr + offs_m[:, None] * stride_ym + offs_n[None, :]
+    y_ptrs = y_ptr + x_rows * stride_ym + offs_n[None, :]
     if SPLIT_K == 1:
         tl.store(y_ptrs, acc.to(y_ptr.dtype.element_ty), mask=out_mask)
     else:
