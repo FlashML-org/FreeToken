@@ -165,7 +165,8 @@ def _hipcc():
         (str(p) for p in (home / "bin" / "hipcc" for home in _rocm_homes()) if p.exists()), "hipcc"
     )
     version = subprocess.run([hipcc, "--version"], capture_output=True, text=True, check=True).stdout
-    flags = ["--genco", "--no-gpu-bundle-output", f"--offload-arch={_rocm_arch_list()[0]}", "-O3", "-std=c++20"]
+    # device.cuh needs this macro to include the HIP runtime; hipcc may not predefine it.
+    flags = ["--genco", "--no-gpu-bundle-output", f"--offload-arch={_rocm_arch_list()[0]}", "-O3", "-std=c++20", "-D__HIP_PLATFORM_AMD__=1"]
     return ["hipcc", version, *flags], _per_instance(hipcc, [*flags, f"-I{INCLUDE_PATH}"], ".hip")
 
 
