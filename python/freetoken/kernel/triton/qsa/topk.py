@@ -110,7 +110,6 @@ def _tile_ranks(key, prefix, ties, above_base, equal_base):
     return rank, take, above_base + (total & 0xFFFF), equal_base + (total >> 16)
 
 
-
 @triton.jit
 def emit_tokens(out_row, rank, take, block, seq_len, TOP_K: tl.constexpr, RATIO: tl.constexpr):
     """Write each winner's tokens at its rank; tokens at or past ``seq_len`` read -1."""

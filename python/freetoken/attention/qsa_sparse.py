@@ -155,7 +155,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         self._block_topk_kernel = _resolve_block_topk()
         # decode staging (static buffers under CUDA graphs; eager decode snapshots per step)
         self._graph: dict[str, torch.Tensor] = {}
-        self._eager_select_scratch: torch.Tensor | None = None
+        self.eager_select_scratch: torch.Tensor | None = None
         self.capture_bs: List[int] = []
         self._capture_rows_per_req = 1
 
@@ -456,7 +456,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
                     self.ratio,
                     self.token_topk,
                     indices[chunk],
-                    self._select_scratch(end - start, columns, rows_per_chunk),
+                    self.select_scratch_rows(end - start, columns, rows_per_chunk),
                 )
             else:
                 blocks = self._scratch("blocks", end - start, self.block_topk, dtype=torch.int32)
@@ -493,7 +493,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         if width < self.block_topk:
             blocks[:, width:] = -1
 
-    def _select_scratch_width(self, columns: int) -> int:
+    def select_scratch_width(self, columns: int) -> int:
         """int32 columns per row the Triton selection wants as scratch, 0 when it wants none."""
         if self._block_topk_kernel is None:
             return 0
@@ -501,19 +501,19 @@ class QSASparseAttnBackend(BaseAttnBackend):
 
         return qsa_select_scratch_width(columns, self.block_topk)
 
-    def _select_scratch(self, rows: int, columns: int, max_rows: int | None = None) -> torch.Tensor | None:
+    def select_scratch_rows(self, rows: int, columns: int, max_rows: int | None = None) -> torch.Tensor | None:
         """The selection's split scratch: the static decode buffer when it fits, else a kept buffer of ``max_rows`` rows.
 
         Both are zeroed once; the kernel leaves its counters at zero after every launch.
         """
-        width = self._select_scratch_width(columns)
+        width = self.select_scratch_width(columns)
         if not width:
             return None
-        for buffer in (self._graph.get("select_scratch"), self._eager_select_scratch):
+        for buffer in (self._graph.get("select_scratch"), self.eager_select_scratch):
             if buffer is not None and rows <= buffer.shape[0] and buffer.shape[1] == width:
                 return buffer[:rows]
-        self._eager_select_scratch = torch.zeros((max(rows, max_rows or 0), width), dtype=torch.int32, device=self.device)
-        return self._eager_select_scratch[:rows]
+        self.eager_select_scratch = torch.zeros((max(rows, max_rows or 0), width), dtype=torch.int32, device=self.device)
+        return self.eager_select_scratch[:rows]
 
     # ----- scratch ------------------------------------------------------------------------
     def _scratch(self, name: str, rows: int, *shape: int, dtype: torch.dtype) -> torch.Tensor:
@@ -534,7 +534,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         pages = -(-width // self.page_size)
         columns = pages * self.cmp_page_size
         chunk = max(1, min(rows, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1)))
-        select_scratch = self._select_scratch_width(columns)
+        select_scratch = self.select_scratch_width(columns)
 
         def empty(*shape: int, dtype: torch.dtype) -> torch.Tensor:
             return torch.empty(shape, dtype=dtype, device=self.device)

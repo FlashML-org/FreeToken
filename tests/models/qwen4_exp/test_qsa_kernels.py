@@ -1,6 +1,6 @@
 """The modified and original QSA Triton kernels against pure-torch references.
 
-Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the compression kernel (re-addressed pending ring, its own torch check), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against the torch fallback path and the vLLM reference semantics). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
+Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the compression kernel (re-addressed pending ring, its own torch check), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against a torch reference with the fallback path's tie rule). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
 ``_qsa_mqa_paged_reference`` / ``_qsa_relative_topk_reference`` / ``_expand_qsa_indices_reference``
 are transcribed from ``vllm/tests/test_qsa_reference.py`` (Apache-2.0).
 """
@@ -158,7 +158,6 @@ def _paged_case(length: int, bs: int, rows_per_req: int, seed: int, index_heads:
     )
 
 
-
 def assert_near_tie_selection(blocks, expected_blocks, reference_logits, tolerance):
     """Check a selection made from inexact scores: it may differ from the exact top-k only by swaps of near-tied blocks."""
     live = blocks >= 0
@@ -238,7 +237,7 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
         else:
             assert_near_tie_selection(blocks, expected_blocks, reference_logits, tolerance)
     else:
-        selected = _run_select(logits, case.block_table, case.token_to_req, case.query_positions, case.seq_lens, case.total_pages)
+        selected = run_select(logits, case.block_table, case.token_to_req, case.query_positions, case.seq_lens, case.total_pages)
         expected_tokens = _expand_qsa_indices_reference(expected_blocks, case.query_positions, row_seq_lens, RATIO, BUDGET)
         if exact:
             torch.testing.assert_close(selected.sort(-1).values, expected_tokens.sort(-1).values)
@@ -403,8 +402,8 @@ TOPK = BUDGET // RATIO
 SELECT_WIDTH = BUDGET + RATIO - 1
 
 
-def _fallback_selection(logits, block_table, token_to_req, positions, seq_lens, num_pages):
-    """The torch fallback path (``_top_blocks`` + the expand kernel) with the documented tie rule: highest score first, lowest block among equal scores.
+def fallback_selection(logits, block_table, token_to_req, positions, seq_lens, num_pages):
+    """Torch reference of the selection with the fallback path's tie rule: highest score first, lowest block among equal scores.
 
     A row with at most TOPK visible blocks keeps every block on a valid page, whatever its logits hold.
     """
@@ -429,7 +428,7 @@ def _fallback_selection(logits, block_table, token_to_req, positions, seq_lens, 
     return out
 
 
-def _run_select(logits, block_table, token_to_req, positions, seq_lens, num_pages):
+def run_select(logits, block_table, token_to_req, positions, seq_lens, num_pages):
     from freetoken.kernel.triton.qsa import qsa_select, qsa_select_scratch_width
 
     rows, columns = logits.shape
@@ -442,7 +441,7 @@ def _run_select(logits, block_table, token_to_req, positions, seq_lens, num_page
     return out
 
 
-def _synthetic_select_case(lengths, rows_per_req, columns, mode, seed):
+def synthetic_select_case(lengths, rows_per_req, columns, mode, seed):
     """Random block scores over ``columns``; rows at most TOPK blocks wide hold NaN, since nothing may read them."""
     device = torch.device("cuda")
     generator = torch.Generator(device=device).manual_seed(seed)
@@ -491,17 +490,17 @@ SELECT_LENGTHS = {
 @pytest.mark.parametrize("mode", ["random", "ties", "dead"])
 def test_select_matches_the_fallback_path(lengths, rows_per_req: int, mode: str):
     columns = 65552 if max(lengths) > 32768 else 8192 + 16
-    case = _synthetic_select_case(lengths, rows_per_req, columns, mode, seed=sum(lengths) + rows_per_req + len(mode))
-    assert torch.equal(_run_select(*case), _fallback_selection(*case))
+    case = synthetic_select_case(lengths, rows_per_req, columns, mode, seed=sum(lengths) + rows_per_req + len(mode))
+    assert torch.equal(run_select(*case), fallback_selection(*case))
 
 
 @requires_cuda
-@pytest.mark.parametrize("columns,lengths", [(65552, [200001, 70000]), (262160, [600001, 1000])], ids=["9-splits", "33-splits"])
+@pytest.mark.parametrize("columns,lengths", [(65552, [200001, 70000]), (262160, [600001, 300001, 1000])], ids=["9-splits", "33-splits"])
 @pytest.mark.parametrize("mode", ["random", "boundary", "ties"])
 def test_select_split_path_matches_the_fallback_path(columns: int, lengths, mode: str):
-    # 33 splits leave more candidates than the merge holds in registers, so it streams them
-    case = _synthetic_select_case(lengths, 1, columns, mode, seed=columns + len(mode))
-    assert torch.equal(_run_select(*case), _fallback_selection(*case))
+    # 33 splits leave more candidates than the merge holds in registers, so it streams them; the 300001-token row has 10 live chunks and merges in registers
+    case = synthetic_select_case(lengths, 1, columns, mode, seed=columns + len(mode))
+    assert torch.equal(run_select(*case), fallback_selection(*case))
 
 
 @requires_cuda
@@ -527,7 +526,7 @@ def test_scored_selection_matches_the_fallback_path(index_fp8: bool, rows_per_re
     qsa_mqa_paged(*args, scored, visible, rows_per_request=rows_per_req, min_scored=TOPK)
     qsa_mqa_paged(*args, full, visible, rows_per_request=rows_per_req)
     table_args = (case.block_table, case.token_to_req, positions, seq_lens, case.total_pages)
-    assert torch.equal(_run_select(scored, *table_args), _fallback_selection(full, *table_args))
+    assert torch.equal(run_select(scored, *table_args), fallback_selection(full, *table_args))
 
 
 @requires_cuda
@@ -536,7 +535,7 @@ def test_select_replays_in_a_cuda_graph():
     from freetoken.kernel.triton.qsa import qsa_select, qsa_select_scratch_width
 
     lengths = [40000, 1000, 9000, 2048]
-    logits, block_table, token_to_req, positions, seq_lens, num_pages = _synthetic_select_case(lengths, 1, 65552, "random", seed=5)
+    logits, block_table, token_to_req, positions, seq_lens, num_pages = synthetic_select_case(lengths, 1, 65552, "random", seed=5)
     out = torch.empty(len(lengths), SELECT_WIDTH, dtype=torch.int32, device=logits.device)
     scratch = torch.zeros(len(lengths), qsa_select_scratch_width(65552, TOPK), dtype=torch.int32, device=logits.device)
     args = (logits, block_table, token_to_req, positions, seq_lens, num_pages)
@@ -559,7 +558,7 @@ def test_select_replays_in_a_cuda_graph():
         logits.normal_()
         out.fill_(-7)
         graph.replay()
-        assert torch.equal(out, _fallback_selection(*args))
+        assert torch.equal(out, fallback_selection(*args))
         assert not scratch[:, -1].any()
 
 
@@ -571,7 +570,7 @@ def test_select_split_cost_tracks_live_blocks():
 
     # enough rows that the live chunks fill the card, so their work outweighs the launch floor
     rows, columns = 8, 262160
-    logits, block_table, token_to_req, positions, seq_lens, num_pages = _synthetic_select_case([columns * RATIO] * rows, 1, columns, "random", seed=3)
+    logits, block_table, token_to_req, positions, seq_lens, num_pages = synthetic_select_case([columns * RATIO] * rows, 1, columns, "random", seed=3)
     out = torch.empty(rows, SELECT_WIDTH, dtype=torch.int32, device=logits.device)
     scratch = torch.zeros(rows, qsa_select_scratch_width(columns, TOPK), dtype=torch.int32, device=logits.device)
 
@@ -627,7 +626,7 @@ def test_capture_graph_provisions_the_select_scratch():
     backend.init_capture_graph(table_width, [2])
     static = backend._graph["select_scratch"]
     assert static.shape[1] == width and not static.any()
-    assert backend._select_scratch(2, columns).data_ptr() == static.data_ptr()
+    assert backend.select_scratch_rows(2, columns).data_ptr() == static.data_ptr()
 
 
 @requires_cuda
