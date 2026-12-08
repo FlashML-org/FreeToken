@@ -39,7 +39,6 @@ def _qsa_plan_rows_kernel(
     cos_sin_ptr,
     stride_cos_sin,
     section_ptr,
-    rope_rows_ptr,
     q_rope_ptr,
     cmp_scratch_base,
     RATIO: tl.constexpr,
@@ -72,7 +71,6 @@ def _qsa_plan_rows_kernel(
         tl.store(slot_pos_ptr + loc * 3, p0)
         tl.store(slot_pos_ptr + loc * 3 + 1, p1)
         tl.store(slot_pos_ptr + loc * 3 + 2, p2)
-        tl.store(rope_rows_ptr + t, t.to(tl.int32))
         q_rope_row = q_rope_ptr + t * (2 * HALF)
         _gather_mrope_row(cos_sin_ptr, stride_cos_sin, section_ptr, p0, p1, p2, q_rope_row, HALF, BLOCK_HALF)
     if USE_PDL:
@@ -120,8 +118,8 @@ def qsa_plan_index_writes(
     slot_positions: torch.Tensor | None = None,
     cos_sin: torch.Tensor | None = None,
     section_table: torch.Tensor | None = None,
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor | None]:
-    """Return ``(cmp_rows, ring_rows, rope_rows, q_rope, k_rope)`` for ``n`` tokens; the last three are None without mrope.
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor | None]:
+    """Return ``(cmp_rows, ring_rows, q_rope, k_rope)`` for ``n`` tokens; the last two are None without mrope.
 
     With mrope, ``rope_positions`` ``[3, n]`` (or ``[n]``) is also written into ``slot_positions[out_loc]``, and ``k_rope`` ropes each token at its group's first slot.
     """
@@ -137,19 +135,18 @@ def qsa_plan_index_writes(
         if rope_positions.dim() == 1:
             rope_positions = rope_positions.unsqueeze(0).expand(3, -1)
         half = cos_sin.shape[1] // 2
-        rope_rows = torch.empty(n, dtype=torch.int32, device=dev)
         q_rope = torch.empty(n, 2 * half, dtype=cos_sin.dtype, device=dev)
         k_rope = torch.empty(n, 2 * half, dtype=cos_sin.dtype, device=dev)
         rope_strides = (rope_positions.stride(0), rope_positions.stride(1))
         cos_sin_stride = cos_sin.stride(0)
     else:
         half = 1
-        rope_rows = q_rope = k_rope = None
+        q_rope = k_rope = None
         rope_positions = slot_positions = cos_sin = section_table = cmp_rows
         rope_strides = (0, 0)
         cos_sin_stride = 0
     if n == 0:
-        return cmp_rows, ring_rows, rope_rows, q_rope, k_rope
+        return cmp_rows, ring_rows, q_rope, k_rope
     block_half = triton.next_power_of_2(half)
     pdl = pdl_enabled()
     launch = {"launch_pdl": True} if pdl else {}
@@ -157,7 +154,7 @@ def qsa_plan_index_writes(
         out_loc, positions, token_to_req, ring_slots, cu_seqlens, cmp_rows, ring_rows,
         rope_positions, rope_strides[0], rope_strides[1], slot_positions,
         cos_sin, cos_sin_stride, section_table,
-        rope_rows if has_mrope else cmp_rows, q_rope if has_mrope else cmp_rows,
+        q_rope if has_mrope else cmp_rows,
         cmp_scratch_base,
         RATIO=ratio, RING=ring_capacity, HAS_MROPE=has_mrope, HALF=half, BLOCK_HALF=block_half, USE_PDL=pdl,
         num_warps=1, **launch,
@@ -168,7 +165,7 @@ def qsa_plan_index_writes(
             RATIO=ratio, HALF=half, BLOCK_HALF=block_half, USE_PDL=pdl,
             num_warps=1, **launch,
         )
-    return cmp_rows, ring_rows, rope_rows, q_rope, k_rope
+    return cmp_rows, ring_rows, q_rope, k_rope
 
 
 __all__ = ["qsa_plan_index_writes"]
