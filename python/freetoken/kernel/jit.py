@@ -161,9 +161,10 @@ def _nvcc():
 @functools.cache
 def _hipcc():
     """(cache target, compile function) for the current ROCm device with hipcc."""
-    hipcc = shutil.which("hipcc") or next(
-        (str(p) for p in (home / "bin" / "hipcc" for home in _rocm_homes()) if p.exists()), "hipcc"
-    )
+    # ROCm home before PATH, like the host build: a pip ROCm SDK's hipcc on PATH may miss the device libraries
+    hipcc = next(
+        (str(p) for p in (home / "bin" / "hipcc" for home in _rocm_homes()) if p.exists()), None
+    ) or shutil.which("hipcc") or "hipcc"
     version = subprocess.run([hipcc, "--version"], capture_output=True, text=True, check=True).stdout
     # device.cuh needs this macro to include the HIP runtime; hipcc may not predefine it.
     flags = ["--genco", "--no-gpu-bundle-output", f"--offload-arch={_rocm_arch_list()[0]}", "-O3", "-std=c++20", "-D__HIP_PLATFORM_AMD__=1"]
