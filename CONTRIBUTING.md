@@ -46,7 +46,7 @@ git clone https://github.com/FlashML-org/FreeToken.git && cd FreeToken
 uv pip install -e ".[accel]"
 ```
 
-See [docs/install.md](docs/install.md) for requirements. The CUDA kernels under `python/freetoken/kernel/csrc/jit/` compile on first use with NVRTC and need no CUDA toolkit; building from source, and the ggml kernels and PyNCCL, need a CUDA 13 toolkit with `nvcc` on `PATH`.
+See [docs/install.md](docs/install.md) for requirements. The CUDA kernels under `python/freetoken/kernel/csrc/jit/` compile on first use with NVRTC and need no CUDA toolkit; building from source, and the ggml kernels, need a CUDA 13 toolkit with `nvcc` on `PATH`.
 
 The ggml kernels are copied from llama.cpp and edited in place. See [docs/ggml-kernels.md](docs/ggml-kernels.md) before changing them.
 

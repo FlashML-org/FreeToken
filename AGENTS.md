@@ -48,7 +48,7 @@ uv pip install -e ".[accel]"
 uv run pytest tests/ -m "not slow"
 ```
 
-CUDA kernels under `python/freetoken/kernel/csrc/jit/` compile on first use with NVRTC (`kernel/jit.py`; `FREETOKEN_JIT_COMPILER=nvcc` uses the CUDA toolkit's nvcc instead); each has a device-only `.cu` and a host `.cpp` built into `freetoken.kernel._host`. The ggml kernels build with `nvcc` unless the prebuilt `freetoken-kernel-cache` wheel is installed; PyNCCL always does. The C++ extensions under `python/freetoken/kernel/csrc/` are built by `setup.py`; after changing them run `python setup.py build_ext --inplace`.
+CUDA kernels under `python/freetoken/kernel/csrc/jit/` compile on first use with NVRTC (`kernel/jit.py`; `FREETOKEN_JIT_COMPILER=nvcc` uses the CUDA toolkit's nvcc instead); each has a device-only `.cu` and a host `.cpp` built into `freetoken.kernel._host`. The ggml kernels build with `nvcc` unless the prebuilt `freetoken-kernel-cache` wheel is installed. The C++ extensions under `python/freetoken/kernel/csrc/` are built by `setup.py`; after changing them run `python setup.py build_ext --inplace`.
 
 The ggml kernels under `python/freetoken/kernel/csrc/ggml/` are copied from llama.cpp and edited in place. See `docs/ggml-kernels.md` before changing or updating them.
 

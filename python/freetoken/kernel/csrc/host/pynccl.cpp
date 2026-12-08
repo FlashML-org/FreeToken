@@ -1,7 +1,13 @@
-#include <freetoken/nccl227.h>
-#include <freetoken/tensor.h>
 #include <freetoken/launch.h>
+#include <freetoken/tensor.h>
 #include <freetoken/utils.h>
+
+// NCCL is Linux-only and ROCm needs RCCL; elsewhere _host has no PyNCCL
+#if defined(__linux__) && !FREETOKEN_USE_ROCM
+
+#include <freetoken/nccl227.h>
+
+#include <dlfcn.h>
 
 #include <dlpack/dlpack.h>
 #include <tvm/ffi/container/array.h>
@@ -14,15 +20,54 @@
 #include <memory>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <unordered_map>
 
 namespace {
+
+// libnccl is opened on first use, so _host loads on machines without it; torch has loaded it already, so this finds the same copy
+struct NCCL {
+  decltype(&::ncclGetErrorString) GetErrorString;
+  decltype(&::ncclGetUniqueId) GetUniqueId;
+  decltype(&::ncclCommInitRank) CommInitRank;
+  decltype(&::ncclCommDestroy) CommDestroy;
+  decltype(&::ncclMemAlloc) MemAlloc;
+  decltype(&::ncclMemFree) MemFree;
+  decltype(&::ncclCommWindowRegister) CommWindowRegister;
+  decltype(&::ncclCommWindowDeregister) CommWindowDeregister;
+  decltype(&::ncclAllReduce) AllReduce;
+  decltype(&::ncclAllGather) AllGather;
+};
+
+auto nccl() -> const NCCL & {
+  static const auto table = [] {
+    void *lib = ::dlopen("libnccl.so.2", RTLD_NOW | RTLD_LOCAL);
+    host::RuntimeCheck(lib != nullptr, "PyNCCL failed to load libnccl.so.2: ", ::dlerror());
+    auto bind = [lib](auto &fn, const char *name) {
+      fn = reinterpret_cast<std::remove_reference_t<decltype(fn)>>(::dlsym(lib, name));
+      host::RuntimeCheck(fn != nullptr, "libnccl.so.2 has no ", name, "; PyNCCL needs NCCL 2.27 or newer");
+    };
+    auto t = NCCL{};
+    bind(t.GetErrorString, "ncclGetErrorString");
+    bind(t.GetUniqueId, "ncclGetUniqueId");
+    bind(t.CommInitRank, "ncclCommInitRank");
+    bind(t.CommDestroy, "ncclCommDestroy");
+    bind(t.MemAlloc, "ncclMemAlloc");
+    bind(t.MemFree, "ncclMemFree");
+    bind(t.CommWindowRegister, "ncclCommWindowRegister");
+    bind(t.CommWindowDeregister, "ncclCommWindowDeregister");
+    bind(t.AllReduce, "ncclAllReduce");
+    bind(t.AllGather, "ncclAllGather");
+    return t;
+  }();
+  return table;
+}
 
 using NCCLIDList = tvm::ffi::Array<char>;
 
 auto NCCL_CHECK(::ncclResult_t result) -> void {
   if (result != ::ncclSuccess) {
-    host::RuntimeCheck(false, ::ncclGetErrorString(result));
+    host::RuntimeCheck(false, nccl().GetErrorString(result));
   }
 }
 
@@ -36,7 +81,7 @@ auto get_uid(const NCCLIDList &wrapper) -> ncclUniqueId {
 
 auto create_uid() -> NCCLIDList {
   ncclUniqueId id;
-  NCCL_CHECK(::ncclGetUniqueId(&id));
+  NCCL_CHECK(nccl().GetUniqueId(&id));
   return NCCLIDList(id.internal, id.internal + NCCL_UNIQUE_ID_BYTES);
 }
 
@@ -65,9 +110,6 @@ const auto kNCCLDtypeMap =
 using std::shared_ptr;
 
 template <typename T> using shared_obj = shared_ptr<std::remove_pointer_t<T>>;
-template <auto Fn>
-inline constexpr auto template_fn =
-    [](auto &&...args) { return Fn(std::forward<decltype(args)>(args)...); };
 
 struct NCCLWrapper : public tvm::ffi::Object {
 public:
@@ -75,18 +117,18 @@ public:
       : m_rank(rank), m_world_size(world_size), m_max_bytes(max_bytes) {
     ncclUniqueId id = get_uid(uid);
     ncclComm_t comm;
-    NCCL_CHECK(::ncclCommInitRank(&comm, m_world_size, id, m_rank));
-    m_comm = {comm, template_fn<::ncclCommDestroy>};
+    NCCL_CHECK(nccl().CommInitRank(&comm, m_world_size, id, m_rank));
+    m_comm = {comm, [](ncclComm_t c) { nccl().CommDestroy(c); }};
 
     void *buf;
-    NCCL_CHECK(::ncclMemAlloc(&buf, max_bytes));
-    m_sym_mem = {buf, template_fn<::ncclMemFree>};
+    NCCL_CHECK(nccl().MemAlloc(&buf, max_bytes));
+    m_sym_mem = {buf, [](void *p) { nccl().MemFree(p); }};
 
     ncclWindow_t win;
-    NCCL_CHECK(::ncclCommWindowRegister(comm, buf, max_bytes, &win,
+    NCCL_CHECK(nccl().CommWindowRegister(comm, buf, max_bytes, &win,
                                         NCCL_WIN_COLL_SYMMETRIC));
     m_win = {win, [comm = m_comm](ncclWindow_t w) {
-               return NCCL_CHECK(::ncclCommWindowDeregister(comm.get(), w));
+               return NCCL_CHECK(nccl().CommWindowDeregister(comm.get(), w));
              }};
   }
 
@@ -109,7 +151,7 @@ public:
         CUDA_CHECK(::cudaMemcpyAsync(buf_ptr, data_ptr, size_bytes,
                                      ::cudaMemcpyDeviceToDevice, stream));
       }
-      NCCL_CHECK(::ncclAllReduce(
+      NCCL_CHECK(nccl().AllReduce(
           /*sendbuff=*/buf_ptr,
           /*recvbuff=*/buf_ptr,
           /*count=*/size_dim,
@@ -122,7 +164,7 @@ public:
                                      ::cudaMemcpyDeviceToDevice, stream));
       }
     } else {
-      NCCL_CHECK(::ncclAllReduce(
+      NCCL_CHECK(nccl().AllReduce(
           /*sendbuff=*/data_ptr,
           /*recvbuff=*/data_ptr,
           /*count=*/size_dim,
@@ -151,7 +193,7 @@ public:
     const auto stream = LaunchKernel::resolve_device(src.device());
     // do not use internal buffer for all_gather, directly gather to output
     // tensor
-    NCCL_CHECK(::ncclAllGather(
+    NCCL_CHECK(nccl().AllGather(
         /*sendbuff=*/src_ptr,
         /*recvbuff=*/dst_ptr,
         /*sendcount=*/size_dim,
@@ -183,6 +225,11 @@ TVM_FFI_STATIC_INIT_BLOCK() {
       .def("get_buffer", &NCCLWrapper::get_buffer);
 }
 
+auto load_nccl() -> void { nccl(); }
+
 TVM_FFI_DLL_EXPORT_TYPED_FUNC(create_nccl_uid, &create_uid);
+TVM_FFI_DLL_EXPORT_TYPED_FUNC(load_nccl, &load_nccl);
 
 } // namespace
+
+#endif

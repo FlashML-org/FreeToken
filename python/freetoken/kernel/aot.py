@@ -13,7 +13,6 @@ from .utils import (
     DISABLE_JIT_ENV,
     DISABLE_KERNEL_CACHE_ENV,
     _make_name,
-    load_aot,
 )
 
 BuildFn = Callable[[pathlib.Path], object]
@@ -23,13 +22,6 @@ BuildFn = Callable[[pathlib.Path], object]
 class KernelSpec:
     name: str
     build: BuildFn
-
-
-def _radix_spec() -> KernelSpec:
-    def build(build_directory: pathlib.Path) -> object:
-        return load_aot("radix", cpp_files=["radix.cpp"], build_directory=str(build_directory))
-
-    return KernelSpec(name=_make_name("radix"), build=build)
 
 
 def _ggml_spec() -> KernelSpec:
@@ -43,7 +35,6 @@ def _ggml_spec() -> KernelSpec:
 
 def default_kernel_specs() -> tuple[KernelSpec, ...]:
     specs: list[KernelSpec] = []
-    specs.append(_radix_spec())
     specs.append(_ggml_spec())
 
     names = [spec.name for spec in specs]
