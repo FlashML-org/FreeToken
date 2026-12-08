@@ -144,6 +144,9 @@ class QSASparseAttnBackend(BaseAttnBackend):
         group = self._qsa_group(config)
         self._idx_slot = {lid: i for i, lid in enumerate(group.layer_ids)}
         self.rotary_config = group.rotary_config
+        assert (group.rotary_config.scaling or {}).get("rope_type") != "proportional", (
+            "qsa_prepare ropes the attention q/k with the indexer's rope table, which is not the attention's under proportional rope"
+        )
         self._index_cos_sin: torch.Tensor | None = None
         self._section_table: torch.Tensor | None = None
         if group.rotary_config.mrope_section is not None:
@@ -286,7 +289,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
     ) -> torch.Tensor:
         raise NotImplementedError(
             "qsa_sparse serves QSA layers only (Qwen3.8-Flash-Next has no dense attention "
-            "layer); the QSA layer calls qsa_select and qsa_attend"
+            "layer); the QSA layer calls qsa_plan, qsa_prepare, qsa_select and qsa_attend"
         )
 
     # ----- QSA layers ---------------------------------------------------------------------

@@ -270,8 +270,10 @@ PREPARE_CASES = {
     "decode-bs1": ([1], [1027], 4),
     "decode-bs4": ([1] * 4, [100, 203, 0, 4095], 4),
     "verify": ([4] * 4, [301, 64, 1022, 9], 8),
-    # starts inside a group, so its first group mixes ring and raw rows while the ring tail is rewritten
+    # starts inside a group, so its first group mixes ring and raw rows; 37 rows take the qsa_store_rows ring store after the kernel
     "prefill": ([37, 1], [6, 77], 4),
+    # the most rows per request the kernel's own ring store takes: groups straddle the ring while it is written
+    "prefill-ring": ([5, 5, 1], [6, 13, 77], 8),
 }
 
 
@@ -302,7 +304,7 @@ def assert_within_one_step(got, want):
 @pytest.mark.parametrize("case", list(PREPARE_CASES))
 @pytest.mark.parametrize("mrope", [False, True], ids=["rope", "mrope"])
 @pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-index", "fp8-index"])
-@pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "nvfp4"])
+@pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "int8_per_token_head", "nvfp4"])
 def test_prepare_matches_the_unfused_path(case, mrope, index_fp8, kv_format):
     """The fused prepare against a torch transcription of the unfused ops it replaced: copies, two norms, rope, store_kv, compress, index norm+rope, ring store."""
     from freetoken.kernel.triton.kv_rows import store_kv_rows

@@ -49,7 +49,7 @@ def add_conv_lag(acc, x_ptr, stride_x, w_ptr, dyn_rows, offs_t, local, mask_t, o
 
 @triton.jit
 def encode_kv_tile_rows(x, FMT: tl.constexpr):
-    """``kv_rows._encode_row`` for each row of a ``[rows, D]`` fp32 tile."""
+    """``kv_rows.encode_row`` for each row of a ``[rows, D]`` fp32 tile."""
     amax = tl.maximum(tl.max(tl.abs(x), axis=1), 1e-10)
     if FMT == "fp8_per_token_head":
         scale = amax / 448.0

@@ -161,7 +161,8 @@ def kv_scale_args(
 
 
 @triton.jit
-def _encode_row(x, FMT: tl.constexpr):
+def encode_row(x, FMT: tl.constexpr):
+    """One fp32 row -> per-row scaled fp8 / int8 codes and the row scale."""
     amax = tl.maximum(tl.max(tl.abs(x), axis=0), 1e-10)
     if FMT == "fp8_per_token_head":
         scale = amax / 448.0
@@ -206,8 +207,8 @@ def _kv_store_kernel(
 
     k_row = tl.load(k_src + token * stride_kt + row, mask=mask, other=0.0).to(tl.float32)
     v_row = tl.load(v_src + token * stride_vt + row, mask=mask, other=0.0).to(tl.float32)
-    k_codes, k_scale = _encode_row(k_row, FMT)
-    v_codes, v_scale = _encode_row(v_row, FMT)
+    k_codes, k_scale = encode_row(k_row, FMT)
+    v_codes, v_scale = encode_row(v_row, FMT)
 
     tl.store(k_dst + slot * stride_kd + row, k_codes, mask=mask)
     tl.store(v_dst + slot * stride_vd + row, v_codes, mask=mask)
@@ -216,15 +217,22 @@ def _kv_store_kernel(
 
 
 @triton.jit
+def store_fp4_pairs(xe, xo, dst, scale_dst):
+    """Store the even / odd channels ``[groups, 8]`` of 16-channel groups as nvfp4: e4m3 scale codes ``[groups]`` at ``scale_dst``, e2m1 pairs (even channel in the low nibble) at ``dst``."""
+    NG: tl.constexpr = xe.shape[0]
+    amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
+    s = fp4_e4m3_scale(amax)
+    tl.store(scale_dst + tl.arange(0, NG), e4m3_codes(s))
+    tl.store(dst + tl.arange(0, NG * 8), tl.reshape(fp4_pack_pairs(xe, xo, s), [NG * 8]))
+
+
+@triton.jit
 def _store_fp4_row(src, dst, scale_dst, D: tl.constexpr):
     NG: tl.constexpr = D // 16
     offs_h = tl.arange(0, D // 2)
     xe = tl.reshape(tl.load(src + 2 * offs_h).to(tl.float32), [NG, 8])
     xo = tl.reshape(tl.load(src + 2 * offs_h + 1).to(tl.float32), [NG, 8])
-    amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
-    s = fp4_e4m3_scale(amax)
-    tl.store(scale_dst + tl.arange(0, NG), e4m3_codes(s))
-    tl.store(dst + offs_h, tl.reshape(fp4_pack_pairs(xe, xo, s), [D // 2]))
+    store_fp4_pairs(xe, xo, dst, scale_dst)
 
 
 @triton.jit
@@ -339,14 +347,14 @@ def _latent_store_kernel(
     offs_v = tl.arange(0, BLOCK_V)
     mask_v = offs_v < D_V
     latent = tl.load(c_src + token * stride_ct + offs_v * stride_cd, mask=mask_v, other=0.0).to(tl.float32)
-    codes, scale = _encode_row(latent, FMT)
+    codes, scale = encode_row(latent, FMT)
     tl.store(dst + slot * stride_d + offs_v, codes, mask=mask_v)
     tl.store(scale_dst + slot * stride_s, scale)
     if D_R > 0:
         offs_r = tl.arange(0, BLOCK_R)
         mask_r = offs_r < D_R
         rope = tl.load(r_src + token * stride_rt + offs_r * stride_rd, mask=mask_r, other=0.0).to(tl.float32)
-        codes, scale = _encode_row(rope, FMT)
+        codes, scale = encode_row(rope, FMT)
         tl.store(dst + slot * stride_d + D_V + offs_r, codes, mask=mask_r)
         tl.store(scale_dst + slot * stride_s + 1, scale)
 

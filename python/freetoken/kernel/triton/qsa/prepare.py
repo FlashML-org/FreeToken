@@ -10,22 +10,15 @@ compressed slab (scratch row when no group closes).
 
 from __future__ import annotations
 
-import functools
-
 import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.fp4_codec import e4m3_codes, fp4_e4m3_scale, fp4_pack_pairs
-from freetoken.kernel.triton.kv_rows import _encode_row
-from freetoken.utils.arch import is_sm90_supported
+from freetoken.kernel.triton.bf16_linear import pdl_enabled
+from freetoken.kernel.triton.fp4_codec import e4m3_codes
+from freetoken.kernel.triton.kv_rows import encode_row, store_fp4_pairs
 
 FUSED_KV_FORMATS = frozenset({"none", "fp8_per_token_head", "int8_per_token_head", "nvfp4"})
-
-
-@functools.cache
-def pdl_enabled() -> bool:
-    return is_sm90_supported()
 
 
 @triton.jit
@@ -54,7 +47,7 @@ def norm_rope(x, x_partner, weight, weight_partner, cos, sin, sign, in_rotary, e
     y = x * rrms * weight
     y_partner = x_partner * rrms * weight_partner
     if ROUND_NORM:
-        # QSAAttentionInputs rounds the normed q/k to the model dtype before the rope
+        # QSAAttentionInputs rounds the normed q/k to bf16 before the rope
         y = y.to(tl.bfloat16).to(tl.float32)
         y_partner = y_partner.to(tl.bfloat16).to(tl.float32)
     return tl.where(in_rotary, y * cos + sign * y_partner * sin, y)
@@ -65,10 +58,7 @@ def store_fp4_row(x, dst, scale_dst, D: tl.constexpr):
     """Store one fp32 ``[D]`` row as nvfp4: e2m1 pairs (even channel in the low nibble) and one e4m3 scale per 16 channels."""
     NG: tl.constexpr = D // 16
     xe, xo = tl.split(tl.reshape(x, [NG, 8, 2]))
-    amax = tl.maximum(tl.max(tl.abs(xe), axis=1), tl.max(tl.abs(xo), axis=1))
-    s = fp4_e4m3_scale(amax)
-    tl.store(scale_dst + tl.arange(0, NG), e4m3_codes(s))
-    tl.store(dst + tl.arange(0, D // 2), tl.reshape(fp4_pack_pairs(xe, xo, s), [D // 2]))
+    store_fp4_pairs(xe, xo, dst, scale_dst)
 
 
 @triton.jit
@@ -185,8 +175,8 @@ def qsa_prepare_kernel(
                     store_fp4_row(v.to(tl.float32), v_cache_ptr + row, v_scale_ptr + scale_row, D)
                 else:
                     dst = slot * stride_kv_slot + head * stride_kv_head + dims
-                    k_codes, k_scale = _encode_row(k.to(tl.float32), KV_FMT)
-                    v_codes, v_scale = _encode_row(v.to(tl.float32), KV_FMT)
+                    k_codes, k_scale = encode_row(k.to(tl.float32), KV_FMT)
+                    v_codes, v_scale = encode_row(v.to(tl.float32), KV_FMT)
                     tl.store(k_cache_ptr + dst, k_codes)
                     tl.store(v_cache_ptr + dst, v_codes)
                     tl.store(k_scale_ptr + slot * stride_scale_slot + head * stride_scale_head, k_scale)
@@ -299,6 +289,7 @@ def qsa_prepare(
     head_dim = q_norm_weight.numel()
     index_heads, index_dim = q_index.shape[1:]
     rotary_dim = cos_sin.shape[1]
+    assert qkv.dtype == index_q.dtype == index_k.dtype == torch.bfloat16, "qsa_prepare rounds and stores in bf16"
     assert qkv.shape[1] == 2 * (num_q_heads + num_kv_heads) * head_dim and qkv.stride(1) == 1
     assert head_dim & (head_dim - 1) == 0 and index_dim & (index_dim - 1) == 0 and index_heads & (index_heads - 1) == 0
     assert rotary_dim % 2 == 0 and rotary_dim <= min(head_dim, index_dim) and cos_sin.stride(1) == 1

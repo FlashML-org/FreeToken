@@ -60,7 +60,7 @@ class QSAAttentionInputs:
 
         q_h = rope(rmsnorm(q_h) * (1 + q_norm_weight)),  k_h = rope(rmsnorm(k_h) * (1 + k_norm_weight))
 
-    with the norm rounded to the model dtype before the rope, rope over the first ``rotary_dim``
+    with the norm rounded to bf16 before the rope, rope over the first ``rotary_dim``
     dims at the attention positions (mrope on mrope models).
     """
 
