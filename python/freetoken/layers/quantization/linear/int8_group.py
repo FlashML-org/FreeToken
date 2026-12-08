@@ -16,15 +16,10 @@ class TritonInt8GroupLinearKernel(LinearKernel):
 
     name = "triton"
 
-    def finalize(self, layer: Any) -> None:
-        from freetoken.kernel.triton.int8_group_linear import gemm_counters
-
-        layer._gemm_counters = gemm_counters(layer.weight.shape[0], layer.weight.device)
-
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor:
         from freetoken.kernel.triton.int8_group_linear import int8_group_linear
 
-        return int8_group_linear(x, layer.weight, layer.weight_scale, layer._gemm_counters, layer.bias)
+        return int8_group_linear(x, layer.weight, layer.weight_scale, layer.bias)
 
 
 @register_method(QuantKind.INT8_GROUP, LayerKind.LINEAR)

@@ -149,18 +149,40 @@ def _int8_gemm_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def gemm_counters(N: int, device: torch.device) -> torch.Tensor:
-    """Per-layer arrival counters for split-K, one per smallest column tile (16); they start at zero and the kernel leaves them at zero."""
-    return torch.zeros(triton.cdiv(N, 16), dtype=torch.int32, device=device)
+# split-K arrival counters, one buffer per stream: launches on one stream run in order and each leaves them at zero, two streams can overlap
+_COUNTERS: dict[tuple[int, int], torch.Tensor] = {}
+# made inside a graph capture: their zero fill runs only on replay, so each use zeroes them until an eager call
+_ZERO_ON_USE: set[tuple[int, int]] = set()
 
 
-def _gemm(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, counters: torch.Tensor, out_dtype: torch.dtype, cfg) -> torch.Tensor:
+def _split_k_counters(device: torch.device) -> torch.Tensor:
+    key = (device.index, torch.cuda.current_stream(device).cuda_stream)
+    counters = _COUNTERS.get(key)
+    capturing = torch.cuda.is_current_stream_capturing()
+    if counters is None:
+        # K is split only while the column tiles are fewer than 1.5x the SMs (see _gemm_config)
+        sms = torch.cuda.get_device_properties(device).multi_processor_count
+        counters = _COUNTERS[key] = torch.zeros(2 * sms, dtype=torch.int32, device=device)
+        if capturing:
+            _ZERO_ON_USE.add(key)
+    elif key in _ZERO_ON_USE:
+        counters.zero_()
+        if not capturing:
+            _ZERO_ON_USE.discard(key)
+    return counters
+
+
+def _gemm(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype, cfg) -> torch.Tensor:
     """``cfg`` = (BLOCK_M, BLOCK_N, BLOCK_K, SPLIT_K, num_warps, num_stages)."""
     M, K = a.shape
     N = weight.shape[0]
     bm, bn, bk, split, warps, stages = cfg
     out = torch.empty((M, N), dtype=out_dtype, device=a.device)
     part = torch.empty((split, bm, N), dtype=torch.float32, device=a.device) if split > 1 else out
+    counters = out
+    if split > 1:
+        counters = _split_k_counters(a.device)
+        assert triton.cdiv(N, bn) <= counters.numel()
     _int8_gemm_kernel[(triton.cdiv(M, bm) * triton.cdiv(N, bn), split)](
         a, weight, scale, out, part, counters, M, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
         K=K, BLOCK_M=bm, BLOCK_N=bn, BLOCK_K=bk, GROUP_M=8, SPLIT_K=split,
@@ -193,9 +215,9 @@ def _gemm_config(M: int, N: int, K: int) -> tuple[int, int, int, int, int, int]:
 
 
 def int8_group_linear(
-    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, counters: torch.Tensor, bias: torch.Tensor | None = None,
+    x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """``y = x @ dequant(weight, scale)^T (+ bias)``; ``counters`` is the layer's ``gemm_counters``."""
+    """``y = x @ dequant(weight, scale)^T (+ bias)``."""
     *lead, K = x.shape
     N = weight.shape[0]
     M = x.numel() // K
@@ -209,7 +231,7 @@ def int8_group_linear(
     if M <= _ROWS_MAX_M and M * K <= _ROWS_MAX_MK:
         out = _gemv_rows(x2, weight, scale, x.dtype)
     else:
-        out = _gemm(x2, weight, scale, counters, x.dtype, _gemm_config(M, N, K))
+        out = _gemm(x2, weight, scale, x.dtype, _gemm_config(M, N, K))
     out = out.reshape(*lead, N)
     if bias is not None:
         out = out + bias.to(out.dtype)
