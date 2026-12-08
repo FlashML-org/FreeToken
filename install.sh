@@ -30,7 +30,7 @@
 #
 # NOTE: most CUDA kernels compile at runtime with NVRTC from pip packages. The
 # ggml kernels come from the kernel-cache wheel; a CUDA toolkit (nvcc) is still
-# needed for PyNCCL (--tp), a mismatched cache wheel, or development builds.
+# needed for a mismatched cache wheel or development builds.
 set -euo pipefail
 
 DEFAULT_WHEEL_URL=""   # filled in once GitHub Releases are live
@@ -195,8 +195,8 @@ if command -v nvcc >/dev/null 2>&1; then
   fi
 else
   warn "nvcc (CUDA toolkit) not found. Most kernels compile with NVRTC and the"
-  warn "kernel-cache wheel covers ggml, but --tp (PyNCCL) or a cache mismatch will"
-  warn "fail without nvcc on PATH / CUDA_HOME set."
+  warn "kernel-cache wheel covers ggml, but a cache mismatch will fail without"
+  warn "nvcc on PATH / CUDA_HOME set."
 fi
 
 # --- 3. Install the wheel into a managed venv ------------------------------

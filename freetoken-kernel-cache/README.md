@@ -1,7 +1,7 @@
 # freetoken-kernel-cache
 
 `freetoken-kernel-cache` is a companion wheel for `freetoken`. It ships prebuilt
-TVM FFI kernel shared libraries (ggml and radix) so runtime paths can load `.so` files
+TVM FFI kernel shared libraries (ggml) so runtime paths can load `.so` files
 directly instead of compiling on first use. The other CUDA kernels compile at runtime
 with NVRTC (`freetoken.kernel.jit`) and are not in this wheel.
 
@@ -29,13 +29,6 @@ FREETOKEN_BUILD_PYTHON=.venv/bin/python \
 scripts/build-release-wheels.sh
 ```
 
-To build only a subset of the cache for quick checks:
-
-```bash
-FREETOKEN_KERNEL_CACHE_SPECS=freetoken__radix \
-scripts/build-release-wheels.sh
-```
-
 ## Wheel Contents
 
 The cache wheel contains one directory per kernel:
@@ -43,8 +36,8 @@ The cache wheel contains one directory per kernel:
 ```text
 freetoken_kernel_cache/
   jit_cache/
-    freetoken__radix/
-      freetoken__radix.so
+    freetoken__ggml/
+      freetoken__ggml.so
 ```
 
 At runtime, `freetoken.kernel.utils.load_aot()` looks for
