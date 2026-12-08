@@ -6,6 +6,8 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.bf16_linear import pdl_enabled
+
 
 @triton.jit
 def _gather_mrope_row(
@@ -45,7 +47,10 @@ def _qsa_plan_rows_kernel(
     HAS_MROPE: tl.constexpr,
     HALF: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0)
     loc = tl.load(out_loc_ptr + t).to(tl.int64)
     pos = tl.load(positions_ptr + t).to(tl.int64)
@@ -70,6 +75,8 @@ def _qsa_plan_rows_kernel(
         tl.store(rope_rows_ptr + t, t.to(tl.int32))
         q_rope_row = q_rope_ptr + t * (2 * HALF)
         _gather_mrope_row(cos_sin_ptr, stride_cos_sin, section_ptr, p0, p1, p2, q_rope_row, HALF, BLOCK_HALF)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 @triton.jit
@@ -83,7 +90,10 @@ def _qsa_group_rope_kernel(
     RATIO: tl.constexpr,
     HALF: tl.constexpr,
     BLOCK_HALF: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ):
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     t = tl.program_id(0)
     loc = tl.load(out_loc_ptr + t).to(tl.int64)
     # groups are ratio-aligned within a page, so the group start is the slot rounded down
@@ -93,6 +103,8 @@ def _qsa_group_rope_kernel(
     p2 = tl.load(slot_pos_ptr + first * 3 + 2)
     k_rope_row = k_rope_ptr + t * (2 * HALF)
     _gather_mrope_row(cos_sin_ptr, stride_cos_sin, section_ptr, p0, p1, p2, k_rope_row, HALF, BLOCK_HALF)
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def qsa_plan_index_writes(
@@ -139,20 +151,22 @@ def qsa_plan_index_writes(
     if n == 0:
         return cmp_rows, ring_rows, rope_rows, q_rope, k_rope
     block_half = triton.next_power_of_2(half)
+    pdl = pdl_enabled()
+    launch = {"launch_pdl": True} if pdl else {}
     _qsa_plan_rows_kernel[(n,)](
         out_loc, positions, token_to_req, ring_slots, cu_seqlens, cmp_rows, ring_rows,
         rope_positions, rope_strides[0], rope_strides[1], slot_positions,
         cos_sin, cos_sin_stride, section_table,
         rope_rows if has_mrope else cmp_rows, q_rope if has_mrope else cmp_rows,
         cmp_scratch_base,
-        RATIO=ratio, RING=ring_capacity, HAS_MROPE=has_mrope, HALF=half, BLOCK_HALF=block_half,
-        num_warps=1,
+        RATIO=ratio, RING=ring_capacity, HAS_MROPE=has_mrope, HALF=half, BLOCK_HALF=block_half, USE_PDL=pdl,
+        num_warps=1, **launch,
     )
     if has_mrope:
         _qsa_group_rope_kernel[(n,)](
             out_loc, slot_positions, cos_sin, cos_sin_stride, section_table, k_rope,
-            RATIO=ratio, HALF=half, BLOCK_HALF=block_half,
-            num_warps=1,
+            RATIO=ratio, HALF=half, BLOCK_HALF=block_half, USE_PDL=pdl,
+            num_warps=1, **launch,
         )
     return cmp_rows, ring_rows, rope_rows, q_rope, k_rope
 
