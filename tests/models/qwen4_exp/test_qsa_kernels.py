@@ -7,10 +7,15 @@ are transcribed from ``vllm/tests/test_qsa_reference.py`` (Apache-2.0).
 
 from __future__ import annotations
 
+import functools
 import math
 
 import pytest
 import torch
+import triton
+import triton.language as tl
+
+from freetoken.kernel.triton.qsa.score import _e4m3_operand
 
 from .common import Fixture, requires_cuda, parsed_config
 
@@ -19,6 +24,32 @@ RATIO = 4
 BUDGET = 2048
 INDEX_DIM = 128
 CMP_PAGE = PAGE_SIZE // RATIO
+# Score error bounds, as fractions of sum_h |q_h| . |k| / sqrt(d); relu is 1-Lipschitz, so a dot error bound is a score error bound.
+# fp32 sums of <= 128 exact products in the kernel and in the reference, plus the head sum: 2 * (128 + 8) * 2^-24 < 2^-15.
+FP32_DOT_ERROR = 2.0**-15
+# The sm_89 e4m3 MMA aligns each 32-product k step and the running sum to the largest term and truncates to 13 fraction bits, so each of the 33 terms loses < 2^-13 of the largest.
+# These errors mostly cancel: on random K = 32..256 dots the total stayed below 1.4e-3 x sum |q_i k_i| (exponents spread over 2^-6..2^6; 3.5e-4 x for normal values), under 2^-9 = 16 x 2^-13.
+FP8_DOT_ERROR = 2.0**-9
+
+
+@triton.jit
+def e4m3_dot_kernel(a_ptr, b_ptr, out_ptr, M: tl.constexpr, N: tl.constexpr, K: tl.constexpr):
+    m, n, k = tl.arange(0, M), tl.arange(0, N), tl.arange(0, K)
+    a = _e4m3_operand(tl.load(a_ptr + m[:, None] * K + k[None, :]))
+    b = _e4m3_operand(tl.load(b_ptr + k[:, None] * N + n[None, :]))
+    tl.store(out_ptr + m[:, None] * N + n[None, :], tl.dot(a, b, out_dtype=tl.float32))
+
+
+@functools.cache
+def fp8_score_dot_is_exact() -> bool:
+    """Whether the score kernel's e4m3 dot, in its tile shape and warp count, sums to fp32 accuracy on this GPU."""
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    a = torch.randn(64, INDEX_DIM, device="cuda", generator=generator).to(torch.float8_e4m3fn)
+    b = torch.randn(INDEX_DIM, 16, device="cuda", generator=generator).to(torch.float8_e4m3fn)
+    out = torch.empty(64, 16, device="cuda")
+    e4m3_dot_kernel[(1,)](a.view(torch.uint8), b.view(torch.uint8), out, 64, 16, INDEX_DIM, num_warps=2)
+    exact = a.double() @ b.double()
+    return bool(((out.double() - exact).abs() <= FP32_DOT_ERROR * (a.double().abs() @ b.double().abs())).all())
 
 
 # --------------------------------------------------------------------------------------
@@ -180,8 +211,28 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
     expected_blocks = _qsa_relative_topk_reference(
         reference_logits, torch.zeros_like(visible), visible, BUDGET // RATIO
     )
-    # Ties between equal scores may land on either index; the SET is what selection means.
-    torch.testing.assert_close(blocks.sort(-1).values, expected_blocks.sort(-1).values)
+    exact = not index_fp8 or fp8_score_dot_is_exact()
+    tolerance = (FP32_DOT_ERROR if exact else FP8_DOT_ERROR) * _qsa_mqa_paged_reference(
+        q_ref.abs(), cache_ref.abs(), case.block_table, case.token_to_req, visible
+    ).clamp_min(0)
+    assert ((logits - reference_logits).abs() <= tolerance)[written].all()
+    if exact:
+        # Ties between equal scores may land on either index; the SET is what selection means.
+        torch.testing.assert_close(blocks.sort(-1).values, expected_blocks.sort(-1).values)
+    else:
+        live = blocks >= 0
+        assert torch.equal(live.sum(1), (expected_blocks >= 0).sum(1))
+        ordered = blocks.sort(-1).values
+        assert not ((ordered[:, 1:] == ordered[:, :-1]) & (ordered[:, 1:] >= 0)).any(), "a block was selected twice"
+        chosen, best = (
+            reference_logits.gather(1, b.clamp_min(0).long()).masked_fill(b < 0, -math.inf).sort(-1, descending=True).values
+            for b in (blocks, expected_blocks)
+        )
+        # The kernel takes block b over a only if r_a - r_b <= t_a + t_b, so the sorted reference scores differ by at most 2 max(t).
+        band = 2 * tolerance.amax(1, keepdim=True)
+        assert ((chosen - best).abs() <= band)[live.sort(-1, descending=True).values].all(), "a block outside the tie band was selected"
+        kth = best.gather(1, (live.sum(1, keepdim=True) - 1).clamp_min(0))
+        assert (chosen < kth).sum(1).max() <= 0.02 * (BUDGET // RATIO), "too many near-tie swaps"
 
     row_seq_lens = case.seq_lens.index_select(0, case.token_to_req.long())
     indices = torch.empty(rows, BUDGET + RATIO - 1, dtype=torch.int32, device=case.device)

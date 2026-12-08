@@ -31,7 +31,7 @@ def sm_count(device_index: int) -> int:
 
 @triton.jit
 def _e4m3_operand(codes):
-    """e4m3 codes as a dot operand: fp8 on sm_89+ (an e4m3 MMA on sm_89 / sm_120, Triton converts to f16 on sm_90 / sm_100), decoded to bf16 below; the products are exact either way."""
+    """e4m3 codes as a dot operand: fp8 on sm_89+ (an e4m3 MMA on sm_89 / sm_120, Triton converts to f16 on sm_90 / sm_100), decoded to bf16 below; the products are exact either way, but the sm_89 e4m3 MMA truncates each 32-wide k step to 13 fraction bits of its largest term."""
     if e4m3_native_cx():
         return codes.to(tl.float8e4nv, bitcast=True)
     else:
