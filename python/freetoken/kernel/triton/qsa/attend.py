@@ -24,6 +24,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     indices_ptr,
     block_table_ptr,
     token_to_req_ptr,
+    positions_ptr,
     partial_output_ptr,
     partial_lse_ptr,
     output_ptr,
@@ -56,6 +57,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     BLOCK_N: tl.constexpr,
     KV_FMT: tl.constexpr,
     USE_PDL: tl.constexpr,
+    BOUNDED: tl.constexpr,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
     row = tl.program_id(0).to(tl.int64)
@@ -84,9 +86,15 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     accumulator = tl.zeros((BLOCK_M, HEAD_DIM), dtype=tl.float32)
     softmax_scale_log2: tl.constexpr = (HEAD_DIM**-0.5) * 1.4426950408889634
 
-    # Dynamic bounds avoid padded main-loop iterations for uneven splits.
-    split_tile_start = split_id * NUM_TILES // NUM_SPLITS
-    split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
+    # Dynamic bounds avoid padded main-loop iterations for uneven splits; BOUNDED trims to each row's live prefix.
+    if BOUNDED:
+        live_cols = tl.minimum(tl.maximum(tl.load(positions_ptr + row), 0) + 1, TOPK)
+        live_tiles = (live_cols + BLOCK_N - 1) // BLOCK_N
+        split_tile_start = split_id * live_tiles // NUM_SPLITS
+        split_tile_end = (split_id + 1) * live_tiles // NUM_SPLITS
+    else:
+        split_tile_start = split_id * NUM_TILES // NUM_SPLITS
+        split_tile_end = (split_id + 1) * NUM_TILES // NUM_SPLITS
     for tile in range(split_tile_start, split_tile_end):
         columns = tile * BLOCK_N + column_offsets
         logical_token = tl.load(
@@ -294,6 +302,7 @@ def qsa_sparse_paged_attention(
     kv_format: KVFormat = NONE,
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
+    positions: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Run sparse GQA directly over paged K/V caches."""
 
@@ -303,6 +312,12 @@ def qsa_sparse_paged_attention(
         raise ValueError("QSA indices must have one row per query")
     if token_to_req.shape != (q.shape[0],) or block_table.ndim != 2:
         raise ValueError("QSA sparse attention metadata has invalid shapes")
+    if positions is not None and (
+        positions.dtype != torch.int32
+        or positions.shape != (q.shape[0],)
+        or positions.stride(0) != 1
+    ):
+        raise ValueError("QSA positions must be one contiguous int32 value per query row")
     if logical_indices.shape[1] <= 0:
         raise ValueError("QSA sparse attention requires a positive selection width")
     if k_cache.shape[3] != kv_format.elem_dim(q.shape[2]) or q.shape[1] % k_cache.shape[2]:
@@ -381,6 +396,7 @@ def qsa_sparse_paged_attention(
 
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     pdl = pdl_enabled()
+    positions_arg = positions if positions is not None else token_to_req
     _qsa_sparse_paged_gqa_splitk_kernel[partial_grid](
         q,
         k_cache,
@@ -390,6 +406,7 @@ def qsa_sparse_paged_attention(
         logical_indices,
         block_table,
         token_to_req,
+        positions_arg,
         partial_output,
         partial_lse,
         out,
@@ -422,6 +439,7 @@ def qsa_sparse_paged_attention(
         BLOCK_N=block_n,
         KV_FMT=kv_format.name,
         USE_PDL=pdl,
+        BOUNDED=positions is not None,
         num_warps=partial_warps,
         num_stages=2,
         **({"launch_pdl": True} if pdl else {}),

@@ -328,6 +328,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
             kv_format=self.kvcache.kv_format,
             k_scale=self.kvcache.k_scale(layer_id),
             v_scale=self.kvcache.v_scale(layer_id),
+            positions=batch.positions if batch.positions is not None else None,
         )
 
     def _plan_index_writes(self, md: QSASparseMetadata, batch: Batch) -> None:
