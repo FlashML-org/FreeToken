@@ -119,10 +119,19 @@ def test_flashinfer_dense_matches_the_sparse_path():
     got = attn.forward(x, fixture.batch([req], "prefill"))
 
     dense = FlashInferBackend(config)
+    oracle = _dense_oracle(fixture)
+    kv = {}
+
+    def prepare(attn, index, layer_id, batch):
+        q, kv["k"], kv["v"], gate = oracle.project(attn, batch)
+        return q, gate
+
     fixture.ctx.attn_backend = SimpleNamespace(
-        qsa_select=lambda index, layer_id, batch: None,
-        qsa_attend=lambda q, k, v, indices, layer_id, batch: dense.forward(
-            q, k, v, layer_id, batch
+        qsa_plan=lambda layer_id, batch: None,
+        qsa_prepare=prepare,
+        qsa_select=lambda layer_id, batch: None,
+        qsa_attend=lambda q, indices, layer_id, batch: dense.forward(
+            q, kv["k"], kv["v"], layer_id, batch
         ),
     )
     batch = fixture.batch([req], "prefill")

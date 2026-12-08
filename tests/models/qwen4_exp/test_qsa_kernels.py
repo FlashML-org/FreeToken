@@ -1,6 +1,6 @@
 """The modified and original QSA Triton kernels against pure-torch references.
 
-Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the compression kernel (re-addressed pending ring, its own torch check), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against a torch reference with the fallback path's tie rule). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
+Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the fused prepare (against a torch transcription of the unfused ops it replaced), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against a torch reference with the fallback path's tie rule). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
 ``_qsa_mqa_paged_reference`` / ``_qsa_relative_topk_reference`` / ``_expand_qsa_indices_reference``
 are transcribed from ``vllm/tests/test_qsa_reference.py`` (Apache-2.0).
 """
@@ -261,59 +261,172 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
     torch.testing.assert_close(indices, expected)
 
 
+# --------------------------------------------------------------------------------------
+# Prepare (kernel/triton/qsa/prepare.py)
+# --------------------------------------------------------------------------------------
+
+PREPARE_CASES = {
+    # (rows per request, first position per request, ring capacity)
+    "decode-bs1": ([1], [1027], 4),
+    "decode-bs4": ([1] * 4, [100, 203, 0, 4095], 4),
+    "verify": ([4] * 4, [301, 64, 1022, 9], 8),
+    # starts inside a group, so its first group mixes ring and raw rows while the ring tail is rewritten
+    "prefill": ([37, 1], [6, 77], 4),
+}
+
+
+def norm_rope_reference(x, weight, eps, cos, sin, round_norm):
+    """Zero-centered RMSNorm then NeoX rope on the first ``2 * half`` dims, fp32; cos / sin ``[rows, half]`` broadcast over heads."""
+    x = x.float()
+    y = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps) * (weight.float() + 1.0)
+    if round_norm:
+        y = y.to(torch.bfloat16).float()
+    half = cos.shape[-1]
+    lo, hi = y[..., :half], y[..., half : 2 * half]
+    return torch.cat((lo * cos - hi * sin, hi * cos + lo * sin, y[..., 2 * half :]), dim=-1)
+
+
+def index_codes_reference(x, fp8):
+    x = x.to(torch.bfloat16)
+    return x.float().clamp(-448, 448).to(torch.float8_e4m3fn).view(torch.uint8) if fp8 else x
+
+
+def assert_within_one_step(got, want):
+    """Equal up to one rounding step of the stored type (bf16 or e4m3 codes)."""
+    bits = torch.int16 if got.dtype == torch.bfloat16 else torch.uint8
+    diff = (got.contiguous().view(bits).int() - want.contiguous().view(bits).int()).abs()
+    assert not (diff > 1).any(), f"{int((diff > 1).sum())} values off by more than one step"
+
+
 @requires_cuda
-@pytest.mark.parametrize("ring_capacity", [4, 8])
-def test_compression_reads_both_sources(ring_capacity: int):
-    """Members already consumed come from the ring, the rest from this forward's raw rows."""
-    from freetoken.kernel.triton.qsa import qsa_compress_groups, qsa_store_rows
+@pytest.mark.parametrize("case", list(PREPARE_CASES))
+@pytest.mark.parametrize("mrope", [False, True], ids=["rope", "mrope"])
+@pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-index", "fp8-index"])
+@pytest.mark.parametrize("kv_format", ["none", "fp8_per_token_head", "nvfp4"])
+def test_prepare_matches_the_unfused_path(case, mrope, index_fp8, kv_format):
+    """The fused prepare against a torch transcription of the unfused ops it replaced: copies, two norms, rope, store_kv, compress, index norm+rope, ring store."""
+    from freetoken.kernel.triton.kv_rows import store_kv_rows
+    from freetoken.kernel.triton.qsa import qsa_prepare, qsa_store_rows
+    from freetoken.kvcache.format import KV_FORMATS
 
-    device = torch.device("cuda")
-    dim, slots = 8, 3
-    pairs = [(0, p) for p in range(2, 9)] + [(1, p) for p in range(5, 11)]
+    lens, starts, ring_capacity = PREPARE_CASES[case]
+    device, dtype = torch.device("cuda"), torch.bfloat16
+    gen = torch.Generator(device=device).manual_seed(len(case) * 7 + mrope + 2 * index_fp8)
+    num_q, num_kv, dim, index_heads, rotary, eps = 4, 2, 256, 4, 64, 1e-6
+    rows, num_reqs, slots, max_pos = sum(lens), len(lens), 16 * 1024, 8192
+    scratch_base = slots // RATIO
 
-    def key(request: int, position: int) -> torch.Tensor:
-        return (torch.arange(dim, dtype=torch.float32) + request * 1000 + position * 10).to(
-            torch.bfloat16
+    def randn(*shape, scale=1.0):
+        return (torch.randn(*shape, generator=gen, device=device) * scale).to(dtype)
+
+    # page-scattered slots that keep position % page_size, as the allocator does
+    pages = torch.randperm(slots // PAGE_SIZE, generator=gen, device=device)
+    table_idx = torch.randperm(8, generator=gen, device=device)[:num_reqs].to(torch.int32)
+    positions = torch.cat([torch.arange(s, s + n) for n, s in zip(lens, starts)]).to(device)
+    token_to_req = torch.cat([torch.full((n,), r) for r, n in enumerate(lens)]).to(device, torch.int32)
+    out_loc = (pages[token_to_req.long() * 4 + positions // PAGE_SIZE % 4] * PAGE_SIZE + positions % PAGE_SIZE).to(torch.int32)
+    positions = positions.to(torch.int32)
+    cu_seqlens = torch.tensor([0, *lens], device=device).cumsum(0).to(torch.int32)
+    req_slot = table_idx.long()[token_to_req.long()]
+    cmp_rows = torch.where(out_loc % RATIO == RATIO - 1, out_loc // RATIO, scratch_base + req_slot).to(torch.int32)
+    ends = cu_seqlens.long()[token_to_req.long() + 1]
+    row_ids = torch.arange(rows, device=device)
+    ring_rows = torch.where(row_ids >= ends - ring_capacity, req_slot * ring_capacity + positions % ring_capacity, -1).to(torch.int32)
+
+    qkv = randn(rows, 2 * (num_q + num_kv) * dim)
+    index_qk = randn(rows, (index_heads + 1) * INDEX_DIM)
+    index_q = index_qk[:, : index_heads * INDEX_DIM].view(rows, index_heads, INDEX_DIM)
+    index_k = index_qk[:, index_heads * INDEX_DIM :]
+    q_w, k_w, iq_w, ik_w = (randn(n, scale=0.2) for n in (dim, dim, INDEX_DIM, INDEX_DIM))
+    cos_sin = torch.randn(max_pos, rotary, generator=gen, device=device)
+    q_rope = k_rope = None
+    if mrope:
+        q_rope = torch.randn(rows, rotary, generator=gen, device=device)
+        k_rope = torch.randn(rows, rotary, generator=gen, device=device)
+    ring = randn(8, ring_capacity, INDEX_DIM)
+    slab = torch.zeros(scratch_base + 8, INDEX_DIM, device=device, dtype=torch.uint8 if index_fp8 else dtype)
+
+    fmt = KV_FORMATS[kv_format]
+    elem = fmt.elem_dim(dim)
+    k_cache = torch.zeros(slots, num_kv, elem, device=device, dtype=fmt.elem_tensor_dtype(dtype))
+    v_cache = torch.zeros_like(k_cache)
+    k_scale = v_scale = None
+    if fmt.scale_dtype is not None:
+        k_scale = torch.zeros(slots, num_kv, fmt.scale_dim(dim), device=device, dtype=fmt.scale_store_dtype)
+        v_scale = torch.zeros_like(k_scale)
+
+    def run(kv_name, caches):
+        ring_out, slab_out = ring.clone(), slab.clone()
+        q_index = torch.empty(rows, index_heads, INDEX_DIM, device=device, dtype=slab.dtype)
+        store_ring = max(lens) <= ring_capacity - RATIO + 1
+        q, gate = qsa_prepare(
+            qkv, num_q, num_kv, q_w, k_w, eps, index_q, index_k, iq_w, ik_w, eps,
+            positions, cos_sin, q_rope, k_rope, out_loc, token_to_req, cu_seqlens, table_idx,
+            cmp_rows, ring_rows, ring_out, slab_out, q_index, RATIO, store_ring, kv_name, *caches,
         )
+        if not store_ring:
+            qsa_store_rows(ring_out, ring_rows, index_k)
+        return q, gate, q_index, ring_out, slab_out
 
-    raw = torch.stack([key(*pair) for pair in pairs]).to(device)
-    token_to_req = torch.tensor([r for r, _ in pairs], dtype=torch.int32, device=device)
-    positions = torch.tensor([p for _, p in pairs], dtype=torch.int32, device=device)
-    cu_seqlens = torch.tensor([0, 7, 13], dtype=torch.int32, device=device)
-    ring_slots = torch.tensor([2, 0], dtype=torch.int32, device=device)
-    ring = torch.zeros(slots, ring_capacity, dim, device=device, dtype=torch.bfloat16)
-    for request, position, slot in ((0, 0, 2), (0, 1, 2), (1, 4, 0)):
-        ring[slot, position % ring_capacity] = key(request, position).to(device)
+    # the post-rope K the pool's store_kv would receive, from a bf16 store
+    bf16_k = torch.zeros(slots, num_kv, dim, device=device, dtype=dtype)
+    run("none", (bf16_k, torch.zeros_like(bf16_k)))
+    k_rows = bf16_k[out_loc.long()].view(rows, -1)
+    q, gate, q_index, ring_out, slab_out = run(kv_format, (k_cache, v_cache, k_scale, v_scale))
 
-    pooled = torch.empty(len(pairs), dim, device=device, dtype=torch.bfloat16)
-    first = torch.empty(len(pairs), dtype=torch.int32, device=device)
-    qsa_compress_groups(
-        raw, ring, ring_slots, token_to_req, cu_seqlens, positions, RATIO, pooled, first
+    # main attention
+    q_cs = q_rope if mrope else cos_sin[positions.long()]
+    cos, sin = q_cs[:, None, : rotary // 2], q_cs[:, None, rotary // 2 :]
+    qg = qkv.view(rows, num_q + num_kv, 2 * dim)[:, :num_q]
+    q_ref = norm_rope_reference(qg[..., :dim], q_w, eps, cos, sin, True).to(dtype)
+    kv = qkv[:, 2 * num_q * dim :].view(rows, 2, num_kv, dim)
+    k_ref = norm_rope_reference(kv[:, 0], k_w, eps, cos, sin, True).to(dtype)
+    v_rows = kv[:, 1].reshape(rows, -1)
+    assert_within_one_step(q, q_ref)
+    assert_within_one_step(k_rows, k_ref.reshape(rows, -1))
+    assert torch.equal(gate, qg[..., dim:].reshape(rows, -1))
+    if kv_format == "none":
+        assert torch.equal(k_cache[out_loc.long()].view(rows, -1), k_rows)
+        assert torch.equal(v_cache[out_loc.long()].view(rows, -1), v_rows)
+    else:
+        want = [torch.zeros_like(t) for t in (k_cache, v_cache, k_scale, v_scale)]
+        store_kv_rows(fmt, k_rows, v_rows, out_loc, *want)
+        for got, ref in zip((k_cache, v_cache, k_scale, v_scale), want):
+            assert torch.equal(got, ref)
+
+    # index queries
+    iq_ref = norm_rope_reference(index_q, iq_w, eps, cos, sin, False)
+    assert_within_one_step(q_index, index_codes_reference(iq_ref, index_fp8))
+
+    # compressed keys: members before this forward come from the ring as it was before the call
+    k_cs = k_rope if mrope else cos_sin[(positions.long() - RATIO + 1).clamp_min(0)]
+    pooled = torch.zeros(rows, INDEX_DIM, device=device)
+    for row in range(rows):
+        req, pos = int(token_to_req[row]), int(positions[row])
+        chunk_start = starts[req]
+        acc = torch.zeros(INDEX_DIM, device=device)
+        for member in range(pos - RATIO + 1, pos + 1):
+            if pos < RATIO - 1:
+                continue
+            if member >= chunk_start:
+                acc += index_k[int(cu_seqlens[req]) + member - chunk_start].float()
+            else:
+                acc += ring[int(table_idx[req]), member % ring_capacity].float()
+        pooled[row] = (acc / RATIO).to(dtype).float()
+    slab_ref = index_codes_reference(
+        norm_rope_reference(pooled, ik_w, eps, k_cs[:, : rotary // 2], k_cs[:, rotary // 2 :], False), index_fp8
     )
+    closing = out_loc % RATIO == RATIO - 1
+    assert_within_one_step(slab_out[cmp_rows[closing].long()], slab_ref[closing])
+    # an open row goes to its request's scratch row; with several open rows the writes race, so check single writers only
+    single = ~closing & (torch.bincount(token_to_req[~closing].long(), minlength=num_reqs)[token_to_req.long()] == 1)
+    assert_within_one_step(slab_out[cmp_rows[single].long()], slab_ref[single])
 
-    for row, (request, position) in enumerate(pairs):
-        if (position + 1) % RATIO:
-            continue
-        group = torch.stack([key(request, position - RATIO + 1 + k).float() for k in range(RATIO)])
-        expected = group.mean(0).to(torch.bfloat16).to(device)
-        assert torch.equal(pooled[row], expected), (request, position)
-        assert int(first[row]) == position - RATIO + 1
-
-    # The ring keeps only each request's last ring_capacity rows.
-    rows = torch.arange(len(pairs), device=device)
-    ends = cu_seqlens.long().index_select(0, token_to_req.long() + 1)
-    slot = torch.where(
-        rows >= ends - ring_capacity,
-        ring_slots.long().index_select(0, token_to_req.long()) * ring_capacity
-        + positions.long() % ring_capacity,
-        torch.full_like(rows, -1),
-    )
-    qsa_store_rows(ring, slot.to(torch.int32), raw)
-    for request, ring_slot in ((0, 2), (1, 0)):
-        for position in [p for r, p in pairs if r == request][-ring_capacity:]:
-            assert torch.equal(
-                ring[ring_slot, position % ring_capacity], key(request, position).to(device)
-            )
+    # the ring keeps each request's last ring_capacity raw keys
+    ring_ref = ring.clone()
+    live = ring_rows >= 0
+    ring_ref.view(-1, INDEX_DIM)[ring_rows[live].long()] = index_k[live]
+    assert torch.equal(ring_out, ring_ref)
 
 
 # --------------------------------------------------------------------------------------
@@ -383,15 +496,14 @@ def test_index_write_plan_matches_torch(lens, starts, rope):
     slot_ref = torch.randint(0, max_pos, (slots, 3), dtype=torch.int32, device=device)
     slot_new = slot_ref.clone()
     cmp_ref, ring_ref, rope_ref = _plan_reference(*args, ring_capacity, scratch_base, mrope.get("rope_positions"), slot_ref, mrope.get("cos_sin"), mrope.get("section_table"))
-    cmp_rows, ring_rows, rope_rows, q_rope, k_rope = qsa_plan_index_writes(*args, RATIO, ring_capacity, scratch_base, slot_positions=slot_new if mrope else None, **mrope)
+    cmp_rows, ring_rows, q_rope, k_rope = qsa_plan_index_writes(*args, RATIO, ring_capacity, scratch_base, slot_positions=slot_new if mrope else None, **mrope)
 
     assert torch.equal(cmp_rows, cmp_ref) and torch.equal(ring_rows, ring_ref)
     if mrope:
-        assert torch.equal(rope_rows, torch.arange(n, dtype=torch.int32, device=device))
         assert torch.equal(q_rope, rope_ref[0]) and torch.equal(k_rope, rope_ref[1])
         assert torch.equal(slot_new, slot_ref)
     else:
-        assert rope_rows is None and q_rope is None and k_rope is None
+        assert q_rope is None and k_rope is None
 
 
 # --------------------------------------------------------------------------------------
