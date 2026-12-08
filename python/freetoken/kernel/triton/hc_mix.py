@@ -16,8 +16,8 @@ from freetoken.kernel.triton.hc import _pdl_supported
 from freetoken.kernel.utils import _is_rocm
 
 MAX_TOKENS = 16
-_KS = 256  # K slice of one down program, inside one stream
-_BR = 32  # down rows of one program
+K_SLICE = 256  # K slice of one down program, inside one stream
+DOWN_ROWS = 32  # down rows of one program
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -127,7 +127,7 @@ def _hc_mix_up_kernel(
     tl.store(X_ptr + offs_t[None, :] * stride_x + d0 + tl.arange(0, BC)[:, None], x.to(tl.bfloat16), mask=tmask[None, :])
 
 
-def _up_cols(lowrank: int) -> int:
+def up_cols(lowrank: int) -> int:
     # 64 x 256 bf16 weights per up program at 4 warps; halve the columns for a longer padded low rank
     return max(1, 16 * 256 // triton.next_power_of_2(lowrank))
 
@@ -137,17 +137,17 @@ def supported(hidden: int, lowrank: int, hc: int) -> bool:
     return (
         not _is_rocm()
         and hc & (hc - 1) == 0
-        and hidden % _KS == 0
-        and lowrank % _BR == 0
-        and hidden % _up_cols(lowrank) == 0
-        and hc * _up_cols(lowrank) >= 16
+        and hidden % K_SLICE == 0
+        and lowrank % DOWN_ROWS == 0
+        and hidden % up_cols(lowrank) == 0
+        and hc * up_cols(lowrank) >= 16
     )
 
 
 @functools.cache
-def _scratch(device: torch.device, groups: int, split: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+def split_k_scratch(device: torch.device, groups: int, split: int) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     # one set per device: the kernels of one stream run in order and the last program of a group zeroes its counter
-    partial = torch.empty(split * MAX_TOKENS * groups * _BR, dtype=torch.float32, device=device)
+    partial = torch.empty(split * MAX_TOKENS * groups * DOWN_ROWS, dtype=torch.float32, device=device)
     ss = torch.empty(groups * split * MAX_TOKENS, dtype=torch.float32, device=device)
     return partial, ss, torch.zeros(groups, dtype=torch.int32, device=device)
 
@@ -171,9 +171,9 @@ def hc_mix(
     T, dim = R.shape
     hidden = dim // hc
     rows = w_down.shape[0]
-    split = dim // _KS
-    groups = triton.cdiv(rows, _BR)
-    partial, ss, counter = _scratch(R.device, groups, split)
+    split = dim // K_SLICE
+    groups = triton.cdiv(rows, DOWN_ROWS)
+    partial, ss, counter = split_k_scratch(R.device, groups, split)
     R_out = torch.empty_like(R) if pending is not None else R
     y, s_prev = pending if pending is not None else (R, ss)
     y_shared, gate = shared if shared is not None else (R, ss)
@@ -186,11 +186,11 @@ def hc_mix(
         R, R.stride(0), y, y.stride(0), s_prev, s_prev.stride(0), y_shared, y_shared.stride(0), gate, gate.stride(0),
         w_norm, R_out, R_out.stride(0),
         partial, ss, counter, lora, s, rs, T, eps,
-        HIDDEN=hidden, HC=hc, LR=lowrank, SPLIT=split, KS=_KS, BR=_BR, TP=MAX_TOKENS,
+        HIDDEN=hidden, HC=hc, LR=lowrank, SPLIT=split, KS=K_SLICE, BR=DOWN_ROWS, TP=MAX_TOKENS,
         COMBINE=pending is not None, GATED=shared is not None, launch_pdl=pdl, num_warps=4,
     )
     x = torch.empty(T, hidden, dtype=R.dtype, device=R.device)
-    bc = _up_cols(lowrank)
+    bc = up_cols(lowrank)
     _hc_mix_up_kernel[(hidden // bc,)](
         w_up, w_up.stride(0), lora, rs, R_out, R_out.stride(0), w_norm, x, x.stride(0), T,
         HIDDEN=hidden, HC=hc, LR=lowrank, LRP=triton.next_power_of_2(lowrank), BC=bc, TP=MAX_TOKENS,

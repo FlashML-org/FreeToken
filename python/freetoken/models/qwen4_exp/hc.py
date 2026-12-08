@@ -127,24 +127,24 @@ class GatedResidual(BaseOP):
         # both slices keep unit inner stride, so the kernels read them without a copy
         return down[:, : self.lowrank], down[:, self.lowrank : self.lowrank + self.hc_count]
 
-    def _bf16_weights(self) -> Tuple[torch.Tensor, torch.Tensor] | None:
+    def bf16_mix_weights(self) -> Tuple[torch.Tensor, torch.Tensor] | None:
         """The bf16 down rows (lora, then inject) and up rows ``hc_mix`` reads, or None when they are stored otherwise."""
         if not hasattr(self, "_bf16"):
             self._bf16 = None
             down = self.input_mix_weight_down_block_inject if self.use_combine else self.input_mix_weight_down
-            w_down = _bf16_rows(down, self.lowrank + (self.hc_count if self.use_combine else 0))
-            w_up = _bf16_rows(self.input_mix_weight_up, self.hc_count * self.hidden_size)
+            w_down = bf16_rows(down, self.lowrank + (self.hc_count if self.use_combine else 0))
+            w_up = bf16_rows(self.input_mix_weight_up, self.hc_count * self.hidden_size)
             if w_down is not None and w_up is not None and hc_mix.supported(self.hidden_size, self.lowrank, self.hc_count):
                 self._bf16 = (w_down, w_up)
         return self._bf16
 
     def _mix_kernel(self, R: torch.Tensor, pending):
-        bf16 = self._bf16_weights()
+        bf16 = self.bf16_mix_weights()
         if bf16 is not None and R.shape[0] <= hc_mix.MAX_TOKENS:
-            pending, shared = _split_shared(pending)
+            pending, shared = split_shared_output(pending)
             return hc_mix.hc_mix(R, self.hc_norm.weight, *bf16, self.hc_norm.eps, self.hc_count, self.lowrank, pending, shared)
         if pending is not None:
-            R, rn = hc_combine_norm(R, _dense(pending[0]), pending[1], self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
+            R, rn = hc_combine_norm(R, dense_output(pending[0]), pending[1], self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         else:
             rn = grouped_gemma_rmsnorm(R, self.hc_norm.weight, self.hc_norm.eps, self.hc_count)
         lora, s = self._down(rn)
@@ -173,18 +173,18 @@ class GatedResidual(BaseOP):
         if R.is_cuda:
             return self._mix_kernel(R, pending)
         if pending is not None:
-            R = self._combine_torch(R, _dense(pending[0]), pending[1])
+            R = self._combine_torch(R, dense_output(pending[0]), pending[1])
         return (R, *self._mix_torch(R))
 
     def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         """Inject the block output ``y [T, hidden]`` back into every stream of ``R``."""
-        y = _dense(y)
+        y = dense_output(y)
         if R.is_cuda:
             return hc_combine(R, y, s, self.hc_count)
         return self._combine_torch(R, y, s)
 
 
-def _dense(y):
+def dense_output(y):
     """A block output as one tensor: a gated shared-expert output ``(routed, shared, gate)`` is summed."""
     if not isinstance(y, tuple):
         return y
@@ -194,7 +194,7 @@ def _dense(y):
     return (routed.float() + gate.float().unsqueeze(-1) * shared.float()).to(routed.dtype)
 
 
-def _split_shared(pending):
+def split_shared_output(pending):
     """``pending`` with a gated shared-expert output ``((routed, shared, gate), s)`` split into ``(routed, s), (shared, gate)``."""
     if pending is None or not isinstance(pending[0], tuple):
         return pending, None
@@ -202,7 +202,7 @@ def _split_shared(pending):
     return (routed, s), (y_shared, gate)
 
 
-def _bf16_rows(linear: LinearReplicated, n: int) -> torch.Tensor | None:
+def bf16_rows(linear: LinearReplicated, n: int) -> torch.Tensor | None:
     """The first ``n`` output rows of a projection without bias or scale if they are stored as bf16 rows, else None."""
     from freetoken.layers.quantization.ggml_types import segment_param
     from freetoken.layers.quantization.linear.gguf import GGUFLinearMethod
