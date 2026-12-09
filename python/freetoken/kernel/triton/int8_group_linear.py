@@ -227,6 +227,7 @@ def int8_group_linear(
     N = weight.shape[0]
     M = x.numel() // K
     assert K % GROUP == 0 and scale.shape == (N, K // GROUP)
+    assert weight.stride(1) == 1 and scale.stride(1) == 1
     x2 = x.reshape(M, K)
     if x2.stride(1) != 1:
         x2 = x2.contiguous()
