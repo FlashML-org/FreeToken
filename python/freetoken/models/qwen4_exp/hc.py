@@ -90,7 +90,7 @@ class GatedResidual(BaseOP):
     and ``pad`` zero rows), ``input_mix_weight_up.weight``. When the checkpoint stores the two parts with different schemes (int8 down
     rows, bf16 inject) they stay two linears, ``input_mix_weight_down`` and ``block_inject_weight`` (``inject_apart``).
 
-    Launch budget on CUDA: a decode ``mix`` with its pending combine is 2 kernels; otherwise ``mix`` is 3 kernels around 2 GEMMs and ``combine`` is 1.
+    Launch budget on CUDA: a decode ``mix`` with its pending combine is 2 kernels; otherwise ``mix`` is 3 kernels around 2 GEMMs (3 with ``inject_apart``) and ``combine`` is 1.
     """
 
     def __init__(self, config: ModelConfig, use_combine: bool = True, *, prefix: str = "") -> None:
