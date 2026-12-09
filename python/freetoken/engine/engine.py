@@ -743,7 +743,7 @@ class Engine:
         return split
 
     def _init_communication(self, config: EngineConfig) -> torch.distributed.ProcessGroup:
-        if config.tp_info.size == 1 or config.use_pynccl:
+        if config.tp_info.size == 1 or (config.use_pynccl and torch.version.hip is None):
             torch.distributed.init_process_group(
                 backend="gloo",
                 rank=config.tp_info.rank,
@@ -761,8 +761,10 @@ class Engine:
                     create_pynccl_impl(config.tp_info.rank, config.tp_info.size, tp_cpu_group, max_bytes)
                 )
         else:
+            # Establish RCCL before allocating the expert banks and serving the first embedding collective.
             torch.distributed.init_process_group(
                 backend="nccl",
+                device_id=self.device if torch.version.hip is not None else None,
                 rank=config.tp_info.rank,
                 world_size=config.tp_info.size,
                 timeout=timedelta(seconds=config.distributed_timeout),
