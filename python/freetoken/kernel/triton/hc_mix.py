@@ -33,8 +33,9 @@ def _load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.conste
         offs_g = tl.arange(0, K // SCALE_GROUP)
         smask = rmask[:, None] & (offs_g < KN // SCALE_GROUP)[None, :]
         sc = tl.load(WS_ptr + rows[:, None] * stride_ws + k0 // SCALE_GROUP + offs_g[None, :], mask=smask, other=0.0)
-        w = tl.reshape(q.to(tl.float32), (N, K // SCALE_GROUP, SCALE_GROUP)) * sc.to(tl.float32)[:, :, None]
-        return tl.reshape(w, (N, K)).to(tl.bfloat16)
+        # int8 is exact in bf16 and the bf16 product rounds once, as an fp32 product would; an fp32 tile spills the down kernel on sm_89
+        w = tl.reshape(q.to(tl.bfloat16), (N, K // SCALE_GROUP, SCALE_GROUP)) * sc.to(tl.bfloat16)[:, :, None]
+        return tl.reshape(w, (N, K))
     else:
         return tl.load(W_ptr + rows[:, None] * stride_w + k0 + offs_k[None, :], mask=mask, other=0.0)
 
