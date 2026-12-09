@@ -170,6 +170,22 @@ def create_qsa_sparse_backend(config: ModelConfig):
     return QSASparseAttnBackend(config)
 
 
+@SUPPORTED_ATTENTION_BACKENDS.register(
+    "qsa_sparse_host",
+    BackendInfo(
+        supported_types=frozenset({AttnType.QSA}),
+        page_sizes=(64,),
+        uniform_extend_graph="device",
+        kv_formats=QSA_KV_FORMATS,
+    ),
+)
+def create_qsa_sparse_host_backend(config: ModelConfig):
+    # --kv-placement host picks it in place of qsa_sparse (engine._place_attention_backend)
+    from .qsa_host import QSAHostAttnBackend
+
+    return QSAHostAttnBackend(config)
+
+
 def attention_backend_info(name: str) -> BackendInfo:
     return SUPPORTED_ATTENTION_BACKENDS.info(name)
 

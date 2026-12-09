@@ -86,6 +86,49 @@ def test_fast_index_copy_skip_env_noops_without_jit(monkeypatch):
     torch.testing.assert_close(output, torch.full_like(output, -1.0))
 
 
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.uint8])
+def test_mapped_cuda_view_reads_and_writes_the_host_memory_in_place(dtype):
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+
+    from freetoken.kernel.pinned import alloc_pinned_tensor, mapped_cuda_view
+
+    host = alloc_pinned_tensor(4, 32, dtype=dtype)
+    host.zero_()
+    alias = mapped_cuda_view(host, torch.device("cuda"))
+    assert alias.is_cuda and alias.dtype == dtype and alias.shape == host.shape
+    alias[1:3].fill_(3)  # a CUDA kernel writes through the alias
+    torch.cuda.synchronize()
+    expected = torch.zeros(4, 32, dtype=dtype)
+    expected[1:3] = 3
+    assert torch.equal(host, expected)
+    host[0] = 5  # and a CPU write is what the next kernel reads
+    assert torch.equal(alias[0].cpu(), torch.full((32,), 5, dtype=dtype))
+
+
+def test_mapped_cuda_view_keeps_the_host_tensor_alive():
+    if not torch.cuda.is_available():
+        pytest.skip("needs CUDA")
+
+    import gc
+    import weakref
+
+    from freetoken.kernel.pinned import alloc_pinned_tensor, mapped_cuda_view
+
+    host = alloc_pinned_tensor(64, dtype=torch.float32)
+    alive = weakref.ref(host)
+    view = mapped_cuda_view(host, torch.device("cuda"))[8:]
+    del host
+    gc.collect()
+    assert alive() is not None  # a view of the alias still points into it
+    view.fill_(1.0)
+    torch.cuda.synchronize()
+    assert bool(alive()[8:].eq(1.0).all())
+    del view
+    gc.collect()
+    assert alive() is None
+
+
 def test_device_ptr_pinned_bank_resolves():
     if not torch.cuda.is_available():
         pytest.skip("needs CUDA")

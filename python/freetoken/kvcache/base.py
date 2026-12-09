@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
-from typing import ClassVar, NamedTuple
+from typing import ClassVar, Literal, NamedTuple, TypeAlias
 
 import torch
 from freetoken.utils import div_even, init_logger, mem_GB
@@ -10,6 +10,9 @@ from freetoken.utils import div_even, init_logger, mem_GB
 from .format import NONE, KVFormat
 
 logger = init_logger(__name__)
+
+# Where a pool keeps its paged K/V: device memory, or pinned host memory the GPU reads in place.
+KVPlacement: TypeAlias = Literal["device", "host"]
 
 
 class CacheRebuildRejected(Exception):
@@ -19,20 +22,30 @@ class CacheRebuildRejected(Exception):
 
 
 def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
-    """One paged-KV group's bytes per token: (1|2 slabs) x row bytes of ``fmt`` x local kv heads
-    x layers, plus the bf16 DSA index-key slab when the spec carries indexer dims. Pure
+    """One paged-KV group's bytes per token: its K/V slab plus its index-key slab. Pure
     per-spec arithmetic -- pool families compose it over THEIR OWN groups; no family
-    branching here. (2 bytes/elem == the torch.bfloat16 dsa_pool.DSAKVCache._alloc
-    hardcodes; keep the two in lockstep if the slab dtype ever changes.)
+    branching here."""
+    return spec_kv_slab_bytes_per_token(spec, config, fmt) + spec_index_bytes_per_token(spec, config)
 
-    ``index_ratio`` > 1 (QSA) stores one index key per token group, not per token; that slab's
-    ring and scratch rows are fixed-size and priced in QSAKVCache.kv_cost instead."""
-    per_token = (
+
+def spec_kv_slab_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
+    """One paged-KV group's K/V slab bytes per token: (1|2 slabs) x row bytes of ``fmt`` x local
+    kv heads x layers."""
+    return (
         (1 if spec.mla else 2)  # MLA latent groups store one slab (V aliases K)
         * fmt.row_bytes(spec.head_dim, config.dtype, segments=2 if spec.mla else 1)
         * div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True)
         * spec.num_layers
     )
+
+
+def spec_index_bytes_per_token(spec, config) -> int:
+    """The bf16 DSA index-key slab's bytes per token when the spec carries indexer dims.
+    (2 bytes/elem == the torch.bfloat16 dsa_pool.DSAKVCache._alloc hardcodes; keep the two in
+    lockstep if the slab dtype ever changes.)
+
+    ``index_ratio`` > 1 (QSA) stores one index key per token group, not per token; that slab's
+    ring and scratch rows are fixed-size and priced in QSAKVCache.kv_cost instead."""
     from freetoken.attention import AttnType
 
     index_bytes = 2
@@ -40,7 +53,7 @@ def spec_kv_bytes_per_token(spec, config, fmt: KVFormat = NONE) -> int:
         from .qsa_pool import qsa_index_bytes
 
         index_bytes = qsa_index_bytes(config)
-    return per_token + spec.index_head_dim * spec.num_index_layers * index_bytes // spec.index_ratio
+    return spec.index_head_dim * spec.num_index_layers * index_bytes // spec.index_ratio
 
 
 @dataclass(frozen=True)

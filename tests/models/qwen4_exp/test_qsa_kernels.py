@@ -793,3 +793,717 @@ def test_sparse_attention_reads_quantized_kv(fmt_name: str):
             logits = (q[row, head].float() @ keys.T) * dim**-0.5
             expected[row, head] = logits.softmax(-1) @ v_ref[live, head // group]
     torch.testing.assert_close(out.float(), expected, atol=2e-2 * expected.abs().max().item(), rtol=2e-2)
+
+
+# --------------------------------------------------------------------------------------
+# Prefill staging window over a host-placed pool (kernel/triton/qsa/stage.py, attention/qsa_host_prefill.py)
+# --------------------------------------------------------------------------------------
+
+
+@requires_cuda
+def test_stage_marks_and_plan_match_torch_unique():
+    """Each request marks the unique pages of its rows' selections, and the plan stages each of them once."""
+    from freetoken.kernel.triton.qsa.stage import plan_stage, qsa_mark_pages
+
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(0)
+    pages_per_req, rows_per_req = 48, (5, 3)
+    block_table = torch.randperm(2 * pages_per_req, device=device, generator=generator).view(2, pages_per_req).to(torch.int32)
+    rows = []
+    for request, count in enumerate(rows_per_req):
+        for _ in range(count):
+            # whole ratio groups from a dozen of the request's pages, ascending, -1 padded like the selection
+            pages = torch.randperm(pages_per_req // (request + 1), device=device, generator=generator)[:12]
+            groups = torch.randperm(PAGE_SIZE // RATIO, device=device, generator=generator)[:10]
+            tokens = (pages[:, None, None] * PAGE_SIZE + groups[None, :, None] * RATIO + torch.arange(RATIO, device=device)).flatten().sort().values
+            rows.append(torch.cat([tokens, tokens.new_full((SELECT_WIDTH - tokens.numel(),), -1)]))
+    indices = torch.stack(rows).to(torch.int32)
+    # the torch.topk fallback does not order its blocks
+    indices[1] = indices[1][torch.randperm(SELECT_WIDTH, device=device, generator=generator)]
+    token_to_req = torch.tensor([0] * rows_per_req[0] + [1] * rows_per_req[1], dtype=torch.int32, device=device)
+
+    marks = torch.zeros(2, pages_per_req, dtype=torch.int32, device=device)
+    qsa_mark_pages(indices, token_to_req, marks, PAGE_SIZE)
+    for request in range(2):
+        selected = indices[token_to_req == request]
+        expected = torch.unique(selected[selected >= 0] // PAGE_SIZE).long()
+        assert torch.equal(marks[request].nonzero().flatten(), expected)
+        assert expected.numel() < pages_per_req, "some pages must stay unmarked"
+
+    rank, pages, count = plan_stage(marks, block_table)
+    marked = marks.bool()
+    assert count == int(marked.sum())
+    assert (rank[~marked] == -1).all()
+    assert torch.equal(rank[marked].sort().values, torch.arange(count, dtype=torch.int32, device=device))
+    assert torch.equal(pages[rank[marked].long()], block_table[marked])
+    assert (pages[count:] == -1).all() and pages[:count].unique().numel() == count
+
+
+@requires_cuda
+@pytest.mark.parametrize("fmt_name", ["none", "fp8_per_token_head", "int8_per_token_head", "nvfp4"])
+@pytest.mark.parametrize("windows", [1, 3])
+def test_stage_prefill_attend_matches_the_in_place_read(fmt_name: str, windows: int):
+    """One window holds the host pages' exact bytes and attends bit for bit like the in-place read; three fold to it within bf16 rounding."""
+    from freetoken.attention.qsa_host_prefill import prefill_attend
+    from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+    from freetoken.kernel.triton.qsa.stage import plan_stage
+    from freetoken.kvcache.format import KV_FORMATS
+
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(windows)
+    fmt = KV_FORMATS[fmt_name]
+    config = parsed_config(num_layers=8)  # two QSA layers: the second checks the per-layer host pointers
+    layer_id = 7
+    lengths, rows_per_req = (40 * PAGE_SIZE - 7, 9 * PAGE_SIZE), (6, 3)
+    token_to_req = torch.tensor([0] * rows_per_req[0] + [1] * rows_per_req[1], dtype=torch.int32, device=device)
+    selections = []
+    for length, rows in zip(lengths, rows_per_req):
+        for _ in range(rows):
+            pages = torch.randperm(-(-length // PAGE_SIZE), device=device, generator=generator)[:8]
+            tokens = (pages[:, None] * PAGE_SIZE + torch.randperm(PAGE_SIZE, device=device, generator=generator)[:40]).flatten()
+            tokens = tokens[tokens < length].sort().values
+            selections.append(torch.cat([tokens, tokens.new_full((SELECT_WIDTH - tokens.numel(),), -1)]))
+    indices = torch.stack(selections).to(torch.int32)
+    row_pages = [torch.unique(row[row >= 0] // PAGE_SIZE).long() for row in indices]
+    union = sum(torch.unique(torch.cat([p for p, r in zip(row_pages, token_to_req.tolist()) if r == request])).numel() for request in range(2))
+    capacity = -(-union // windows)
+    assert -(-union // capacity) == windows
+
+    fixture = Fixture(
+        config, num_pages=64, max_running_req=2,
+        pool_kwargs=dict(kv_format=fmt, placement="host", stage_tokens=capacity * PAGE_SIZE, num_qo_heads=config.num_qo_heads, max_forward_rows=16),
+    )
+    pool, tier = fixture.pool, fixture.pool.host_tier
+    fixture._free = torch.randperm(64, generator=torch.Generator().manual_seed(windows)).tolist()  # scattered physical pages
+    reqs = []
+    for table_idx, (length, rows) in enumerate(zip(lengths, rows_per_req)):
+        req = fixture.req(table_idx, 0, length)
+        req.cached_len, req.extend_len = length - rows, rows
+        reqs.append(req)
+    slots = torch.cat([fixture.page_table[r.table_idx, : r.device_len] for r in reqs])
+    width = config.num_kv_heads * config.head_dim
+    k, v = (torch.randn(slots.numel(), width, device=device, generator=generator).bfloat16() for _ in range(2))
+    pool.store_kv(k, v, slots, layer_id)
+    batch = fixture.batch(reqs, "prefill")
+    md = batch.attn_metadata
+    q = torch.randn(indices.shape[0], config.num_qo_heads, config.head_dim, device=device, generator=generator).bfloat16()
+
+    scales = dict(kv_format=fmt, k_scale=pool.k_scale(layer_id), v_scale=pool.v_scale(layer_id))
+    expected = qsa_sparse_paged_attention(q, pool.k_cache(layer_id), pool.v_cache(layer_id), indices, md.block_table, md.token_to_req, **scales)
+    out = prefill_attend(fixture.backend, tier, q, indices, layer_id, md, batch)
+
+    marks = torch.zeros(md.block_table.shape, dtype=torch.int32, device=device)
+    for pages, request in zip(row_pages, token_to_req.tolist()):
+        marks[request, pages] = 1
+    rank, staged, count = plan_stage(marks, md.block_table)
+    assert count == union
+    if windows == 1:
+        assert torch.equal(out, expected)
+        banks = [(tier.stage_k, pool.k_cache(layer_id)), (tier.stage_v, pool.v_cache(layer_id))]
+        if fmt.quantized:
+            banks += [(tier.stage_k_scale, pool.k_scale(layer_id)), (tier.stage_v_scale, pool.v_scale(layer_id))]
+        for window, host in banks:
+            window_pages = window.view(torch.uint8).reshape(capacity, -1)
+            host_pages = host.view(torch.uint8).reshape(tier.num_pool_pages, -1)
+            assert torch.equal(window_pages[:count], host_pages[staged[:count].long()])
+    else:
+        windows_read = [rank[request, pages].div(capacity, rounding_mode="floor").unique().numel() for pages, request in zip(row_pages, token_to_req.tolist())]
+        assert max(windows_read) >= 2, "no row reads two windows, so nothing folds"
+        torch.testing.assert_close(out.float(), expected.float(), rtol=2**-7, atol=2**-6)
+
+
+# --------------------------------------------------------------------------------------
+# Attend kernel: hot-slab source and log2-sum-exp output, and folding passes (kernel/triton/qsa/attend.py)
+# --------------------------------------------------------------------------------------
+
+ATTEND_Q_HEADS, ATTEND_KV_HEADS, ATTEND_DIM = 16, 2, 256
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", [3, 300], ids=["split", "no-split"])
+@pytest.mark.parametrize("fmt_name", ["none", "fp8_per_token_head", "int8_per_token_head", "nvfp4"])
+def test_attend_hot_slab_reads_like_the_pool(fmt_name: str, rows: int):
+    """Pages moved into the hot slab give the all-in-pool output and lse bit for bit.
+
+    The pool's own copies of the moved pages are overwritten, so a hot read that lands in the pool, or in the wrong slot or scale row, changes the result.
+    """
+    from freetoken.kernel.triton.kv_rows import store_kv_rows
+    from freetoken.kernel.triton.qsa.attend import qsa_sparse_paged_attention
+    from freetoken.kvcache.format import KV_FORMATS
+
+    fmt = KV_FORMATS[fmt_name]
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(rows + len(fmt_name))
+    pages, slots, bs, width = 12, 6, 2, 300
+    heads, dim = ATTEND_KV_HEADS, ATTEND_DIM
+
+    def kv(num_pages):
+        """K, V and their scale rows over ``num_pages`` pages, laid out like the pool."""
+        tokens = num_pages * PAGE_SIZE
+        # rows of different magnitude, so a scale read from the wrong row changes the result
+        gain = torch.logspace(-1, 1, tokens, device=device)[:, None]
+        k, v = ((torch.randn(tokens, heads * dim, device=device, generator=generator) * g).bfloat16() for g in (gain, gain.flip(0)))
+        if not fmt.quantized:
+            return [k.view(num_pages, PAGE_SIZE, heads, dim), v.view(num_pages, PAGE_SIZE, heads, dim), None, None]
+        codes = [torch.zeros(tokens, heads, fmt.elem_dim(dim), device=device, dtype=fmt.elem_store_dtype) for _ in range(2)]
+        scales = [torch.zeros(tokens, heads, fmt.scale_dim(dim), device=device, dtype=fmt.scale_store_dtype) for _ in range(2)]
+        store_kv_rows(fmt, k, v, torch.arange(tokens, device=device, dtype=torch.int32), *codes, *scales)
+        return [c.view(num_pages, PAGE_SIZE, heads, -1) for c in codes] + scales
+
+    pool, decoy, hot = kv(pages), kv(pages), kv(slots)
+    hot_pool = [None if t is None else t.clone() for t in pool]
+    block_table = torch.randperm(pages, device=device, generator=generator).view(bs, pages // bs).to(torch.int32)
+    hot_table = block_table.clone()
+    # pages of both requests; the first and last slots are used, slot 1 holds only decoy data
+    for page, slot in zip(block_table.flatten()[[0, 2, 5, 7, 9]].tolist(), [0, 5, 2, 4, 3]):
+        hot_table[block_table == page] = pages + slot
+        for bank in (0, 1):
+            hot[bank][slot] = pool[bank][page]
+            hot_pool[bank][page] = decoy[bank][page]
+        if fmt.quantized:
+            page_rows, slot_rows = (slice(p * PAGE_SIZE, (p + 1) * PAGE_SIZE) for p in (page, slot))
+            for bank in (2, 3):
+                hot[bank][slot_rows] = pool[bank][page_rows]
+                hot_pool[bank][page_rows] = decoy[bank][page_rows]
+    # an entry just past the slab reads nothing, like an unmapped page
+    block_table[1, -1] = -1
+    hot_table[1, -1] = pages + slots
+
+    q = torch.randn(rows, ATTEND_Q_HEADS, dim, device=device, generator=generator).bfloat16()
+    token_to_req = (torch.arange(rows, device=device) % bs).to(torch.int32)
+    indices = torch.randint(0, pages // bs * PAGE_SIZE, (rows, width), device=device, generator=generator).to(torch.int32)
+    indices[:, ::7] = -1
+
+    def attend(caches, table, **kwargs):
+        return qsa_sparse_paged_attention(q, caches[0], caches[1], indices, table, token_to_req, kv_format=fmt, k_scale=caches[2], v_scale=caches[3], **kwargs)
+
+    expected_lse = torch.empty(rows, ATTEND_Q_HEADS, device=device)
+    expected = attend(pool, block_table, lse=expected_lse)
+    assert torch.equal(attend(pool, block_table), expected), "writing the lse changed the output"
+    lse = torch.empty_like(expected_lse)
+    out = attend(hot_pool, hot_table, lse=lse, hot=tuple(hot))
+    assert torch.equal(out, expected)
+    assert torch.equal(lse, expected_lse)
+
+
+@requires_cuda
+@pytest.mark.parametrize("rows", [3, 300], ids=["split", "no-split"])
+def test_fold_passes_over_disjoint_pages_equal_one_pass(rows: int):
+    """Two attend passes over disjoint pages, folded by the lse they report, give the pass over all pages.
+
+    Row 0 reads nothing at all and row 1 nothing in the first pass: the fold must keep both exact.
+    """
+    from freetoken.kernel.triton.qsa.attend import fold_attention_pass, qsa_sparse_paged_attention
+
+    device = torch.device("cuda")
+    generator = torch.Generator(device=device).manual_seed(rows)
+    pages, split_page, width = 8, 3, 300
+    heads, dim, group = ATTEND_KV_HEADS, ATTEND_DIM, ATTEND_Q_HEADS // ATTEND_KV_HEADS
+    k_cache, v_cache = (torch.randn(pages, PAGE_SIZE, heads, dim, device=device, generator=generator).bfloat16() for _ in range(2))
+    q = torch.randn(rows, ATTEND_Q_HEADS, dim, device=device, generator=generator).bfloat16()
+    indices = torch.randint(0, pages * PAGE_SIZE, (rows, width), device=device, generator=generator).to(torch.int32)
+    indices[0] = -1
+    indices[1] = torch.randint(split_page * PAGE_SIZE, pages * PAGE_SIZE, (width,), device=device, generator=generator)
+    block_table = torch.arange(pages, dtype=torch.int32, device=device).unsqueeze(0)
+    token_to_req = torch.zeros(rows, dtype=torch.int32, device=device)
+
+    def attend(table):
+        lse = torch.empty(rows, ATTEND_Q_HEADS, device=device)
+        return qsa_sparse_paged_attention(q, k_cache, v_cache, indices, table, token_to_req, lse=lse), lse
+
+    whole, whole_lse = attend(block_table)
+    keys = k_cache.view(-1, heads, dim)[indices.clamp_min(0).long()].float()
+    grouped = q.float().view(rows, heads, group, dim)
+    live = (indices >= 0)[:, None, None, :]
+    log2_scale = dim**-0.5 / math.log(2.0)
+    scores = (torch.einsum("rkgd,rnkd->rkgn", grouped, keys) * log2_scale).masked_fill(~live, -math.inf)
+    reference_lse = (torch.logsumexp(scores * math.log(2.0), dim=-1) / math.log(2.0)).view(rows, ATTEND_Q_HEADS)
+    # fp32 sums of 256 exact bf16 products in the kernel and here: each score is off by < 2^-15 of its |products| sum
+    magnitude = (torch.einsum("rkgd,rnkd->rkgn", grouped.abs(), keys.abs()) * log2_scale).masked_fill(~live, 0)
+    tolerance = 2.0**-15 * magnitude.amax(-1).view(rows, ATTEND_Q_HEADS) + 1e-6
+    assert ((whole_lse - reference_lse).abs() <= tolerance)[1:].all()
+    assert (whole_lse[0] == -math.inf).all() and not whole[0].any()
+
+    first = torch.where(block_table < split_page, block_table, -1)
+    second = torch.where(block_table >= split_page, block_table, -1)
+    (part, part_lse), (last, last_lse) = attend(first), attend(second)
+    assert (part_lse[:2] == -math.inf).all()
+    # NaN: an accumulator nothing was folded into yet must not be read
+    total = torch.full(q.shape, math.nan, device=device)
+    total_lse = torch.full_like(part_lse, -math.inf)
+    fold_attention_pass(total, total_lse, part, part_lse)
+    folded, folded_lse = total.clone(), total_lse.clone()
+    fold_attention_pass(folded, folded_lse, last, last_lse)
+
+    # the passes and the whole each round to bf16 once: 2^-9 of a value no larger than max |v|
+    atol = 2.0**-7 * v_cache.abs().max().item()
+    torch.testing.assert_close(folded, whole.float(), rtol=0, atol=atol)
+    assert ((folded_lse - whole_lse).abs() <= 2 * tolerance)[1:].all()
+    assert (folded_lse[0] == -math.inf).all() and not folded[0].any()
+
+    # the last pass may fold into its own output instead, leaving the accumulator as it was
+    before, before_lse = total.clone(), total_lse.clone()
+    fold_attention_pass(total, total_lse, last, last_lse, result=last)
+    torch.testing.assert_close(last.float(), whole.float(), rtol=0, atol=atol)
+    assert torch.equal(last[:2], whole[:2])
+    assert torch.equal(total, before) and torch.equal(total_lse, before_lse)
+
+
+# --------------------------------------------------------------------------------------
+# Decode hot cache over a host-placed pool (kernel/triton/qsa/residency.py, attention/qsa_host_decode.py)
+# --------------------------------------------------------------------------------------
+
+HOT_PAGE_BITS = (1 << 32) - 1
+
+
+def hot_tag(page: int, step: int) -> int:
+    return (step << 32) | (page + 1)
+
+
+def hot_tokens(pages, offsets=(1, 3)) -> list[int]:
+    """Ascending token indices, a few per logical page, like the selection's output."""
+    return [page * PAGE_SIZE + offset for page in sorted(pages) for offset in offsets]
+
+
+def hot_lanes(rows, block_table, seq_lens, pool_pages: int, warm: bool):
+    """Each lookup the resolve kernel makes: (request, logical page, physical page, in the pool, cacheable).
+
+    One per run of same-page tokens in a row; a page is cacheable when it lies wholly below the
+    request's final length (``seq_len`` less this forward's rows, or all of it after a prefill)."""
+    from collections import Counter
+
+    rows_per_req = Counter(request for request, _ in rows)
+    lanes = []
+    for request, tokens in rows:
+        final = seq_lens[request] if warm else max(seq_lens[request] - rows_per_req[request], 0)
+        previous = -1
+        for token in tokens:
+            page = token // PAGE_SIZE
+            if token >= 0 and (previous < 0 or previous // PAGE_SIZE != page) and page < len(block_table[request]):
+                physical = block_table[request][page]
+                in_pool = 0 <= physical < pool_pages
+                lanes.append((request, page, physical, in_pool, in_pool and page < final // PAGE_SIZE))
+            previous = token
+    return lanes
+
+
+def check_hot_step(lanes, pre, post, pool_pages: int, budget: int) -> dict:
+    """Check one resolve launch against the table rules, allowing only what its races allow.
+
+    Lane order decides which of several pages missing on one free slot claims it and which claims
+    fit the budget; a slot that is hit and also claimed by another page in one launch may be
+    reported as a hit or not. Everything else is determined. Returns what the launch did."""
+    from collections import defaultdict
+
+    slots, step = len(pre["tag"]), pre["step"]
+    allowed, hits, misses = {}, defaultdict(list), defaultdict(set)
+    for request, page, physical, in_pool, cacheable in lanes:
+        if not cacheable:
+            allowed[(request, page)] = {physical if in_pool else -1}
+            continue
+        slot = physical % slots
+        word = pre["tag"][slot]
+        if (word & HOT_PAGE_BITS) == physical + 1 and (word >> 32) != step:
+            hits[slot].append((request, page))
+            allowed[(request, page)] = {pool_pages + slot}
+        else:
+            misses[slot].add(physical)
+            allowed[(request, page)] = {physical}
+
+    def free(slot: int) -> bool:
+        word = pre["tag"][slot]
+        return word == 0 or (pre["used"][slot] < step - 1 and (word >> 32) != step)
+
+    candidates = {slot for slot in misses if free(slot) and pre["claim"][slot] == 0}
+    racing = candidates & hits.keys()
+    claims = post["count"] - pre["count"]
+    assert len(candidates - racing) <= claims <= len(candidates), f"{claims} claims for free slots {candidates}"
+    admitted = max(0, min(post["count"], budget) - pre["count"])
+    changed = {slot: post["tag"][slot] for slot in range(slots) if post["tag"][slot] != pre["tag"][slot]}
+    assert len(changed) == admitted, f"{len(changed)} slots retagged for {admitted} admitted claims"
+    for slot, word in changed.items():
+        assert slot in candidates and (word >> 32) == step and (word & HOT_PAGE_BITS) - 1 in misses[slot], f"slot {slot}"
+        assert post["claim"][slot] >= 1
+    if post["count"] <= budget:
+        assert candidates - racing <= changed.keys(), "a free slot with a miss was not claimed"
+    start = min(pre["count"], budget)
+    plan = set(zip(post["plan_src"][start : start + admitted], post["plan_dst"][start : start + admitted]))
+    assert plan == {((word & HOT_PAGE_BITS) - 1, slot) for slot, word in changed.items()}, "move list"
+    for slot in range(slots):
+        assert post["used"][slot] == (step if slot in hits or slot in changed else pre["used"][slot]), f"used[{slot}]"
+        if slot not in misses:
+            assert post["claim"][slot] == pre["claim"][slot]
+    for slot in changed.keys() & hits.keys():
+        for key in hits[slot]:
+            allowed[key].add((pre["tag"][slot] & HOT_PAGE_BITS) - 1)
+
+    xlat, expected = {}, pre["xlat"].clone()
+    for (request, page), values in allowed.items():
+        xlat[(request, page)] = expected[request, page] = int(post["xlat"][request, page])
+        assert xlat[(request, page)] in values, f"xlat[{request}, {page}] = {xlat[(request, page)]}, allowed {values}"
+    assert torch.equal(post["xlat"], expected), "an xlat entry no row selected changed"
+
+    queried, hit_count, loads = (after - before for before, after in zip(pre["stats"], post["stats"]))
+    sure_hits = sum(len(keys) for slot, keys in hits.items() if slot not in changed)
+    assert queried == sum(lane[3] for lane in lanes) and loads == admitted
+    assert sure_hits <= hit_count <= sure_hits + sum(len(hits[slot]) for slot in changed.keys() & hits.keys())
+    return {
+        "xlat": xlat,
+        "claims": claims,
+        "changed": changed,
+        "evicted": sum(1 for slot in changed if pre["tag"][slot]),
+        "hits": sum(value >= pool_pages for value in xlat.values()),
+        "step": step,
+    }
+
+
+class HotHarness:
+    """The last layer of a real QSAHostTier over random host bytes, stepped like decode forwards.
+
+    Every ``hot_begin_forward`` is checked against :meth:`begun`, every resolve against
+    ``check_hot_step``, and after every fill each tagged slot must hold its page's host bytes."""
+
+    def __init__(self, block_table, hot_pages: int, pool_pages: int, fmt_name: str = "none", width: int = 64, layers: int = 2):
+        from freetoken.kernel.pinned import alloc_pinned_tensor, mapped_cuda_view
+        from freetoken.kvcache.format import KV_FORMATS
+        from freetoken.kvcache.qsa_host_tier import QSAHostTier
+
+        device = self.device = torch.device("cuda")
+        fmt = KV_FORMATS[fmt_name]
+        heads, head_dim = 2, 64
+        self.generator = torch.Generator().manual_seed(0)
+        kv = alloc_pinned_tensor(2, layers, pool_pages, PAGE_SIZE, heads, fmt.elem_dim(head_dim), dtype=fmt.elem_tensor_dtype(torch.bfloat16))
+        scale = None
+        if fmt.quantized:
+            scale = alloc_pinned_tensor(2, layers, pool_pages * PAGE_SIZE, heads, fmt.scale_dim(head_dim), dtype=fmt.scale_store_dtype)
+        self.kv_bytes = kv.view(torch.uint8)
+        self.scale_bytes = None if scale is None else scale.view(torch.uint8)
+        for host in [b for b in (self.kv_bytes, self.scale_bytes) if b is not None]:
+            host.copy_(torch.randint(0, 256, host.shape, dtype=torch.uint8, generator=self.generator))
+        # the tier keeps raw addresses, so the aliases (which hold the host tensors) must outlive it
+        self.kv_alias = mapped_cuda_view(kv, device)
+        self.scale_alias = None if scale is None else mapped_cuda_view(scale, device)
+        self.tier = QSAHostTier(
+            self.kv_alias, self.scale_alias, fmt, head_dim=head_dim, hot_pages=hot_pages, stage_pages=0,
+            num_qo_heads=0, max_forward_rows=0, dtype=torch.bfloat16, device=device,
+        )
+        # the last layer: a wrong per-layer descriptor would copy another layer's bytes
+        self.layer = layers - 1
+        self.pool_pages, self.width, self.table_rows = pool_pages, width, block_table
+        self.block_table = torch.tensor(block_table, dtype=torch.int32, device=device)
+        self.xlat = torch.full(self.block_table.shape, -7, dtype=torch.int32, device=device)
+        self.plan_src = torch.full((hot_pages,), -7, dtype=torch.int32, device=device)
+        self.plan_dst = torch.full((hot_pages,), -7, dtype=torch.int32, device=device)
+        self.copy_len = torch.zeros(1, dtype=torch.int64, device=device)
+        self.graph = None
+
+    def state(self) -> dict:
+        tier, layer = self.tier, self.layer
+        return {
+            "tag": tier.tagword[layer].tolist(),
+            "used": tier.used[layer].tolist(),
+            "claim": tier.claimcnt[layer].tolist(),
+            "count": int(tier.count[layer]),
+            "step": int(tier.step),
+            "tags": tier.tagword.tolist(),
+            "claims": tier.claimcnt.tolist(),
+            "counts": tier.count.tolist(),
+            "plan_src": self.plan_src.tolist(),
+            "plan_dst": self.plan_dst.tolist(),
+            "xlat": self.xlat.cpu(),
+            "stats": tier.stats[layer].tolist(),
+        }
+
+    def begun(self, before: dict, out_loc) -> dict:
+        """What ``hot_begin_forward`` must leave: the next step, no claims, no entry for a page the forward writes."""
+        tags = [list(row) for row in before["tags"]]
+        for loc in out_loc:
+            page = loc // PAGE_SIZE
+            for row in tags:
+                if (row[page % len(row)] & HOT_PAGE_BITS) == page + 1:
+                    row[page % len(row)] = 0
+        layers, slots = len(tags), len(tags[0])
+        return dict(
+            before, tag=tags[self.layer], tags=tags, step=before["step"] + 1, count=0, counts=[0] * layers,
+            claim=[0] * slots, claims=[[0] * slots for _ in range(layers)],
+        )
+
+    def write_host(self, out_loc) -> None:
+        """This forward's K/V stores: fresh bytes in every layer and bank of each written token row."""
+        if not len(out_loc):
+            return
+        locs = torch.tensor(out_loc)
+        pages, offsets = locs // PAGE_SIZE, locs % PAGE_SIZE
+        rows = self.kv_bytes[:, :, pages, offsets]
+        self.kv_bytes[:, :, pages, offsets] = torch.randint(0, 256, rows.shape, dtype=torch.uint8, generator=self.generator)
+        if self.scale_bytes is not None:
+            rows = self.scale_bytes[:, :, locs]
+            self.scale_bytes[:, :, locs] = torch.randint(0, 256, rows.shape, dtype=torch.uint8, generator=self.generator)
+
+    def inputs(self, rows, seq_lens) -> tuple:
+        indices = torch.full((len(rows), self.width), -1, dtype=torch.int32)
+        for row, (_, tokens) in enumerate(rows):
+            indices[row, : len(tokens)] = torch.tensor(tokens, dtype=torch.int32)
+        requests = [request for request, _ in rows]
+        assert requests == sorted(requests), "rows are grouped by request"
+        cu_seqlens = [0]
+        for request in range(len(self.table_rows)):
+            cu_seqlens.append(cu_seqlens[-1] + requests.count(request))
+        def on_device(values):
+            return torch.tensor(values, dtype=torch.int32).to(self.device)
+
+        return indices.to(self.device), on_device(requests), on_device(seq_lens), on_device(cu_seqlens)
+
+    def resolve(self, indices, token_to_req, seq_lens, cu_seqlens, budget: int, warm: bool = False) -> None:
+        from freetoken.kernel.triton.qsa.residency import qsa_hot_resolve
+
+        tier, layer = self.tier, self.layer
+        qsa_hot_resolve(
+            indices, token_to_req, self.block_table, seq_lens, cu_seqlens,
+            tier.tagword[layer], tier.used[layer], tier.claimcnt[layer], tier.step,
+            self.xlat, self.plan_src, self.plan_dst, tier.count[layer : layer + 1],
+            num_pool_pages=self.pool_pages, page_size=PAGE_SIZE, budget=budget, warm=warm, stats=tier.stats[layer],
+        )
+
+    def fill(self, budget: int) -> None:
+        from freetoken.attention.qsa_host_decode import hot_fill
+
+        hot_fill(self.tier, self.layer, self.plan_src, self.plan_dst, self.copy_len, budget)
+
+    def capture(self, rows: int, tokens: int, budget: int) -> None:
+        """Replay every later step from one captured graph of begin, resolve and fill over static inputs."""
+        from freetoken.kernel.triton.qsa.residency import hot_begin_forward
+
+        int32 = dict(dtype=torch.int32, device=self.device)
+        bs = len(self.table_rows)
+        self.static = {
+            "indices": torch.full((rows, self.width), -1, **int32),
+            "token_to_req": torch.zeros(rows, **int32),
+            "seq_lens": torch.zeros(bs, **int32),
+            "cu_seqlens": torch.zeros(bs + 1, **int32),
+            "out_loc": torch.full((tokens,), -1, **int32),
+        }
+        static = self.static
+
+        def run():
+            hot_begin_forward(self.tier, static["out_loc"])
+            self.resolve(static["indices"], static["token_to_req"], static["seq_lens"], static["cu_seqlens"], budget)
+            self.fill(budget)
+
+        side = torch.cuda.Stream()
+        side.wait_stream(torch.cuda.current_stream())
+        with torch.cuda.stream(side):
+            run()
+        torch.cuda.current_stream().wait_stream(side)
+        torch.cuda.synchronize()
+        self.tier.reset()
+        self.graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(self.graph):
+            run()
+
+    def step(self, rows, seq_lens, out_loc=(), budget: int = 2, warm: bool = False, begin: bool = True, fill: bool = True) -> dict:
+        from freetoken.kernel.triton.qsa.residency import hot_begin_forward
+
+        self.write_host(out_loc)
+        before = self.state()
+        inputs = self.inputs(rows, seq_lens)
+        if self.graph is not None:
+            assert begin and fill and not warm
+            for name, value in zip(("indices", "token_to_req", "seq_lens", "cu_seqlens"), inputs):
+                self.static[name].copy_(value)
+            self.static["out_loc"].fill_(-1)
+            self.static["out_loc"][: len(out_loc)] = torch.tensor(out_loc, dtype=torch.int32)
+            self.graph.replay()
+            pre = self.begun(before, out_loc)
+        else:
+            pre = before
+            if begin:
+                hot_begin_forward(self.tier, torch.tensor(out_loc, dtype=torch.int32, device=self.device))
+                pre = self.state()
+                expected = self.begun(before, out_loc)
+                for key in ("tags", "claims", "counts", "step"):
+                    assert pre[key] == expected[key], f"hot_begin_forward left {key} wrong"
+            self.resolve(*inputs, budget, warm)
+        post = self.state()
+        others = [row for layer, row in enumerate(post["tags"]) if layer != self.layer]
+        assert others == [row for layer, row in enumerate(pre["tags"]) if layer != self.layer], "resolve wrote another layer"
+        result = check_hot_step(hot_lanes(rows, self.table_rows, seq_lens, self.pool_pages, warm), pre, post, self.pool_pages, budget)
+        if fill:
+            if self.graph is None:
+                self.fill(budget)
+            assert int(self.copy_len) == min(post["count"], budget)
+            self.assert_slots_hold_their_pages()
+        return result
+
+    def assert_slots_hold_their_pages(self) -> None:
+        tier, layer, slots = self.tier, self.layer, self.tier.hot_pages
+        banks = [(tier.hot_k[layer], self.kv_bytes[0, layer]), (tier.hot_v[layer], self.kv_bytes[1, layer])]
+        if self.scale_bytes is not None:
+            banks += [(tier.hot_k_scale[layer], self.scale_bytes[0, layer]), (tier.hot_v_scale[layer], self.scale_bytes[1, layer])]
+        filled = [(slot, (word & HOT_PAGE_BITS) - 1) for slot, word in enumerate(tier.tagword[layer].tolist()) if word]
+        for hot, host in banks:
+            hot_pages = hot.cpu().view(torch.uint8).reshape(slots, -1)
+            host_pages = host.reshape(self.pool_pages, -1)
+            for slot, page in filled:
+                assert torch.equal(hot_pages[slot], host_pages[page]), f"slot {slot} does not hold page {page}'s bytes"
+
+
+@requires_cuda
+def test_hot_resolve_follows_the_claim_rules():
+    """Hit, miss, the decode row's page, a slot hit last step, an idle one, one claim for a page two
+    rows share, one for two pages on one slot, and the budget; each launch also passes check_hot_step."""
+    pool = 320
+    # logical page p of either request sits on slot p % 8, so the same page of both requests collides
+    table = [[8 * (p + 1) + p % 8 for p in range(16)], [128 + 9 * p for p in range(16)]]
+    h = HotHarness(table, hot_pages=8, pool_pages=pool)
+
+    seq = [3 * PAGE_SIZE + 5, 6 * PAGE_SIZE + 1]
+    rows = [(0, hot_tokens([0, 1, 2, 3])), (1, hot_tokens([4]))]
+    first = h.step(rows, seq, budget=4)
+    # request 0's page 3 holds its decode row: read in place, never cached, although its slot is free
+    assert first["changed"] == {0: hot_tag(8, first["step"]), 1: hot_tag(17, first["step"]), 2: hot_tag(26, first["step"]), 4: hot_tag(164, first["step"])}
+    assert first["xlat"] == {(0, 0): 8, (0, 1): 17, (0, 2): 26, (0, 3): 35, (1, 4): 164}
+
+    again = h.step(rows, seq, budget=4)
+    assert again["claims"] == 0
+    assert again["xlat"] == {(0, 0): pool, (0, 1): pool + 1, (0, 2): pool + 2, (0, 3): 35, (1, 4): pool + 4}
+
+    # slot 1 was hit last step: request 1's page 1 reads in place, then takes the slot once it sat idle a step
+    rows = [(0, hot_tokens([0])), (1, hot_tokens([1]))]
+    kept = h.step(rows, seq, budget=4)
+    assert kept["claims"] == 0 and kept["xlat"] == {(0, 0): pool, (1, 1): 137}
+    taken = h.step(rows, seq, budget=4)
+    assert taken["changed"] == {1: hot_tag(137, taken["step"])}
+    # a slot claimed last step is kept too
+    held = h.step([(0, hot_tokens([1])), (1, hot_tokens([1]))], seq, budget=4)
+    assert held["claims"] == 0 and held["xlat"] == {(0, 1): 17, (1, 1): pool + 1}
+
+    # two verify rows share request 1's page 5; request 0's pages 6 and 14 collide on slot 6
+    seq = [15 * PAGE_SIZE + 5, 6 * PAGE_SIZE + 5]
+    shared = h.step([(0, hot_tokens([6, 14])), (1, hot_tokens([5])), (1, hot_tokens([5, 6]))], seq, budget=4)
+    assert shared["claims"] == 2 and shared["changed"][5] == hot_tag(173, shared["step"])
+    assert (shared["changed"][6] & HOT_PAGE_BITS) - 1 in (62, 126)
+    assert shared["xlat"] == {(0, 6): 62, (0, 14): 126, (1, 5): 173, (1, 6): 182}
+
+    # four free slots miss under a budget of two: all four claim, two load
+    capped = h.step([(0, hot_tokens([3, 7, 10, 12]))], [16 * PAGE_SIZE + 5, 0], budget=2)
+    assert capped["claims"] == 4 and len(capped["changed"]) == 2
+
+
+@requires_cuda
+@pytest.mark.parametrize("fmt_name", ["none", "nvfp4"])
+@pytest.mark.parametrize("graph", [False, True], ids=["eager", "graph"])
+def test_hot_cache_tracks_the_reference_over_many_steps(fmt_name: str, graph: bool):
+    """Four slots and a budget of two for 30 steps: 12 of three requests contending, then a new owner
+    rewrites one request's pages, then 18 where one request at a time selects three pages, so every
+    switch evicts the last one's slots. Every launch matches check_hot_step and every filled slot
+    holds its page's host bytes, also under graph replay."""
+    import random
+
+    rng = random.Random(7)
+    bs, pages, pool = 3, 12, 48
+    table = torch.randperm(pool, generator=torch.Generator().manual_seed(7))[: bs * pages].view(bs, pages).tolist()
+    # wide enough that a dense row crosses the kernel's 512-column tiles
+    h = HotHarness(table, hot_pages=4, pool_pages=pool, fmt_name=fmt_name, width=1100)
+    if graph:
+        h.capture(rows=2 * bs, tokens=pages * PAGE_SIZE + 2 * bs, budget=2)
+    seq = [rng.randrange(9 * PAGE_SIZE + 1, 10 * PAGE_SIZE)] + [rng.randrange(3 * PAGE_SIZE, 6 * PAGE_SIZE) for _ in range(bs - 1)]
+    hits = evicted = 0
+    focus = [[] for _ in range(bs)]
+    for step in range(30):
+        out_loc = []
+        if step == 12:
+            # request 2's pages go to a new owner, whose prefill rewrites all of them
+            seq[2] = rng.randrange(2 * PAGE_SIZE, 3 * PAGE_SIZE)
+            out_loc += [table[2][p] * PAGE_SIZE + offset for p in range(pages) for offset in range(PAGE_SIZE)]
+        phase = (step - 12) // 3 if step >= 12 else None
+        rows = []
+        for request in range(bs):
+            count = 2 if graph else rng.randint(1, 3)
+            seq[request] += count
+            out_loc += [table[request][pos // PAGE_SIZE] * PAGE_SIZE + pos % PAGE_SIZE for pos in range(seq[request] - count, seq[request])]
+            live = -(-seq[request] // PAGE_SIZE)
+            if phase is None and (step % 3 == 0 or not focus[request]):
+                focus[request] = rng.sample(range(live), min(live, 5))
+            if phase is not None and (step - 12) % 3 == 0:
+                # only the active request selects cached pages; the others read their decode page in place
+                final = range(max(live - 2, 1))
+                focus[request] = rng.sample(final, min(len(final), 3)) if phase % bs == request else [live - 1]
+            for row in range(count):
+                if phase is None and request == 0 and row == 0 and step % 4 == 0:
+                    # 60 tokens of each of nine full pages: a page's run straddles column 512
+                    chosen = sorted(rng.sample(range(live - 1), 9))
+                    tokens = [p * PAGE_SIZE + offset for p in chosen for offset in range(60)]
+                else:
+                    chosen = set(focus[request])
+                    if phase is None:
+                        chosen = set(focus[request][: rng.randint(1, len(focus[request]))]) | set(rng.sample(range(live), min(live, 2)))
+                    tokens = []
+                    for p in sorted(chosen):
+                        room = min(PAGE_SIZE, seq[request] - p * PAGE_SIZE)
+                        tokens += [p * PAGE_SIZE + offset for offset in sorted(rng.sample(range(room), rng.randint(1, room)))]
+                rows.append((request, tokens))
+        result = h.step(rows, seq, out_loc, budget=2)
+        hits += result["hits"]
+        evicted += result["evicted"] if phase is not None else 0
+    assert evicted >= 4 and hits >= 10, (evicted, hits)
+
+
+@requires_cuda
+def test_hot_write_invalidates_the_page():
+    """A cached page that a forward writes (a freed page's new owner) misses from that forward on and is loaded again with its new bytes."""
+    h = HotHarness([[5, 6, 7]], hot_pages=4, pool_pages=16)
+    rows, seq = [(0, hot_tokens([0, 1]))], [2 * PAGE_SIZE + 1]
+    h.step(rows, seq)
+    assert h.step(rows, seq)["xlat"] == {(0, 0): 16 + 1, (0, 1): 16 + 2}
+    rewritten = h.step(rows, seq, out_loc=[5 * PAGE_SIZE + 9])
+    assert rewritten["xlat"] == {(0, 0): 5, (0, 1): 16 + 2}
+    assert rewritten["changed"] == {1: hot_tag(5, rewritten["step"])}
+
+
+@requires_cuda
+def test_hot_entry_loaded_this_step_is_not_a_hit():
+    """A slot claimed earlier in a forward gets its bytes only at that layer's fill, so a later lookup in the same forward reads in place."""
+    h = HotHarness([[5, 6, 7]], hot_pages=4, pool_pages=16)
+    rows, seq = [(0, hot_tokens([0]))], [2 * PAGE_SIZE + 1]
+    first = h.step(rows, seq, fill=False)
+    assert first["changed"] == {1: hot_tag(5, first["step"])}
+    # a second launch in the same forward, like the next warm-up segment
+    second = h.step(rows, seq, begin=False)
+    assert second["xlat"] == {(0, 0): 5} and second["claims"] == 0
+    assert h.step(rows, seq)["xlat"] == {(0, 0): 16 + 1}
+
+
+@requires_cuda
+def test_hot_warmup_prefers_the_newest_rows():
+    """A finished prefill warms the cache newest rows first: where an older row's page shares a slot
+    with a newer row's, the newer page is loaded; rows before the last 512, and a request whose
+    prefill goes on, load nothing."""
+    from types import SimpleNamespace
+
+    from freetoken.attention.qsa_host_decode import warm_from_prefill
+    from freetoken.kernel.triton.qsa.residency import hot_begin_forward
+
+    # request 0's pages 0..3 sit on slots 1, 1, 2, 3; request 1's page 0 on slot 0
+    table = [[5, 9, 10, 7, 16, 17, 18, 19, 20, 21], [12, 22, 23, 24, 25, 26, 27, 28, 29, 30]]
+    h = HotHarness(table, hot_pages=4, pool_pages=32, width=8)
+    # rows of request 0, oldest first: 88 before the last 512, then the oldest 256, 192 more, the newest 64
+    pages = [3] * 88 + [2] * 256 + [1] * 192 + [0] * 64 + [0] * 100
+    indices = torch.tensor([hot_tokens([p]) + [-1] * 6 for p in pages], dtype=torch.int32, device=h.device)
+    token_to_req = torch.tensor([0] * 600 + [1] * 100, dtype=torch.int32, device=h.device)
+    md = SimpleNamespace(
+        qo_indptr_cpu=torch.tensor([0, 600, 700], dtype=torch.int32),
+        block_table=h.block_table,
+        seq_lens=torch.tensor([600, 100], dtype=torch.int32, device=h.device),
+        cu_seqlens=torch.tensor([0, 600, 700], dtype=torch.int32, device=h.device),
+        token_to_req=token_to_req,
+    )
+    pool = SimpleNamespace(_dense=lambda layer_id: layer_id, k_cache=lambda layer_id: h.kv_alias[0, layer_id])
+    backend = SimpleNamespace(kvcache=pool, page_size=PAGE_SIZE)
+    batch = SimpleNamespace(reqs=[SimpleNamespace(can_decode=True), SimpleNamespace(can_decode=False)])
+
+    hot_begin_forward(h.tier, torch.empty(0, dtype=torch.int32, device=h.device))
+    warm_from_prefill(backend, h.tier, indices, h.layer, md, batch)
+    step = int(h.tier.step)
+    assert h.tier.tagword[h.layer].tolist() == [0, hot_tag(5, step), hot_tag(10, step), 0]
+    h.assert_slots_hold_their_pages()

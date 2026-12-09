@@ -36,6 +36,12 @@ class EngineConfig:
     kv_cache_dtype: str = "auto"
     # --indexer-kv-dtype: "auto" keeps the indexer key cache in the compute dtype
     indexer_kv_dtype: str = "auto"
+    # --kv-placement: "host" keeps the QSA pool's K/V in pinned host memory, read in place over PCIe
+    kv_placement: str = "device"
+    # --kv-hot-tokens / --kv-stage-tokens: a host-placed pool's per-layer device hot cache and prefill window in
+    # tokens; None is auto, which _adjust_config resolves (both are 0 on the device)
+    kv_hot_tokens: int | None = None
+    kv_stage_tokens: int | None = None
     # --mamba-ssm-cache-dtype: storage dtype of the linear-attention recurrent state; None takes FREETOKEN_MAMBA_SSM_DTYPE (default float32)
     mamba_ssm_cache_dtype: str | None = None
     moe_strategy: str = "auto"
