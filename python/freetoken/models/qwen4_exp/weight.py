@@ -267,9 +267,9 @@ def iter_weights(
     Fusions, per role: attention q|k|v -> ``qkv_proj``; GDN ``in_proj_{qkv,z,b,a}`` -> ``in_proj``, or ``in_proj_qkvz`` + ``in_proj_ba`` when qkv|z is quantized; shared-expert gate|up -> ``gate_up_proj``; each per-layer HC's ``input_mix_weight_down`` | ``block_inject_weight`` -> a zero-padded ``input_mix_weight_down_block_inject``.
     ``include_moe_experts`` yields a bf16 checkpoint's stacked ``experts.{gate_up_proj,down_proj}`` as stored; block-fp8 and NVFP4 experts come from the expert-bank reader.
     """
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen4_exp weight loading supports TP=1 only")
     hf_config = cached_load_hf_config(model_path)
+    if get_tp_info().size > 1 and (include_vision or hf_config.model_type != "qwen4_exp"):
+        raise NotImplementedError("qwen4_exp tensor-parallel weight loading requires Qwen3.8 Flash Next in text-only mode")
     stacked = include_moe_experts and parse_config(hf_config).expert_quant == "none"
     if not include_non_moe and not stacked:
         return

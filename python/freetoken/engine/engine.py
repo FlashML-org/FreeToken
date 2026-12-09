@@ -563,6 +563,7 @@ class Engine:
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
+        set_rope_device(self.device)  # expert placement also constructs the model on the meta device
         # the routed experts split across the TP ranks, their input all-reduced by attention
         self.split_experts = (
             self._place_experts(config)
@@ -571,7 +572,6 @@ class Engine:
         )
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)
@@ -2067,11 +2067,21 @@ def _validate_parallel(config: EngineConfig, tp: ParallelGroup) -> bool:
         return False
     from freetoken.models.register import validate_parallel
 
-    return validate_parallel(
+    uses_shards = validate_parallel(
         config.model_config,
         tp,
         model_path=None if config.use_dummy_weight else config.model_path,
     )
+    if uses_shards and config.model_config.model_type == "qwen4_exp":
+        if config.cuda_graph_bs or (config.cuda_graph_max_bs or 0) > 0:
+            raise ValueError("Qwen3.8 TP2 uses eager decode; pass --cuda-graph-max-bs 0")
+        if config.moe_strategy not in ("auto", "offload") or config.moe_cpu_layers:
+            raise ValueError("Qwen3.8 TP2 requires --moe-strategy offload with GPU expert execution")
+        if config.dtype != torch.bfloat16 or config.kv_format != NONE:
+            raise ValueError("Qwen3.8 TP2 requires --dtype bfloat16 --kv-cache-dtype auto")
+        object.__setattr__(config, "cuda_graph_max_bs", 0)
+        object.__setattr__(config, "moe_strategy", "offload")
+    return uses_shards
 
 
 def _meta_model(config: EngineConfig, decode_target: str):

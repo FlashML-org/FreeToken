@@ -3,8 +3,9 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
+from freetoken.distributed import ParallelGroup, ShardSpec
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated, LinearRowParallel
 from freetoken.layers.quantization import QuantConfig
 
 
@@ -32,8 +33,17 @@ class GatedDeltaNet(BaseOP):
         self, hidden_size, num_k_heads, num_v_heads, head_k_dim, head_v_dim,
         conv_kernel_size, rms_norm_eps, layer_id, output_gate: str = "silu",
         *, quant_config: QuantConfig | None = None, prefix: str = "", out_heads_tiled: bool = False,
+        group: ParallelGroup | None = None,
     ):
         self.layer_id = layer_id
+        tp_size = group.size if group is not None else 1
+        full_key_dim = num_k_heads * head_k_dim
+        full_value_dim = num_v_heads * head_v_dim
+        full_v_heads = num_v_heads
+        if num_k_heads % tp_size or num_v_heads % tp_size:
+            raise ValueError(f"GDN heads {num_k_heads}/{num_v_heads} cannot split over TP={tp_size}")
+        num_k_heads //= tp_size
+        num_v_heads //= tp_size
         self._out_heads_tiled = out_heads_tiled
         # The fla chunk/decode kernels read+write the recurrent state and the per-chunk h as
         # [V, K] while the LinearStatePool declares it [K, V]; these coincide (and the
@@ -54,6 +64,8 @@ class GatedDeltaNet(BaseOP):
         self._split_in_proj = (
             quant_config is not None and quant_config.scheme_for(f"{prefix}.in_proj_qkvz") is not None
         )
+        if tp_size > 1 and self._split_in_proj:
+            raise ValueError("GDN head sharding requires an unquantized input projection")
 
         self._in_proj_split = [self.conv_dim, self.value_dim, num_v_heads, num_v_heads]
         if self._split_in_proj:
@@ -67,9 +79,14 @@ class GatedDeltaNet(BaseOP):
             )
         else:
             # Fused input projection (one GEMM instead of four): qkv | z | b | a.
+            # Shard Q, K and V separately within the conv segment.
+            sizes = (
+                [full_key_dim, full_key_dim, full_value_dim, full_value_dim, full_v_heads, full_v_heads]
+                if tp_size > 1 else self._in_proj_split
+            )
             self.in_proj = LinearColParallelMerged(
-                hidden_size, self._in_proj_split, has_bias=False,
-                quant_config=quant_config, prefix=f"{prefix}.in_proj",
+                hidden_size, sizes, has_bias=False,
+                quant_config=quant_config, prefix=f"{prefix}.in_proj", group=group,
             )
         self.conv1d = _DepthwiseConv1d(self.conv_dim, conv_kernel_size)
         # Recurrence-gating params kept in fp32 (exp/softplus is precision-sensitive,
@@ -79,10 +96,21 @@ class GatedDeltaNet(BaseOP):
         self.dt_bias = torch.empty(num_v_heads, dtype=torch.float32)
         self.A_log = torch.empty(num_v_heads, dtype=torch.float32)
         self.norm = GatedRMSNorm(head_v_dim, eps=rms_norm_eps, activation=output_gate)
-        self.out_proj = LinearReplicated(
-            self.value_dim, hidden_size, has_bias=False,
-            quant_config=quant_config, prefix=f"{prefix}.out_proj",
-        )
+        if tp_size > 1:
+            self.conv1d.register_shard("weight", ShardSpec(0, (
+                (full_key_dim, True), (full_key_dim, True), (full_value_dim, True),
+            )))
+            self.register_shard("dt_bias", ShardSpec(0))
+            self.register_shard("A_log", ShardSpec(0))
+            self.out_proj = LinearRowParallel(
+                full_value_dim, hidden_size, has_bias=False,
+                quant_config=quant_config, prefix=f"{prefix}.out_proj", group=group,
+            )
+        else:
+            self.out_proj = LinearReplicated(
+                self.value_dim, hidden_size, has_bias=False,
+                quant_config=quant_config, prefix=f"{prefix}.out_proj",
+            )
 
     def _gate_params(self, a: torch.Tensor, b: torch.Tensor):
         beta = b.sigmoid()

@@ -1011,3 +1011,58 @@ def test_gguf_tokenizer_matches_the_compat_tokenizer_json():
     want, got = Tokenizer.from_file(os.path.join(model, "tokenizer-compat", "tokenizer.json")), load_gguf_tokenizer(gguf)
     for text in QWEN4_TOKENIZER_TEXTS:
         assert got.encode(text, add_special_tokens=False) == want.encode(text, add_special_tokens=False).ids, text
+
+
+@pytest.mark.parametrize("rank", [0, 1])
+def test_tp2_fused_weights_keep_rank_local_segments(checkpoint_nvfp4, rank):
+    from freetoken.distributed import ParallelGroup, collect_shard_specs, parallel_state
+    from freetoken.engine.config import EngineConfig
+    from freetoken.engine.engine import _validate_parallel
+    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+    from freetoken.models.qwen4_exp.attention import Qwen4ExpAttention
+    from freetoken.models.qwen4_exp.model import build_linear_mixer
+
+    folder, raw = checkpoint_nvfp4
+    weights = _load(folder, vision=False)
+    tp = ParallelGroup(rank, 2)
+    config = EngineConfig(model_path=folder, tp_info=tp, dtype=torch.bfloat16,
+                          mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)))
+    assert _validate_parallel(config, tp)
+    assert config.cuda_graph_max_bs == 0 and config.moe_strategy == "offload"
+    gdn_key = "model.layers.0.linear_attn"
+    qsa_key = "model.layers.1.self_attn"
+    with parallel_state(tp=tp), torch.device("meta"):
+        gdn = build_linear_mixer(config.model_config, 0, gdn_key)
+        qsa = Qwen4ExpAttention(config.model_config, 1, prefix=qsa_key)
+    gdn_spec = collect_shard_specs(gdn)["in_proj.weight"]
+    qsa_spec = collect_shard_specs(qsa)["qkv_proj.weight"]
+    raw_gdn = "model.language_model.layers.0.linear_attn"
+    qkv = raw[f"{raw_gdn}.in_proj_qkv.weight"]
+    parts = [*qkv.split([KH * HD, KH * HD, VH * HD]), *(raw[f"{raw_gdn}.in_proj_{p}.weight"] for p in ("z", "b", "a"))]
+    assert torch.equal(gdn_spec.slice(weights[f"{gdn_key}.in_proj.weight"], rank, 2),
+                       torch.cat([part.chunk(2)[rank] for part in parts]))
+    raw_qsa = "model.language_model.layers.1.self_attn"
+    qg, k, v = (raw[f"{raw_qsa}.{p}_proj.weight"] for p in ("q", "k", "v"))
+    assert torch.equal(qsa_spec.slice(weights[f"{qsa_key}.qkv_proj.weight"], rank, 2),
+                       torch.cat([part.chunk(2)[rank] for part in (qg, k, v)]))
+
+
+@pytest.mark.parametrize(("overrides", "flag"), [
+    ({"cuda_graph_max_bs": 1}, "--cuda-graph-max-bs 0"),
+    ({"cuda_graph_bs": [1]}, "--cuda-graph-max-bs 0"),
+    ({"moe_strategy": "hybrid"}, "--moe-strategy offload"),
+    ({"moe_cpu_layers": "auto"}, "--moe-strategy offload"),
+    ({"kv_cache_dtype": "fp8_per_token_head"}, "--kv-cache-dtype auto"),
+])
+def test_tp2_rejects_unsupported_execution_modes(checkpoint_nvfp4, overrides, flag):
+    from freetoken.distributed import ParallelGroup
+    from freetoken.engine.config import EngineConfig
+    from freetoken.engine.engine import _validate_parallel
+    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
+
+    folder, _ = checkpoint_nvfp4
+    tp = ParallelGroup(0, 2)
+    config = EngineConfig(model_path=folder, tp_info=tp, dtype=torch.bfloat16,
+                          mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), **overrides)
+    with pytest.raises(ValueError, match=flag):
+        _validate_parallel(config, tp)
