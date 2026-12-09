@@ -51,8 +51,8 @@ class LinearKernel(ABC):
     def apply(self, layer: Any, x: torch.Tensor) -> torch.Tensor: ...
 
 
-# (size, ways) parts of a fused dim: cut into ways slices (1 stays whole; ways < tp replicates across tp // ways ranks)
-Segments = tuple[tuple[int, int], ...]
+# (size, max_ways) parts of a fused dim: None splits across all ranks, 1 stays whole, k > 1 cuts into min(k, tp) slices
+Segments = tuple[tuple[int, int | None], ...]
 
 
 class LinearMethod(QuantMethod):
@@ -89,5 +89,5 @@ class LinearMethod(QuantMethod):
             n = t.shape[dim]
             if any(size * n % local for size, _ in segments):
                 raise ValueError(f"{layer.prefix}: parts {segments} do not map onto the {n} entries of {name} dim {dim}")
-            layout[name] = (dim, tuple((size * n // local, ways) for size, ways in segments))
+            layout[name] = (dim, tuple((size * n // local, max_ways) for size, max_ways in segments))
         return layout

@@ -52,10 +52,10 @@ assert [n.removesuffix("_proj") for n, _, _ in KDA_IN_PROJ[: len(KDA_CONV)]] == 
 ]
 
 
-def kda_segments(table, num_heads: int, head_dim: int, ways: int = 1) -> Segments:
-    """(rows, ways) of each segment of a fused KDA projection over ``num_heads`` heads."""
+def kda_segments(table, num_heads: int, head_dim: int) -> Segments:
+    """(rows, max_ways) of each segment of a fused KDA projection over ``num_heads`` heads."""
     rows = {"proj": num_heads * head_dim, "heads": num_heads, "head_dim": head_dim}
-    return tuple((rows[kind], ways if split else 1) for _, kind, split in table)
+    return tuple((rows[kind], None if split else 1) for _, kind, split in table)
 
 
 class _KdaInProjLinear(_LinearTPImpl):
@@ -72,7 +72,10 @@ class _KdaInProjLinear(_LinearTPImpl):
         prefix: str = "",
     ):
         group = get_parallel().tp
-        tp_output_sizes = [div_even(rows, ways) for rows, ways in segments]
+        tp_output_sizes = [
+            div_even(rows, group.size if max_ways is None else min(max_ways, group.size))
+            for rows, max_ways in segments
+        ]
         super().__init__(
             input_size, sum(rows for rows, _ in segments), input_size, sum(tp_output_sizes), has_bias=False,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
@@ -108,7 +111,7 @@ class Glm5NextKDA(BaseOP):
         self.scale = self.head_dim**-0.5
 
         p, h, d = self.proj_size, self.num_heads, self.head_dim
-        full_in_proj = kda_segments(KDA_IN_PROJ, args.linear_num_heads, d, tp.size)
+        full_in_proj = kda_segments(KDA_IN_PROJ, args.linear_num_heads, d)
         # one fused input GEMM over q|k|v|b|f_a|g_a (KDA_IN_PROJ): this rank's heads of q|k|v|b, the whole f_a|g_a
         self._in_proj_split = [rows for rows, _ in kda_segments(KDA_IN_PROJ, h, d)]
         # the forward reads q|k|v as the one conv stream, then b, f_a, g_a
@@ -128,7 +131,7 @@ class Glm5NextKDA(BaseOP):
             d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj",
         )
         self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size)
-        self.conv1d.register_shard("weight", ShardSpec(0, kda_segments(KDA_CONV, args.linear_num_heads, d, tp.size)))
+        self.conv1d.register_shard("weight", ShardSpec(0, kda_segments(KDA_CONV, args.linear_num_heads, d)))
         # Gate params stay fp32 (exp/sigmoid precision; the kernels read fp32).
         # models/weight.py exempts *.A_log / *.dt_bias from the model-dtype downcast.
         self.A_log = torch.empty(h, dtype=torch.float32)

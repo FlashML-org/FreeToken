@@ -110,14 +110,33 @@ def test_axis_and_segmented_shard_specs():
     assert torch.equal(torch.cat([s0, s1], dim=0), t)
     assert s0.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
 
-    seg = ShardSpec(0, ((2, 2), (2, 2), (2, 1)))
+    seg = ShardSpec(0, ((2, None), (2, None), (2, 1)))
     r0 = seg.slice(t, 0, 2)
     r1 = seg.slice(t, 1, 2)
     assert torch.equal(r0, torch.cat([t[0:1], t[2:3], t[4:6]], dim=0))
     assert torch.equal(r1, torch.cat([t[1:2], t[3:4], t[4:6]], dim=0))
 
     with pytest.raises(ValueError, match="expected 6"):
-        ShardSpec(0, ((2, 2), (4, 2))).slice(t[:5], 0, 2)
+        ShardSpec(0, ((2, None), (4, None))).slice(t[:5], 0, 2)
+
+    # max_ways splits evenly when >= size, replicates when < size, and rejects non-dividing pairs
+    big = torch.arange(24, dtype=torch.float32).view(12, 2)
+    assert torch.equal(ShardSpec(0, ((12, 4),)).slice(big, 1, 2), big[6:12])
+    with pytest.raises(ValueError, match="6 units"):
+        ShardSpec(0, ((12, 6),)).slice(big, 0, 4)
+
+    # __post_init__ rejects invalid part sizes, max_ways (including bools), and once + parts/axis
+    for bad in (
+        lambda: ShardSpec(0, ((4, 0),)),
+        lambda: ShardSpec(0, ((4, -2),)),
+        lambda: ShardSpec(0, ((4, True),)),
+        lambda: ShardSpec(0, ((4, False),)),
+        lambda: ShardSpec(0, ((0, None),)),
+        lambda: ShardSpec(0, ((4, None),), once=True),
+        lambda: ShardSpec(1, once=True),
+    ):
+        with pytest.raises(ValueError):
+            bad()
 
 
 class _TwoLayerMLP(BaseOP):
@@ -181,7 +200,7 @@ def test_col_parallel_merged_slices_each_segment_and_kda_private_subclass():
     for rank in range(2):
         tp = ParallelGroup(rank, 2)
         with parallel_state(tp=tp):
-            layer = _KdaInProjLinear(hidden, ((8, 2), (12, 2), (4, 1)))
+            layer = _KdaInProjLinear(hidden, ((8, None), (12, None), (4, 1)))
         sharded = dict(shard_weights(layer, [("weight", full)], tp))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank], w_c], dim=0)
         assert torch.equal(sharded["weight"], want)
@@ -419,9 +438,9 @@ def test_register_validate_parallel_legacy_and_validators(tmp_path):
     legacy_cfg = SimpleNamespace(architectures=["MiniMaxM2ForCausalLM"])
     assert validate_parallel(legacy_cfg, tp2) is False
 
-    # GGUF GLM-5.3 refuses tp > 1 early.
+    # GGUF GLM-5.3 refuses tp > 1 early via its family validator (not shadowed by the generic fallback).
     gguf_cfg = SimpleNamespace(architectures=["Glm5NextGGUFForCausalLM"], moe_enabled=True, moe_intermediate_size=128)
-    with pytest.raises(ValueError, match="GGUF"):
+    with pytest.raises(ValueError, match="GLM-5.3 GGUF"):
         validate_parallel(gguf_cfg, tp2)
 
     # zai-org FP8 dense GLM-5.3 checkpoint is refused early before GPU allocation.
@@ -490,6 +509,9 @@ def test_gqa_head_replication_and_row_parallel_bias_parity():
             with parallel_state(tp=tp):
                 qkv = LinearQKVMerged(H, D, NQ, NKV, has_bias=True)
                 k_sep = LinearColParallel(H, NKV * D, has_bias=True, num_heads=NKV)
+            # ShardSpecs express layer geometry only and do not bake in tp_size
+            assert collect_shard_specs(qkv)["weight"] == ShardSpec(0, ((NQ * D, None), (NKV * D, NKV), (NKV * D, NKV)))
+            assert collect_shard_specs(k_sep)["weight"] == ShardSpec(0, ((NKV * D, NKV),))
             sh = dict(shard_weights(qkv, [("weight", full_w), ("bias", full_b)], tp))
             k_idx = rank * min(NKV, tp_size) // tp_size
             k_step = (NKV * D) // min(NKV, tp_size)
@@ -525,6 +547,7 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
     from freetoken.models.config import FullAttentionGroupConfig, ModelConfig, RotaryConfig, SWAAttentionGroupConfig
     from freetoken.models.flint.attention import FlintAttention
     from freetoken.models.gemma4.attention import Gemma4Attention
+    from freetoken.models.gemma4.config import Gemma4EArgs
     from freetoken.models.glm4_moe import Glm4MoeForCausalLM
     from freetoken.models.gpt_oss.attention import GptOssAttention
     from freetoken.models.muse_glimmer.attention import MuseGlimmerAttention
@@ -545,6 +568,45 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
     assert validate_parallel(glm_cfg, tp4) is True
     with pytest.raises(ValueError, match="query heads"):
         validate_parallel(glm_cfg, ParallelGroup(0, 3))
+    # GLM-4 MoE always constructs max(1, n_shared_experts) shared expert width even when n_shared_experts=0
+    glm_default_shared = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+        intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rotary_config=rc, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=66,
+        norm_topk_prob=True, model_type="glm4_moe", architectures=["Glm4MoeForCausalLM"],
+        moe_enabled=True, first_k_dense_replace=0, n_shared_experts=0,
+    )
+    with pytest.raises(ValueError, match="66-wide shared expert"):
+        validate_parallel(glm_default_shared, tp4)
+    # Flint checks its own shared_expert_intermediate_size
+    flint_bad_shared = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+        intermediate_size=128, hidden_act="silu", rms_norm_eps=1e-5, tie_word_embeddings=False,
+        rotary_config=rc, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=64,
+        norm_topk_prob=True, model_type="flint", architectures=["FlintForCausalLM"],
+        moe_enabled=True, first_k_dense_replace=1, shared_expert_intermediate_size=66,
+    )
+    with pytest.raises(ValueError, match="66-wide shared expert"):
+        validate_parallel(flint_bad_shared, tp4)
+    # Gemma-4 MoE checkpoints set model_type="gemma4_text" from text_config and still build shared_mlp(intermediate_size)
+    gemma_moe_bad = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+        intermediate_size=66, hidden_act="gelu_tanh", rms_norm_eps=1e-5, tie_word_embeddings=True,
+        rotary_config=rc, num_experts=4, num_experts_per_tok=2, moe_intermediate_size=64,
+        norm_topk_prob=True, model_type="gemma4_text", architectures=["Gemma4ForConditionalGeneration"],
+        moe_enabled=True,
+    )
+    with pytest.raises(ValueError, match="66-wide MLP"):
+        validate_parallel(gemma_moe_bad, tp4)
+    gemma_e_bad = ModelConfig(
+        num_layers=2, num_qo_heads=8, num_kv_heads=2, head_dim=64, hidden_size=64, vocab_size=128,
+        intermediate_size=128, hidden_act="gelu_tanh", rms_norm_eps=1e-5, tie_word_embeddings=True,
+        rotary_config=rc, num_experts=0, num_experts_per_tok=0, moe_intermediate_size=0,
+        norm_topk_prob=False, model_type="gemma4_text", architectures=["Gemma4ForCausalLM"],
+        gemma4_e_args=Gemma4EArgs(per_layer_hidden_size=32, per_layer_vocab_size=66, first_kv_shared_layer=1, kv_shared_intermediate_size=128),
+    )
+    with pytest.raises(ValueError, match="66-token per-layer vocab"):
+        validate_parallel(gemma_e_bad, tp4)
     ftw = tmp_path / "bad.ftw"
     ftw.mkdir()
     (ftw / INDEX_NAME).write_text("{}")
@@ -585,7 +647,7 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
             vl = Qwen3VLForConditionalGeneration(vl_cfg)
         vl_specs = collect_shard_specs(vl)
         assert not any(k.startswith("visual.") for k in vl_specs)
-        assert vl_specs["model.layers.0.self_attn.qkv_proj.weight"] == ShardSpec(0, ((512, 4), (128, 2), (128, 2)))
+        assert vl_specs["model.layers.0.self_attn.qkv_proj.weight"] == ShardSpec(0, ((512, None), (128, 2), (128, 2)))
 
         # Flint, gpt-oss, Muse-Glimmer, and Gemma-4 attention ShardSpecs
         swa_full = (
@@ -605,9 +667,9 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
             gemma = Gemma4Attention(ModelConfig(**common, model_type="gemma4", architectures=["Gemma4ForCausalLM"]), 0)
         assert collect_shard_specs(flint)["softmax_offset"] == ShardSpec(0)
         gpt_specs = collect_shard_specs(gptoss)
-        assert gpt_specs["sinks"] == ShardSpec(0) and gpt_specs["o_proj.bias"] == ShardSpec(0, once=True)
+        assert gpt_specs["sinks"] == ShardSpec(0) and gpt_specs["o_proj.bias"] == ShardSpec(once=True)
         assert "gate_proj.weight" in collect_shard_specs(muse)
-        assert collect_shard_specs(gemma)["qkv_proj.weight"] == ShardSpec(0, ((512, 4), (128, 2), (128, 2)))
+        assert collect_shard_specs(gemma)["qkv_proj.weight"] == ShardSpec(0, ((512, None), (128, 2), (128, 2)))
     finally:
         rotary.set_rope_device(saved)
         rotary.get_rope.cache_clear()
