@@ -505,10 +505,11 @@ def test_every_dialect_names_the_tensors_behind_its_schemes():
     lambda s: None,
     lambda s: s.fp8_tensor_scheme("fp32", per_row=True, input_scale=True),
     lambda s: s.mxfp8_scheme(),
+    lambda s: s.int8_group_scheme(),
     lambda s: s.nvfp4_scheme(input_scale=True),
     lambda s: s.gguf_scheme([gguf.GGMLQuantizationType.Q5_K]),
     lambda s: s.gguf_scheme([gguf.GGMLQuantizationType.NVFP4], scaled=True),
-], ids=["bf16", "fp8_tensor", "mxfp8", "nvfp4", "gguf_q5k", "gguf_nvfp4"])
+], ids=["bf16", "fp8_tensor", "mxfp8", "int8_group", "nvfp4", "gguf_q5k", "gguf_nvfp4"])
 def test_lm_head_keeps_the_requested_rows(make_scheme):
     """Per-row tensors of the kept head are the full head's rows in the requested order, repeated up to a multiple of 128 rows; global scales are copied and ggml's padding rows are zero."""
     from freetoken.layers.base import iter_ops
@@ -658,6 +659,8 @@ def _expected_kinds(suffixes: set[str], tensors: dict[str, dict], module: str) -
                 return {QuantKind.MXFP4}
             if dtype("weight_scale") == "U8":
                 return {QuantKind.MXFP8}
+            if dtype("weight") == "I8":
+                return {QuantKind.INT8_GROUP}
             sh = shape("weight_scale") or []
             return {QuantKind.FP8_BLOCK} if len(sh) == 2 and sh[0] > 1 and sh[1] > 1 else {QuantKind.FP8_TENSOR}
         return {QuantKind.FP8_TENSOR, QuantKind.FP8_BLOCK, QuantKind.MXFP4, QuantKind.MXFP8}
