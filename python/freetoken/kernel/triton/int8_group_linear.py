@@ -2,7 +2,7 @@
 
 ``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Three paths by the number of rows M:
 the rows kernel (M <= 2, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
-The rows kernel keeps ``w * scale`` in fp32; the other paths round it to x's dtype before the product.
+Every path rounds ``w * scale`` to x's dtype before the product.
 """
 
 from __future__ import annotations
@@ -55,10 +55,11 @@ def _int8_gemv_rows_kernel(
     offs_g = tl.arange(0, G)
     rows = offs_n.to(tl.int64)[:, None]
     w = tl.load(w_ptr + rows * stride_wn + offs_k[None, :], mask=n_mask[:, None] & k_mask[None, :], other=0)
-    scale = tl.load(s_ptr + rows * stride_sn + offs_g[None, :], mask=n_mask[:, None] & (offs_g * 32 < K)[None, :], other=0.0).to(tl.float32)
+    scale = tl.load(s_ptr + rows * stride_sn + offs_g[None, :], mask=n_mask[:, None] & (offs_g * 32 < K)[None, :], other=0.0)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
-    wf = tl.reshape(tl.reshape(w.to(tl.float32), (BLOCK_N, G, 32)) * scale[:, :, None], (BLOCK_N, K_PAD))
+    ws = tl.reshape(w.to(tl.float32), (BLOCK_N, G, 32)) * scale.to(tl.float32)[:, :, None]
+    wf = tl.reshape(ws.to(y_ptr.dtype.element_ty).to(tl.float32), (BLOCK_N, K_PAD))
     for m in tl.static_range(M):
         x = tl.load(x_ptr + m * stride_xm + offs_k, mask=k_mask, other=0.0).to(tl.float32)
         y = tl.sum(wf * x[None, :], axis=1)
