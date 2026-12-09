@@ -86,10 +86,16 @@ def decode_attend(
 
     pool = backend.kvcache
     k_cache, v_cache = pool.k_cache(layer_id), pool.v_cache(layer_id)
-    scales = {"kv_format": pool.kv_format, "k_scale": pool.k_scale(layer_id), "v_scale": pool.v_scale(layer_id)}
+    # positions: the same live-prefix trim as the device pool's attend, so both split the scan alike
+    common = {
+        "kv_format": pool.kv_format,
+        "k_scale": pool.k_scale(layer_id),
+        "v_scale": pool.v_scale(layer_id),
+        "positions": batch.positions,
+    }
     if tier is None or tier.hot_k is None:
         return qsa_sparse_paged_attention(
-            q, k_cache, v_cache, indices, md.block_table, md.token_to_req, torch.empty_like(q), **scales
+            q, k_cache, v_cache, indices, md.block_table, md.token_to_req, torch.empty_like(q), **common
         )
 
     layer_slot = pool._dense(layer_id)
@@ -126,7 +132,7 @@ def decode_attend(
         md.token_to_req,
         torch.empty_like(q),
         hot=_hot_slabs(tier, layer_slot),
-        **scales,
+        **common,
     )
     # after the attend: a slot this layer hit keeps its bytes until here
     hot_fill(tier, layer_slot, buffers["plan_src"], buffers["plan_dst"], buffers["copy_len"], budget)

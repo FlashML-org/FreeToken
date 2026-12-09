@@ -58,6 +58,7 @@ def prefill_attend(
             kv_format=kv_format,
             k_scale=pool.k_scale(layer_id),
             v_scale=pool.v_scale(layer_id),
+            positions=batch.positions,
         )
 
     block_table = md.block_table
@@ -96,6 +97,7 @@ def prefill_attend(
             kv_format=kv_format,
             k_scale=tier.stage_k_scale,
             v_scale=tier.stage_v_scale,
+            positions=batch.positions,
             **folding,
         )
         if passes > 1:

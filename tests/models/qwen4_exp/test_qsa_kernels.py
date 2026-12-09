@@ -888,7 +888,8 @@ def test_stage_prefill_attend_matches_the_in_place_read(fmt_name: str, windows: 
     md = batch.attn_metadata
     q = torch.randn(indices.shape[0], config.num_qo_heads, config.head_dim, device=device, generator=generator).bfloat16()
 
-    scales = dict(kv_format=fmt, k_scale=pool.k_scale(layer_id), v_scale=pool.v_scale(layer_id))
+    # the in-place read as the base backend's qsa_attend runs it, live-prefix trim included
+    scales = dict(kv_format=fmt, k_scale=pool.k_scale(layer_id), v_scale=pool.v_scale(layer_id), positions=batch.positions)
     expected = qsa_sparse_paged_attention(q, pool.k_cache(layer_id), pool.v_cache(layer_id), indices, md.block_table, md.token_to_req, **scales)
     out = prefill_attend(fixture.backend, tier, q, indices, layer_id, md, batch)
 
