@@ -1,7 +1,9 @@
-"""Hyper-connection mix of up to 16 decode tokens on bf16 weights in two kernels, with the tokens padded to 16 for ``tl.dot``.
+"""Hyper-connection mix of up to 16 decode tokens in two kernels, with the tokens padded to 16 for ``tl.dot``.
 
 ``_hc_mix_down_kernel`` applies the pending combine, the grouped RMSNorm and the down projection (split-K, the last
 program of a row group reduces); ``_hc_mix_up_kernel`` runs the up projection and the sigmoid-gated stream mean.
+The down and up projections are each bf16, or int8 with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``), rounded to bf16
+before the dot; the inject rows follow the lora rows in the down weight, or sit bf16 in their own tensor.
 """
 
 from __future__ import annotations
@@ -18,18 +20,36 @@ from freetoken.kernel.utils import _is_rocm
 MAX_TOKENS = 16
 K_SLICE = 256  # K slice of one down program, inside one stream
 DOWN_ROWS = 32  # down rows of one program
+SCALE_GROUP = tl.constexpr(32)  # input elements per int8 scale
+
+
+@triton.jit
+def load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.constexpr, K: tl.constexpr, KN: tl.constexpr, W8: tl.constexpr):
+    """bf16 weights of ``N`` rows over ``K`` inputs from ``k0`` (``KN`` of them real); int8 rows times their scales when ``W8``."""
+    offs_k = tl.arange(0, K)
+    mask = rmask[:, None] & (offs_k < KN)[None, :]
+    if W8:
+        q = tl.load(W_ptr + rows[:, None] * stride_w + k0 + offs_k[None, :], mask=mask, other=0)
+        offs_g = tl.arange(0, K // SCALE_GROUP)
+        smask = rmask[:, None] & (offs_g < KN // SCALE_GROUP)[None, :]
+        sc = tl.load(WS_ptr + rows[:, None] * stride_ws + k0 // SCALE_GROUP + offs_g[None, :], mask=smask, other=0.0)
+        # int8 is exact in bf16 and the bf16 product rounds once, as an fp32 product would; an fp32 tile spills the down kernel on sm_89
+        w = tl.reshape(q.to(tl.bfloat16), (N, K // SCALE_GROUP, SCALE_GROUP)) * sc.to(tl.bfloat16)[:, :, None]
+        return tl.reshape(w, (N, K))
+    else:
+        return tl.load(W_ptr + rows[:, None] * stride_w + k0 + offs_k[None, :], mask=mask, other=0.0)
 
 
 @triton.jit(do_not_specialize=["T"])
 def _hc_mix_down_kernel(
-    W_ptr, stride_w, rows,
+    W_ptr, WS_ptr, stride_w, stride_ws, WI_ptr, stride_wi, rows,
     R_ptr, stride_R, Y_ptr, stride_y, S_ptr, stride_s, YS_ptr, stride_ys, G_ptr, stride_g,
     NORM_ptr, ROUT_ptr, stride_Rout,
     PART_ptr, SS_ptr, CNT_ptr,
     LORA_ptr, SOUT_ptr, RS_ptr,
     T, eps,
     HIDDEN: tl.constexpr, HC: tl.constexpr, LR: tl.constexpr, SPLIT: tl.constexpr, KS: tl.constexpr,
-    BR: tl.constexpr, TP: tl.constexpr, COMBINE: tl.constexpr, GATED: tl.constexpr, launch_pdl: tl.constexpr,
+    BR: tl.constexpr, TP: tl.constexpr, W8: tl.constexpr, INJ_APART: tl.constexpr, COMBINE: tl.constexpr, GATED: tl.constexpr, launch_pdl: tl.constexpr,
 ):
     g = tl.program_id(0)
     split = tl.program_id(1)
@@ -40,7 +60,10 @@ def _hc_mix_down_kernel(
     offs_t = tl.arange(0, TP)
     k0 = split * KS
     # the weights do not depend on the kernel before: load them ahead of the wait
-    w = tl.load(W_ptr + (row0 + offs_r)[:, None] * stride_w + k0 + offs_k[None, :], mask=((row0 + offs_r) < rows)[:, None], other=0.0)
+    if INJ_APART and row0 >= LR:
+        w = load_rows(WI_ptr, WI_ptr, stride_wi, stride_wi, row0 - LR + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, False)
+    else:
+        w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, row0 + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, W8)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
     c = k0 // HIDDEN
@@ -100,9 +123,9 @@ def _hc_mix_down_kernel(
 
 @triton.jit(do_not_specialize=["T"])
 def _hc_mix_up_kernel(
-    W_ptr, stride_w, LORA_ptr, RS_ptr, R_ptr, stride_R, NORM_ptr, X_ptr, stride_x, T,
+    W_ptr, WS_ptr, stride_w, stride_ws, LORA_ptr, RS_ptr, R_ptr, stride_R, NORM_ptr, X_ptr, stride_x, T,
     HIDDEN: tl.constexpr, HC: tl.constexpr, LR: tl.constexpr, LRP: tl.constexpr, BC: tl.constexpr, TP: tl.constexpr,
-    launch_pdl: tl.constexpr,
+    W8: tl.constexpr, launch_pdl: tl.constexpr,
 ):
     d0 = tl.program_id(0) * BC
     offs_m = tl.arange(0, HC * BC)  # row m: stream m // BC, column d0 + m % BC
@@ -110,7 +133,7 @@ def _hc_mix_up_kernel(
     offs_t = tl.arange(0, TP)
     lmask = offs_l < LR
     col = (offs_m // BC) * HIDDEN + d0 + offs_m % BC
-    w = tl.load(W_ptr + col[:, None] * stride_w + offs_l[None, :], mask=lmask[None, :], other=0.0)
+    w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, col, col >= 0, 0, HC * BC, LRP, LR, W8)
     wn = tl.load(NORM_ptr + col).to(tl.float32)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -162,15 +185,20 @@ def hc_mix(
     lowrank: int,
     pending: tuple[torch.Tensor, torch.Tensor] | None = None,
     shared: tuple[torch.Tensor, torch.Tensor] | None = None,
+    down_scale: torch.Tensor | None = None,
+    up_scale: torch.Tensor | None = None,
+    w_inject: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
     """Return ``(R', x, s)``: ``R`` with the pending ``(y, s)`` combine applied, the block input, the raw inject logits.
 
     ``w_down`` holds the ``lowrank`` lora rows, then the ``hc`` inject rows if there is a combine (``s`` is None otherwise).
     ``shared = (y_shared, gate)`` makes the pending block output ``y + gate[:, None] * y_shared``, as ``shared_gate_mul_add`` writes it.
+    ``down_scale`` / ``up_scale`` are the bf16 group scales of an int8 ``w_down`` / ``w_up``; None for bf16 weights.
+    ``w_inject`` holds the bf16 inject rows when ``w_down`` has only the lora rows.
     """
     T, dim = R.shape
     hidden = dim // hc
-    rows = w_down.shape[0]
+    rows = w_down.shape[0] + (w_inject.shape[0] if w_inject is not None else 0)
     split = dim // K_SLICE
     groups = triton.cdiv(rows, DOWN_ROWS)
     partial, ss, counter = split_k_scratch(R.device, groups, split)
@@ -181,20 +209,23 @@ def hc_mix(
     s = torch.empty(T, hc, dtype=torch.float32, device=R.device)
     rs = torch.empty(T, hc, dtype=torch.float32, device=R.device)
     pdl = _pdl_supported()
+    ds = down_scale if down_scale is not None else w_down
+    wi = w_inject if w_inject is not None else w_down
     _hc_mix_down_kernel[(groups, split)](
-        w_down, w_down.stride(0), rows,
+        w_down, ds, w_down.stride(0), ds.stride(0), wi, wi.stride(0), rows,
         R, R.stride(0), y, y.stride(0), s_prev, s_prev.stride(0), y_shared, y_shared.stride(0), gate, gate.stride(0),
         w_norm, R_out, R_out.stride(0),
         partial, ss, counter, lora, s, rs, T, eps,
-        HIDDEN=hidden, HC=hc, LR=lowrank, SPLIT=split, KS=K_SLICE, BR=DOWN_ROWS, TP=MAX_TOKENS,
+        HIDDEN=hidden, HC=hc, LR=lowrank, SPLIT=split, KS=K_SLICE, BR=DOWN_ROWS, TP=MAX_TOKENS, W8=down_scale is not None, INJ_APART=w_inject is not None,
         COMBINE=pending is not None, GATED=shared is not None, launch_pdl=pdl, num_warps=4,
     )
     x = torch.empty(T, hidden, dtype=R.dtype, device=R.device)
     bc = up_cols(lowrank)
+    us = up_scale if up_scale is not None else w_up
     _hc_mix_up_kernel[(hidden // bc,)](
-        w_up, w_up.stride(0), lora, rs, R_out, R_out.stride(0), w_norm, x, x.stride(0), T,
+        w_up, us, w_up.stride(0), us.stride(0), lora, rs, R_out, R_out.stride(0), w_norm, x, x.stride(0), T,
         HIDDEN=hidden, HC=hc, LR=lowrank, LRP=triton.next_power_of_2(lowrank), BC=bc, TP=MAX_TOKENS,
-        launch_pdl=pdl, num_warps=4,
+        W8=up_scale is not None, launch_pdl=pdl, num_warps=4,
     )
     return R_out, x, (s if rows > lowrank else None)
 

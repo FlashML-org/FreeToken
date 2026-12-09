@@ -153,11 +153,28 @@ def _hc_mix_ref(R, w_norm, w_lora, w_inject, w_up, hc, hidden, eps):
     return x, (down(w_inject) if w_inject is not None else None)
 
 
+def int8_group(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """RTN int8 with one bf16 scale per 32 inputs, as ModelOpt INT8_PB_WO stores it; all-zero groups get scale 0 and zero quants."""
+    g = w.float().unflatten(-1, (-1, 32))
+    s = (g.abs().amax(-1) / 127).bfloat16()
+    q = g / s.float().clamp_min(torch.finfo(torch.float32).tiny).unsqueeze(-1)
+    return q.round().clamp(-127, 127).to(torch.int8).flatten(-2), s
+
+
 @requires_cuda
-@pytest.mark.parametrize("hidden,lowrank,inject,gated", [(2048, 256, True, True), (2048, 256, False, False), (2560, 320, True, False)])
+@pytest.mark.parametrize(
+    "hidden,lowrank,inject,gated,int8",
+    [
+        (*shape, int8)
+        for shape in [(2048, 256, True, True), (2048, 256, False, False), (2560, 320, True, False)]
+        for int8 in [None, "all", "bf16_inject"]
+        if shape[2] or int8 != "bf16_inject"  # without inject rows, bf16_inject is the all-int8 case
+    ],
+)
 @pytest.mark.parametrize("tokens", [1, 5, 16])
-def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool, gated: bool, tokens: int):
+def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool, gated: bool, tokens: int, int8: str | None):
     from freetoken.kernel.triton.hc_mix import hc_mix
+    from freetoken.kernel.triton.int8_group_linear import int8_group_dequant
     from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
 
     hc, eps, dim = 4, 1e-6, 4 * hidden
@@ -172,12 +189,23 @@ def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool
     w_norm = randn(dim, scale=0.1).bfloat16()
     w_down = randn(lowrank + hc * inject, dim, scale=dim**-0.5).bfloat16()
     w_up = randn(dim, lowrank, scale=lowrank**-0.5).bfloat16()
+    weights = dict(w_down=w_down, w_up=w_up)
+    if int8 == "all":
+        (q_down, s_down), (q_up, s_up) = int8_group(w_down), int8_group(w_up)
+        weights = dict(w_down=q_down, down_scale=s_down, w_up=q_up, up_scale=s_up)
+        # the references below run on the dequantized weights
+        w_down, w_up = int8_group_dequant(q_down, s_down), int8_group_dequant(q_up, s_up)
+    elif int8 == "bf16_inject":
+        # int8 lora and up rows, the inject rows bf16 in their own tensor
+        (q_down, s_down), (q_up, s_up) = int8_group(w_down[:lowrank]), int8_group(w_up)
+        weights = dict(w_down=q_down, down_scale=s_down, w_up=q_up, up_scale=s_up, w_inject=w_down[lowrank:] if inject else None)
+        w_down, w_up = torch.cat([int8_group_dequant(q_down, s_down), w_down[lowrank:]]), int8_group_dequant(q_up, s_up)
     if gated:
         routed, y_shared, gate = randn(tokens, hidden).bfloat16(), randn(tokens, hidden).bfloat16(), torch.rand(tokens, generator=gen, device="cuda")
         y = shared_gate_mul_add(routed, y_shared, gate)
-        R_out, x, s = hc_mix(R, w_norm, w_down, w_up, eps, hc, lowrank, (routed, s_prev), (y_shared, gate))
+        R_out, x, s = hc_mix(R, w_norm, eps=eps, hc=hc, lowrank=lowrank, pending=(routed, s_prev), shared=(y_shared, gate), **weights)
     else:
-        R_out, x, s = hc_mix(R, w_norm, w_down, w_up, eps, hc, lowrank, (y, s_prev))
+        R_out, x, s = hc_mix(R, w_norm, eps=eps, hc=hc, lowrank=lowrank, pending=(y, s_prev), **weights)
 
     inj = 2 * torch.sigmoid(s_prev / hc)
     ref_R = (R.float().unflatten(-1, (hc, hidden)) + y.float().unsqueeze(-2) * inj.unsqueeze(-1)).flatten(-2).bfloat16()
@@ -193,21 +221,72 @@ def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool
     else:
         assert torch.allclose(2 * torch.sigmoid(s / hc), ref_inject, atol=0.003)
         assert torch.allclose(s, emu_s, rtol=0.01, atol=0.01)
+    if int8:
+        # same weight values as the bf16 kernel; the int8 load gives the dot another operand layout, so sums may round one bf16 ulp apart
+        args = dict(eps=eps, hc=hc, lowrank=lowrank, pending=(routed, s_prev), shared=(y_shared, gate)) if gated else dict(eps=eps, hc=hc, lowrank=lowrank, pending=(y, s_prev))
+        _, x_bf16, s_bf16 = hc_mix(R, w_norm, w_down=w_down, w_up=w_up, **args)
+        assert torch.allclose(x.float(), x_bf16.float(), rtol=2**-7, atol=2**-14)
+        assert s is None or torch.allclose(s, s_bf16, rtol=2**-7, atol=2**-14)
 
 
 @requires_cuda
 @pytest.mark.parametrize("tokens", [1, 16, 17])
-def test_hc_mix_on_cuda_matches_torch(tokens: int):
-    """``GatedResidual.mix`` on bf16 CUDA weights (the fused kernels up to 16 rows, the unfused chain past them) equals the torch path."""
+@pytest.mark.parametrize("weights", ["bf16", "int8", "int8_bf16_inject"])
+def test_hc_mix_on_cuda_matches_torch(tokens: int, weights: str):
+    """``GatedResidual.mix`` on CUDA (the fused kernels up to 16 rows, the unfused chain past them) equals the torch path.
+
+    int8 runs int8-group down and up rows, the inject rows int8 in the padded fusion or bf16 apart, against the dequantized weights.
+    """
+    import dataclasses
+
+    from freetoken.kernel.triton.int8_group_linear import int8_group_dequant
+    from freetoken.layers.quantization import scheme as schemes
+    from freetoken.layers.quantization.configs.base import NoQuantConfig
+    from freetoken.layers.quantization.method import finalize_quant
+    from freetoken.layers.quantization.names import NameMap
+    from freetoken.models.register import get_model_spec
     from freetoken.utils.torch_utils import torch_dtype
 
     config = parsed_config(hidden=2048, hc_lowrank=256)
     hidden, hc_count = config.hidden_size, config.qwen4_args.hc_count
-    with torch.device("cuda"), torch_dtype(torch.bfloat16):
-        hc = GatedResidual(config)
-    _fill(hc, torch.Generator(device="cuda").manual_seed(1), scale=0.02)
+    if weights == "bf16":
+        with torch.device("cuda"), torch_dtype(torch.bfloat16):
+            hc = GatedResidual(config)
+        _fill(hc, torch.Generator(device="cuda").manual_seed(1), scale=0.02)
+        ref_state = {k: v.float().cpu() for k, v in hc.state_dict().items()}
+    else:
+        class Int8DownUp(NoQuantConfig):
+            def scheme_for_name(self, name):
+                return None if name.endswith("block_inject_weight") and weights == "int8_bf16_inject" else schemes.int8_group_scheme()
+
+        quant = Int8DownUp(NameMap(packed=get_model_spec("Qwen4ExpForConditionalGeneration").packed_modules_mapping))
+        with torch.device("cuda"), torch_dtype(torch.bfloat16):
+            hc = GatedResidual(dataclasses.replace(config, quant=quant), prefix="model.layers.0.attn_hyper_connection")
+        assert hc.inject_apart is (weights == "int8_bf16_inject")
+        finalize_quant(hc)
+        gen = torch.Generator(device="cuda").manual_seed(1)
+        state = hc.state_dict()
+        ref_state = {}
+        for name, t in state.items():
+            if t.dtype == torch.int8:
+                w = torch.randn(t.shape, generator=gen, device="cuda") * 0.02
+                if "block_inject" in name:
+                    w[hc.lowrank + hc_count :] = 0  # the zero pad rows of the checkpoint fusion
+                q, scale = int8_group(w)
+                t.copy_(q)
+                state[f"{name}_scale"].copy_(scale)
+                ref_state[name] = int8_group_dequant(q, scale).float().cpu()
+            elif not name.endswith("_scale"):
+                t.normal_(0.0, 0.02, generator=gen)
+                ref_state[name] = t.float().cpu()
+        if hc.inject_apart:
+            # the torch reference holds the checkpoint fusion: lora rows, inject rows, zero pad rows
+            down = ref_state.pop("input_mix_weight_down.weight")
+            inject = ref_state.pop("block_inject_weight.weight")
+            ref_state["input_mix_weight_down_block_inject.weight"] = torch.cat([down, inject, inject.new_zeros(-(down.shape[0] + hc_count) % 16, down.shape[1])])
+    assert (hc.mix_weights()["down_scale"] is None) == (weights == "bf16")
     ref = GatedResidual(config)
-    ref.load_state_dict({k: v.float().cpu() for k, v in hc.state_dict().items()})
+    ref.load_state_dict(ref_state)
 
     gen = torch.Generator(device="cuda").manual_seed(2)
     R = (torch.randn(tokens, hc_count * hidden, generator=gen, device="cuda") * 0.5).bfloat16()
