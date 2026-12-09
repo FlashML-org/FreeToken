@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Protocol, runtime_checkable
 
@@ -116,7 +117,13 @@ class GatedMLP(BaseOP):
         return self.down_proj.forward(y, reduce=reduce)
 
 
-def validate_gqa_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+def validate_gqa_parallel(
+    tp: ParallelGroup,
+    model_config: ModelConfig,
+    model_path: str | None = None,
+    *,
+    extra_splits: Mapping[str, bool] | None = None,
+) -> None:
     """Validate a GQA model's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
     n = tp.size
     if n == 1:
@@ -131,18 +138,10 @@ def validate_gqa_parallel(tp: ParallelGroup, model_config: ModelConfig, model_pa
     }
     for nkv in sorted(kv_counts):
         splits[f"{nkv} KV heads"] = nkv % n == 0 or n % nkv == 0
-    has_dense_mlp = (not c.moe_enabled) or c.first_k_dense_replace > 0 or c.model_type == "gemma4"
-    if has_dense_mlp and c.intermediate_size > 0:
+    if ((not c.moe_enabled) or c.first_k_dense_replace > 0) and c.intermediate_size > 0:
         splits[f"the {c.intermediate_size}-wide MLP"] = c.intermediate_size % n == 0
-    if c.moe_enabled:
-        shared = c.shared_expert_intermediate_size or (c.moe_intermediate_size * c.n_shared_experts)
-        if shared > 0:
-            splits[f"the {shared}-wide shared expert"] = shared % n == 0
-    if (e_args := getattr(c, "gemma4_e_args", None)) is not None:
-        if e_args.per_layer_vocab_size > 0:
-            splits[f"a {e_args.per_layer_vocab_size}-token per-layer vocab"] = e_args.per_layer_vocab_size % n == 0
-        if e_args.kv_shared_intermediate_size > 0:
-            splits[f"the {e_args.kv_shared_intermediate_size}-wide KV-shared MLP"] = e_args.kv_shared_intermediate_size % n == 0
+    if extra_splits:
+        splits.update(extra_splits)
     for what, ok in splits.items():
         if not ok:
             raise ValueError(f"{name} cannot split {what} {n} ways; pass a --tp that does")

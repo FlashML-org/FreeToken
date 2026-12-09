@@ -15,10 +15,10 @@ def _register_split(layer: BaseOP, axis: int, full_size: int, group: ParallelGro
     # split_layout raises for formats that cannot be split, and those still serve one GPU
     if group.size == 1:
         return
-    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or ((full_size, group.size),)).items():
+    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or ((full_size, None),)).items():
         layer.register_shard(name, ShardSpec(dim, None if segments is None else parts))
     if axis == 1 and layer.bias is not None:
-        layer.register_shard("bias", ShardSpec(0, once=True))
+        layer.register_shard("bias", ShardSpec(once=True))
 
 
 class _LinearTPImpl(BaseOP):
@@ -118,7 +118,7 @@ class LinearColParallelMerged(_LinearTPImpl):
         super().__init__(
             input_size, output_size, input_size, tp_output_size, has_bias,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
-            group=group, segments=tuple((size, group.size) for size in output_sizes),
+            group=group, segments=tuple((size, None) for size in output_sizes),
         )
 
 
@@ -146,9 +146,7 @@ class LinearColParallel(_LinearTPImpl):
         if num_heads is not None:
             local_heads = div_even(num_heads, group.size, allow_replicate=True)
             local_output_size = local_heads * div_even(output_size, num_heads)
-            ways = min(num_heads, group.size)
-            if ways < group.size:
-                segments = ((output_size, ways),)
+            segments = ((output_size, num_heads),)
         else:
             local_output_size = div_even(output_size, group.size)
         super().__init__(
@@ -177,7 +175,6 @@ class LinearQKVMerged(_LinearTPImpl):
         local_num_qo = div_even(num_qo_heads, group.size)
         local_num_kv = div_even(num_kv_heads, group.size, allow_replicate=True)
         full_q, full_kv = num_qo_heads * head_dim, num_kv_heads * head_dim
-        kv_ways = min(num_kv_heads, group.size)
         full_isize = hidden_size
         full_osize = full_q + 2 * full_kv
         local_isize = hidden_size
@@ -186,7 +183,7 @@ class LinearQKVMerged(_LinearTPImpl):
             full_isize, full_osize, local_isize, local_osize, has_bias,
             output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
             quant_config=quant_config, prefix=prefix,
-            group=group, segments=((full_q, group.size), (full_kv, kv_ways), (full_kv, kv_ways)),
+            group=group, segments=((full_q, None), (full_kv, num_kv_heads), (full_kv, num_kv_heads)),
         )
 
 
