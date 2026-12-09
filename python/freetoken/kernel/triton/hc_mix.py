@@ -24,7 +24,7 @@ SCALE_GROUP = tl.constexpr(32)  # input elements per int8 scale
 
 
 @triton.jit
-def _load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.constexpr, K: tl.constexpr, KN: tl.constexpr, W8: tl.constexpr):
+def load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.constexpr, K: tl.constexpr, KN: tl.constexpr, W8: tl.constexpr):
     """bf16 weights of ``N`` rows over ``K`` inputs from ``k0`` (``KN`` of them real); int8 rows times their scales when ``W8``."""
     offs_k = tl.arange(0, K)
     mask = rmask[:, None] & (offs_k < KN)[None, :]
@@ -61,9 +61,9 @@ def _hc_mix_down_kernel(
     k0 = split * KS
     # the weights do not depend on the kernel before: load them ahead of the wait
     if INJ_APART and row0 >= LR:
-        w = _load_rows(WI_ptr, WI_ptr, stride_wi, stride_wi, row0 - LR + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, False)
+        w = load_rows(WI_ptr, WI_ptr, stride_wi, stride_wi, row0 - LR + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, False)
     else:
-        w = _load_rows(W_ptr, WS_ptr, stride_w, stride_ws, row0 + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, W8)
+        w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, row0 + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, W8)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
     c = k0 // HIDDEN
@@ -133,7 +133,7 @@ def _hc_mix_up_kernel(
     offs_t = tl.arange(0, TP)
     lmask = offs_l < LR
     col = (offs_m // BC) * HIDDEN + d0 + offs_m % BC
-    w = _load_rows(W_ptr, WS_ptr, stride_w, stride_ws, col, col >= 0, 0, HC * BC, LRP, LR, W8)
+    w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, col, col >= 0, 0, HC * BC, LRP, LR, W8)
     wn = tl.load(NORM_ptr + col).to(tl.float32)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()

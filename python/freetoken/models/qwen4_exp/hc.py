@@ -90,7 +90,7 @@ class GatedResidual(BaseOP):
     and ``pad`` zero rows), ``input_mix_weight_up.weight``. When the checkpoint stores the two parts with different schemes (int8 down
     rows, bf16 inject) they stay two linears, ``input_mix_weight_down`` and ``block_inject_weight`` (``inject_apart``).
 
-    Launch budget on CUDA: a decode ``mix`` with its pending combine is 2 kernels; otherwise ``mix`` is 3 kernels around 2 GEMMs (3 with ``inject_apart``) and ``combine`` is 1.
+    Launch budget on CUDA: a decode ``mix`` with its pending combine is 2 kernels; otherwise ``mix`` is 3 kernels around 2 GEMMs (3 GEMMs with ``inject_apart``) and ``combine`` is 1.
     """
 
     def __init__(self, config: ModelConfig, use_combine: bool = True, *, prefix: str = "") -> None:
@@ -227,11 +227,7 @@ def inject_apart(quant, prefix: str) -> bool:
     """Whether a layer's HC keeps ``input_mix_weight_down`` and ``block_inject_weight`` as two linears: its quant config gives them schemes one linear cannot hold."""
     if quant is None:
         return False
-    try:
-        quant.scheme_for(f"{prefix}.input_mix_weight_down_block_inject")
-    except ValueError:
-        return True
-    return False
+    return quant.scheme_for(f"{prefix}.input_mix_weight_down") != quant.scheme_for(f"{prefix}.block_inject_weight")
 
 
 def mix_rows(linear: LinearReplicated, n: int) -> tuple[torch.Tensor, torch.Tensor | None] | None:
