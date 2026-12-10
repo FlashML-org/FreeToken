@@ -14,6 +14,7 @@ import pytest
 import torch
 
 from freetoken.distributed import set_tp_info, try_get_tp_info
+from freetoken.kvcache.format import NONE, KVFormat
 
 EOS = 7
 VOCAB = 512
@@ -155,6 +156,7 @@ class Fixture:
         dtype: torch.dtype = torch.bfloat16,
         page_size: int = 64,
         num_speculative_tokens: int = 0,
+        kv_format: KVFormat = NONE,
     ) -> None:
         from freetoken.attention.qsa_sparse import QSASparseAttnBackend
         from freetoken.kvcache import create_kvcache_pool
@@ -172,6 +174,7 @@ class Fixture:
             device=self.device,
             num_req_slots=self.num_req_slots,
             num_speculative_tokens=num_speculative_tokens,
+            kv_format=kv_format,
         )
         self.page_table = torch.zeros(
             (self.num_req_slots, num_pages * page_size), dtype=torch.int32, device=self.device

@@ -105,6 +105,71 @@ def test_decode_is_dense_below_the_budget(monkeypatch):
 
 
 @requires_cuda
+@pytest.mark.parametrize("heads", [16, 24])
+def test_four_request_fp8_decode_matches_paged_reference(heads, tmp_path):
+    from unittest.mock import patch
+
+    from freetoken.kernel.triton import qsa
+    from freetoken.kernel.triton.e4m3_compat import FORCE_EMU
+    from freetoken.kvcache.format import FP8_PER_TOKEN_HEAD
+
+    fixture = Fixture(parsed_config(num_q=heads), num_pages=12, kv_format=FP8_PER_TOKEN_HEAD)
+    gen = torch.Generator(device=fixture.device).manual_seed(73)
+    lengths = [15, 64, 96, 130]
+    reqs = [fixture.req(slot, 0, length) for slot, length in zip([3, 1, 0, 2], lengths)]
+    for req in reqs:
+        fixture.step(req)
+    batch = fixture.batch(reqs, "decode")
+    fixture.backend.qsa_plan(QSA_LAYER, batch)
+
+    pool = fixture.pool
+    k, v = (cache(QSA_LAYER).flatten(0, 1) for cache in (pool.k_cache, pool.v_cache))
+    ks, vs = pool.k_scale(QSA_LAYER), pool.v_scale(QSA_LAYER)
+    for codes, scales in ((k, ks), (v, vs)):
+        values = torch.randn(codes.shape, device=fixture.device, generator=gen)
+        codes.copy_(values.to(torch.float8_e4m3fn).view(torch.uint8))
+        scales.uniform_(0, 1, generator=gen)
+    q = torch.randn(4, heads, 256, device=fixture.device, dtype=fixture.dtype, generator=gen)
+    indices = torch.full((4, 81), -1, device=fixture.device, dtype=torch.int32)
+    expected = torch.empty_like(q, dtype=torch.float32)
+    for row, (req, position) in enumerate(zip(reqs, lengths)):
+        selected = torch.randperm(position + 1, device=fixture.device, generator=gen)[:81]
+        indices[row, :selected.numel()] = selected
+        slots = fixture.page_table[req.table_idx, selected].long()
+        keys = (k[slots].view(torch.float8_e4m3fn).float() * ks[slots]).repeat_interleave(heads // 2, dim=1)
+        values = (v[slots].view(torch.float8_e4m3fn).float() * vs[slots]).repeat_interleave(heads // 2, dim=1)
+        scores = torch.einsum("hd,shd->hs", q[row].float(), keys) * 256**-0.5
+        expected[row] = torch.einsum("hs,shd->hd", scores.softmax(-1), values)
+
+    props = torch.cuda.get_device_properties(q.device)
+    expect_hip = (
+        torch.version.hip is not None and not FORCE_EMU
+        and getattr(props, "gcnArchName", "").partition(":")[0] == "gfx1100"
+    )
+    if expect_hip:
+        from freetoken.kernel import jit
+
+        try:
+            jit._hipcc()
+        except (FileNotFoundError, PermissionError):
+            expect_hip = False
+    with (
+        patch.dict("os.environ", FREETOKEN_JIT_CACHE_DIR=str(tmp_path)),
+        patch.object(qsa, "qsa_sparse_paged_attention", wraps=qsa.qsa_sparse_paged_attention) as fallback,
+    ):
+        result = fixture.backend.qsa_attend(q, indices, QSA_LAYER, batch)
+    assert fallback.call_count == (0 if expect_hip else 1), "unexpected four-row FP8 QSA dispatch"
+    torch.testing.assert_close(result.float(), expected, atol=0.02 * expected.abs().max().item(), rtol=0.02)
+    if expect_hip:
+        md = batch.attn_metadata
+        generic = qsa.qsa_sparse_paged_attention(
+            q, pool.k_cache(QSA_LAYER), pool.v_cache(QSA_LAYER), indices, md.block_table, md.token_to_req,
+            kv_format=pool.kv_format, k_scale=ks, v_scale=vs, positions=batch.positions,
+        )
+        assert torch.equal(result.view(torch.int16), generic.view(torch.int16))
+
+
+@requires_cuda
 def test_flashinfer_dense_matches_the_sparse_path():
     """The engine's dense FULL backend over the same pool, as an independent oracle."""
     pytest.importorskip("flashinfer")
