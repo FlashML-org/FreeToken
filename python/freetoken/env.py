@@ -77,6 +77,8 @@ class EnvClassSingleton:
     MAMBA_SSM_DTYPE = EnvStr("float32")
     # DFlash taps of Qwen3.8-Flash-Next / Qwen4 targets: 1 = via the next layer's attention mix, 0 = stream mean, unset = by model
     DFLASH_TAP_VIA_ATTN_MIX = EnvOption()
+    # --moe-expert-activation-scales: a prefill forward of fewer tokens than this keeps the experts on 16-bit activations.
+    NVFP4_ACT_SCALES_MIN_TOKENS = EnvInt(2048)
 
     def __new__(cls):
         # single instance
