@@ -6,6 +6,7 @@ from typing import Iterator
 import safetensors
 import torch
 from freetoken.distributed import get_tp_info
+from freetoken.kernel.triton.nvfp4_dequant import dequant_nvfp4
 from freetoken.layers.quantization import QuantConfig, QuantKind, QuantScheme, get_quant_config
 from freetoken.models.loader import (
     MergeRule,
@@ -65,6 +66,31 @@ def _per_row_scale(scale: torch.Tensor, rows: int) -> torch.Tensor:
     return flat.contiguous()
 
 
+def _dequant_nvfp4(weight: torch.Tensor, weight_scale: torch.Tensor, weight_global: torch.Tensor) -> torch.Tensor:
+    device = weight.device
+    if device.type != "cuda":
+        weight, weight_scale, weight_global = (t.to("cuda") for t in (weight, weight_scale, weight_global))
+    slots = torch.zeros(1, dtype=torch.int32, device=weight.device)
+    out = dequant_nvfp4(
+        weight.unsqueeze(0).contiguous(), weight_scale.unsqueeze(0).contiguous(), weight_global.unsqueeze(0),
+        slots, dtype=torch.bfloat16,
+    )[0]
+    return out.to(device)
+
+
+def _dequant(scheme: QuantScheme, part: dict[str, torch.Tensor]) -> torch.Tensor:
+    weight = part["weight"]
+    if scheme.kind is QuantKind.FP8_TENSOR:
+        return (weight.to(torch.float32) * part["weight_scale"][:, None]).to(torch.bfloat16)
+    if scheme.kind is QuantKind.FP8_BLOCK:
+        from freetoken.kernel.triton.fp8_block_linear import dequant_block_fp8
+
+        return dequant_block_fp8(weight, part["weight_scale_inv"])
+    if scheme.kind is QuantKind.NVFP4:
+        return _dequant_nvfp4(weight, part["weight_scale"], part["weight_global"])
+    raise NotImplementedError(f"no bf16 dequantization for {scheme}")
+
+
 class _DenseReader:
     def __init__(self, quant: QuantConfig | None, spec) -> None:
         self.quant = quant
@@ -78,6 +104,12 @@ class _DenseReader:
     def scheme(self, module: str) -> QuantScheme | None:
         return None if self.quant is None else self.quant.scheme_for(module)
 
+    def stored(self, module: str) -> QuantScheme | None:
+        """The scheme the checkpoint stores ``module`` under, before the family's unquantized_modules."""
+        if self.quant is None:
+            return None
+        return self.quant.scheme_for_name(self.quant.name_map.to_checkpoint(module)[0])
+
     def target(self, module: str) -> tuple[str, int, int]:
         parent, _, leaf = module.rpartition(".")
         candidates = self.by_part.get(leaf)
@@ -90,27 +122,27 @@ class _DenseReader:
         module, _, suffix = name.rpartition(".")
         if module.rpartition(".")[2] not in _LINEAR_LEAVES:
             return None
-        scheme = self.scheme(module)
-        roles = {"weight": "weight"} if scheme is None else {n: r for r, e in self.quant.storage(scheme).items() for n in e.names}
+        stored = self.stored(module)
+        roles = {"weight": "weight"} if stored is None else {n: r for r, e in self.quant.storage(stored).items() for n in e.names}
         role = roles.get(suffix)
         if role is None:
             if suffix in _DROPPED_SUFFIXES:
                 return []
             raise ValueError(
-                f"{name}: the checkpoint's quant config declares {module} {scheme or 'unquantized'}, stored as {sorted(roles)}"
+                f"{name}: the checkpoint's quant config declares {module} {stored or 'unquantized'}, stored as {sorted(roles)}"
             )
-        if scheme is None and tensor.dtype in _QUANT_DTYPES:
+        if stored is None and tensor.dtype in _QUANT_DTYPES:
             raise ValueError(f"{name} is {tensor.dtype} but the checkpoint's quant config declares {module} unquantized")
-        if scheme is not None and role == "weight" and tensor.dtype is not _ELEM_DTYPES[scheme.weight.elem]:
-            raise ValueError(f"{name} is {tensor.dtype} but the checkpoint's quant config declares {module} {scheme}")
+        if stored is not None and role == "weight" and tensor.dtype is not _ELEM_DTYPES[stored.weight.elem]:
+            raise ValueError(f"{name} is {tensor.dtype} but the checkpoint's quant config declares {module} {stored}")
         target, idx, count = self.target(module)
-        _, parts, expected, _ = self.pending.setdefault(target, (count, {}, {}, scheme))
+        _, parts, expected, _ = self.pending.setdefault(target, (count, {}, {}, stored))
         parts.setdefault(idx, {})[role] = tensor
         expected[idx] = set(roles.values())
         if len(parts) < count or any(set(parts[i]) != expected[i] for i in parts):
             return []
         del self.pending[target]
-        return self._emit(target, [parts[i] for i in range(count)], scheme)
+        return self._emit(target, [parts[i] for i in range(count)], stored)
 
     def missing(self) -> list[str]:
         lines = []
@@ -152,9 +184,11 @@ class _DenseReader:
             out["input_scale"] = part["input_scale"].reshape(()).to(torch.float32)
         return out
 
-    def _emit(self, target: str, parts: list[dict[str, torch.Tensor]], scheme: QuantScheme | None):
-        if scheme is not None:
-            parts = [self._check(target, scheme, part) for part in parts]
+    def _emit(self, target: str, parts: list[dict[str, torch.Tensor]], stored: QuantScheme | None):
+        if stored is not None:
+            parts = [self._check(target, stored, part) for part in parts]
+            if self.scheme(target) is None:
+                parts = [{"weight": _dequant(stored, part)} for part in parts]
         out = []
         for role in parts[0]:
             tensors = [part[role] for part in parts]

@@ -68,6 +68,8 @@ _QWEN3_5_PACKED = _DENSE_PACKED + (
 ) + _EXPERTS_PACKED
 # routers the family builds without a quant config (qwen3_5_moe/moe.py), so a checkpoint that quantized them is dequantized at load
 _QWEN3_5_UNQUANTIZED = ("*.mlp.gate", "*.mlp.shared_expert_gate")
+# the qwen3_moe router is built without a quant config (qwen3_moe/moe.py), so a checkpoint that quantized it is dequantized at load
+_QWEN3_MOE_UNQUANTIZED = ("*.mlp.gate",)
 # Qwen3.8's per-layer hyper-connections fuse the down projection with the block-inject rows.
 _QWEN4_EXP_PACKED = _QWEN3_5_PACKED + (
     ("input_mix_weight_down_block_inject", ("input_mix_weight_down", "block_inject_weight")),
@@ -160,6 +162,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         "freetoken.models.qwen3_moe",
         "Qwen3MoeForCausalLM",
         packed_modules_mapping=_DENSE_PACKED + _EXPERTS_PACKED,
+        unquantized_modules=_QWEN3_MOE_UNQUANTIZED,
     ),
     # llama.cpp qwen2 / qwen3 / qwen3moe GGUF: the same model classes with every tensor in its packed ggml type
     "Qwen2GGUFForCausalLM": ModelSpec(
