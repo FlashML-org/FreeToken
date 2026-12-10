@@ -68,14 +68,17 @@ def aux_stream(index: int = 0) -> torch.cuda.Stream:
 
 
 def if_runs_in_parallel(stream: torch.cuda.Stream | None) -> bool:
-    """Whether ``maybe_run_parallel`` with ``stream`` runs its two functions in parallel here: only with a stream and while a CUDA graph is captured."""
+    """Whether ``maybe_run_parallel`` with ``stream`` runs its two functions in parallel here: only with a stream and while a CUDA graph is captured, and not on ROCm."""
     import torch
 
-    return stream is not None and torch.cuda.is_current_stream_capturing()
+    from .arch import is_rocm
+
+    # HIP graphs spread forked branches over several queues with a barrier per cross-queue edge; on ROCm 10 the Qwen4 bs1 decode graph then replays 2.3x slower
+    return stream is not None and not is_rocm() and torch.cuda.is_current_stream_capturing()
 
 
 def maybe_run_parallel(aux_fn, main_fn, start_event: torch.cuda.Event, done_event: torch.cuda.Event, stream: torch.cuda.Stream | None = None):
-    """Return ``(aux_fn(), main_fn())``: ``aux_fn`` first, then ``main_fn``; with a ``stream`` and while a CUDA graph is captured, ``aux_fn`` runs in parallel on ``stream``.
+    """Return ``(aux_fn(), main_fn())``: ``aux_fn`` first, then ``main_fn``; where ``if_runs_in_parallel(stream)``, ``aux_fn`` runs in parallel on ``stream``.
 
     In parallel ``aux_fn`` starts after ``start_event`` recorded on the current stream, and the current stream waits for ``done_event`` recorded after it; ``main_fn`` must not write what ``aux_fn`` reads.
     The caller owns the two events and reuses them.
