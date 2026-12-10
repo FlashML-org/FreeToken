@@ -32,12 +32,12 @@ _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
 
 class TokenizeManager:
     def __init__(
-        self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None, *, model_path: str | None = None
+        self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None, *, tokenizer_mode: str = "auto"
     ) -> None:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
-        # GGUF tokenizers carry no name_or_path, so the server passes the checkpoint path
-        self.renderer = select_renderer(tokenizer, model_path if model_path is not None else getattr(tokenizer, "name_or_path", "") or "")
+        # The server passes the mode it resolved once; "auto" can only read name_or_path, which GGUF tokenizers lack
+        self.renderer = select_renderer(tokenizer, tokenizer_mode)
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()

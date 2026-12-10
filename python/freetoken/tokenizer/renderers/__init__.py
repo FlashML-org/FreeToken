@@ -9,30 +9,41 @@ from .dsv4 import Dsv4Renderer, load_dsv4_encoder
 from .jinja import JinjaRenderer
 from .qwen4 import Qwen4Renderer
 
-
-def select_renderer_class(model_path: str) -> type[ChatRenderer]:
-    """The renderer class the server uses before any tokenizer is loaded; DSV4 is told apart only once one is."""
-    if is_qwen4_checkpoint(model_path):
-        return Qwen4Renderer
-    return JinjaRenderer
+# hf: the chat template, or the DeepSeek-V4 encoder a checkpoint ships without one; dsv4: that encoder even next to a template
+TOKENIZER_MODES = ("auto", "hf", "dsv4", "qwen4")
 
 
-def select_renderer(tokenizer: PreTrainedTokenizerBase, model_path: str) -> ChatRenderer:
-    cls = select_renderer_class(model_path)
-    if cls is not JinjaRenderer:
-        return cls(tokenizer)
-    encoder = load_dsv4_encoder(tokenizer)
+def resolve_tokenizer_mode(model_path: str) -> str:
+    """The mode ``auto`` stands for."""
+    return "qwen4" if is_qwen4_checkpoint(model_path) else "hf"
+
+
+def select_renderer_class(tokenizer_mode: str) -> type[ChatRenderer]:
+    """The renderer class for a resolved mode, for callers that hold no tokenizer; hf maps to JinjaRenderer."""
+    return {"qwen4": Qwen4Renderer, "dsv4": Dsv4Renderer}.get(tokenizer_mode, JinjaRenderer)
+
+
+def select_renderer(tokenizer: PreTrainedTokenizerBase, tokenizer_mode: str = "auto") -> ChatRenderer:
+    if tokenizer_mode == "auto":
+        tokenizer_mode = resolve_tokenizer_mode(getattr(tokenizer, "name_or_path", "") or "")
+    if tokenizer_mode == "qwen4":
+        return Qwen4Renderer(tokenizer)
+    encoder = load_dsv4_encoder(tokenizer, force=tokenizer_mode == "dsv4")
     if encoder is not None:
         return Dsv4Renderer(tokenizer, encoder)
+    if tokenizer_mode == "dsv4":
+        raise ValueError("--tokenizer-mode dsv4 needs a checkpoint with encoding/encoding_dsv4.py or encoding/encoding.py")
     return JinjaRenderer(tokenizer)
 
 
 __all__ = [
+    "TOKENIZER_MODES",
     "ChatRenderError",
     "ChatRenderer",
     "Dsv4Renderer",
     "JinjaRenderer",
     "Qwen4Renderer",
+    "resolve_tokenizer_mode",
     "select_renderer",
     "select_renderer_class",
 ]

@@ -11,7 +11,7 @@ from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
 from freetoken.distributed import DistributedInfo
 from freetoken.engine.config import MAMBA_SSM_CACHE_DTYPES
 from freetoken.scheduler import SchedulerConfig
-from freetoken.utils import float_dtype_name, init_logger, is_qwen4_checkpoint
+from freetoken.utils import float_dtype_name, init_logger
 
 logger = init_logger(__name__)
 
@@ -49,6 +49,8 @@ class ServerArgs(SchedulerConfig):
     shell_mode: bool = False
     served_model_name: str | None = None
     tool_call_parser: str = "llama3"
+    # How chat prompts are rendered: "hf", "dsv4" or "qwen4" (see tokenizer/renderers); parse_args resolves "auto" once
+    tokenizer_mode: str = "auto"
     # Reasoning parser that splits <think> reasoning from content for OpenAI
     # responses. None disables it (default for models without a reasoning protocol).
     reasoning_parser: str | None = None
@@ -201,7 +203,7 @@ def parse_args(
 
         return gpu_arg(value)
 
-    def _infer_tool_call_parser(model_path: str) -> str:
+    def _infer_tool_call_parser(model_path: str, tokenizer_mode: str) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
 
@@ -237,7 +239,7 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if is_qwen4_checkpoint(model_path):
+        if tokenizer_mode == "qwen4":
             return "qwen4"
         # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
@@ -264,7 +266,7 @@ def parse_args(
             return "mistral"
         return "llama3"
 
-    def _infer_reasoning_parser(model_path: str) -> str | None:
+    def _infer_reasoning_parser(model_path: str, tokenizer_mode: str) -> str | None:
         try:
             from freetoken.utils import cached_load_hf_config
 
@@ -291,7 +293,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if is_qwen4_checkpoint(model_path):
+        if tokenizer_mode == "qwen4":
             return "qwen4"
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
@@ -687,6 +689,17 @@ def parse_args(
         help="Model id returned by /v1/models. Defaults to the basename of --model.",
     )
 
+    parser.add_argument(
+        "--tokenizer-mode",
+        type=str,
+        default="auto",
+        choices=["auto", "hf", "dsv4", "qwen4"],
+        help=(
+            "How chat prompts become token ids. 'hf' renders the chat template (or the DeepSeek-V4 encoder "
+            "a checkpoint ships without one), 'dsv4' always uses the checkpoint's DeepSeek-V4 encoder, "
+            "'qwen4' uses the Qwen4 chat encoder. 'auto' picks qwen4 for Qwen4 checkpoints, else hf."
+        ),
+    )
     parser.add_argument(
         "--tool-call-parser",
         type=str,
@@ -1144,11 +1157,16 @@ def parse_args(
             os.path.basename(os.path.normpath(kwargs["model_path"])) or kwargs["model_path"]
         )
 
+    if kwargs["tokenizer_mode"] == "auto":
+        from freetoken.tokenizer.renderers import resolve_tokenizer_mode
+
+        kwargs["tokenizer_mode"] = resolve_tokenizer_mode(kwargs["model_path"])
+
     if kwargs["tool_call_parser"] == "auto":
-        kwargs["tool_call_parser"] = _infer_tool_call_parser(kwargs["model_path"])
+        kwargs["tool_call_parser"] = _infer_tool_call_parser(kwargs["model_path"], kwargs["tokenizer_mode"])
 
     if kwargs["reasoning_parser"] == "auto":
-        kwargs["reasoning_parser"] = _infer_reasoning_parser(kwargs["model_path"])
+        kwargs["reasoning_parser"] = _infer_reasoning_parser(kwargs["model_path"], kwargs["tokenizer_mode"])
     elif kwargs["reasoning_parser"] == "off":
         kwargs["reasoning_parser"] = None
 

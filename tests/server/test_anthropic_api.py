@@ -905,10 +905,10 @@ def test_frontend_tokenizer_concurrent_first_build_dedupes():
 
     orig_load, orig_tm = _utils.load_tokenizer, _tok.TokenizeManager
     _utils.load_tokenizer = _slow_load
-    _tok.TokenizeManager = lambda tok, mm=None, model_path=None: tok
+    _tok.TokenizeManager = lambda tok, mm=None, tokenizer_mode="auto": tok
     try:
         fm = FrontendManager(
-            config=SimpleNamespace(model_path="dedupe-test", mm=None),
+            config=SimpleNamespace(model_path="dedupe-test", mm=None, tokenizer_mode="auto"),
             send_tokenizer=None,
             recv_tokenizer=None,
         )

@@ -863,7 +863,7 @@ def test_qwen4_message_text_never_becomes_control_tokens():
     from freetoken.utils import load_tokenizer
 
     tokenizer = load_tokenizer(model_path)
-    manager = TokenizeManager(tokenizer, model_path=model_path)
+    manager = TokenizeManager(tokenizer)
     assert isinstance(manager.renderer, Qwen4Renderer)
 
     def ids(content):

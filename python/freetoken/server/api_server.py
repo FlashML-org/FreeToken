@@ -223,7 +223,7 @@ class FrontendManager:
                 self._frontend_tokenizer = TokenizeManager(
                     load_tokenizer(self.config.model_path),
                     get_mm_processor(self.config.model_path, self.config.mm),
-                    model_path=self.config.model_path,
+                    tokenizer_mode=self.config.tokenizer_mode,
                 )
             return self._frontend_tokenizer
 
@@ -1097,7 +1097,7 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
 
     from freetoken.tokenizer.renderers import select_renderer_class
 
-    _GLOBAL_STATE.renderer_class = select_renderer_class(config.model_path)
+    _GLOBAL_STATE.renderer_class = select_renderer_class(config.tokenizer_mode)
 
     from .supervisor import LoadProgress, run_backend_supervisor
 
