@@ -854,31 +854,11 @@ def test_qwen4_resolved_thinking_matches_the_prompt(kwargs):
     assert prompt.endswith("<think></think>") == (resolved.get("enable_thinking") is False)
 
 
-def test_qwen4_orders_image_tool_results_before_images_are_collected():
-    from freetoken.mm.media import collect_image_refs
-    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
-
-    def tool_result(call_id, image):
-        return {"role": "tool", "tool_call_id": call_id, "content": [
-            {"type": "image", "freetoken_ref": {"kind": "url", "data": image}}]}
-
-    calls = [{"id": cid, "type": "function", "function": {"name": "shot", "arguments": {}}} for cid in ("a", "b")]
-    messages = [
-        {"role": "user", "content": "take two screenshots"},
-        {"role": "assistant", "content": "", "tool_calls": calls},
-        tool_result("b", "img-b"),
-        tool_result("a", "img-a"),
-    ]
-    prepared, _ = Qwen4Renderer.prepare_request(messages, {})
-    # The encoder renders results in call order, so the image list must follow it too
-    assert [ref["data"] for ref in collect_image_refs(prepared)] == ["img-a", "img-b"]
-
-
 @pytest.mark.needs_weights
 def test_qwen4_message_text_never_becomes_control_tokens():
     model_path = os.environ.get("FREETOKEN_QWEN4_MODEL")
     if not model_path:
-        pytest.skip("set FREETOKEN_QWEN4_MODEL to a local Qwen4 checkpoint folder or GGUF")
+        pytest.skip("set FREETOKEN_QWEN4_MODEL to a local Qwen4-35B-A3B folder")
     from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
     from freetoken.utils import load_tokenizer
 

@@ -78,8 +78,9 @@ class TokenizeManager:
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
         validate a request before committing an SSE stream. Sanitizes
-        ``reasoning_effort`` first: every render path (worker, frontend
-        validation, count_tokens) must quantize identically."""
+        ``reasoning_effort`` first (or runs the renderer's ``prepare_request``):
+        every render path (worker, frontend validation, count_tokens) must
+        resolve it identically."""
         if not isinstance(msg.text, list):
             return msg.text
         messages, kwargs = self._chat_inputs(msg)

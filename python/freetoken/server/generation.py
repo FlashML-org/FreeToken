@@ -429,7 +429,9 @@ async def count_prompt_tokens(
         (user_msg,) = await asyncio.to_thread(manager.tokenize, [msg])
     except InlineSystemError as exc:
         raise GenerationError(str(exc)) from exc
-    except (_TemplateError, ChatRenderError) as exc:
+    except _TemplateError as exc:
+        raise GenerationError(str(exc)) from exc
+    except ChatRenderError as exc:
         raise GenerationError(str(exc)) from exc
     return int(user_msg.input_ids.numel())
 
