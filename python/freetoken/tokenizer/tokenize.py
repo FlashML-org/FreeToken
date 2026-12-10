@@ -31,10 +31,13 @@ _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
 
 
 class TokenizeManager:
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None) -> None:
+    def __init__(
+        self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None, *, model_path: str | None = None
+    ) -> None:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
-        self.renderer = select_renderer(tokenizer)
+        # GGUF tokenizers carry no name_or_path, so the server passes the checkpoint path
+        self.renderer = select_renderer(tokenizer, model_path if model_path is not None else getattr(tokenizer, "name_or_path", "") or "")
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -83,10 +86,13 @@ class TokenizeManager:
         return self.renderer.render_text(messages, msg.tools, kwargs, images=msg.images)
 
     def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
-        if kwargs.get("enable_thinking") is False:
-            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
-        messages = msg.text
+        if self.renderer.resolves_effort:
+            messages, kwargs = self.renderer.prepare_request(msg.text, msg.chat_template_kwargs)
+        else:
+            messages = msg.text
+            kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+            if kwargs.get("enable_thinking") is False:
+                kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         if msg.inline_system_policy is not None:
             if msg.inline_system_policy not in ("auto", "preserve", "fold"):
                 raise ValueError(f"invalid inline system policy: {msg.inline_system_policy}")

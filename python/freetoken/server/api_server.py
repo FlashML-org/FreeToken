@@ -201,6 +201,8 @@ class FrontendManager:
     # another process — this is a deliberate second, read-only instance that keeps counting off
     # the generation path. The lock dedupes concurrent first builds.
     _frontend_tokenizer: Any = None
+    # The ChatRenderer class for this checkpoint, set at boot; submit_generation and count_tokens call its prepare_request
+    renderer_class: Any = None
     _frontend_tokenizer_lock: Any = field(default_factory=threading.Lock)
     # One-shot guard for warm_frontend_tokenizer(); benign if two polls race it.
     _frontend_warm_started: bool = False
@@ -219,7 +221,9 @@ class FrontendManager:
                 from freetoken.utils import load_tokenizer
 
                 self._frontend_tokenizer = TokenizeManager(
-                    load_tokenizer(self.config.model_path), get_mm_processor(self.config.model_path, self.config.mm)
+                    load_tokenizer(self.config.model_path),
+                    get_mm_processor(self.config.model_path, self.config.mm),
+                    model_path=self.config.model_path,
                 )
             return self._frontend_tokenizer
 
@@ -1090,6 +1094,10 @@ def run_api_server(config: ServerArgs, start_backend: Callable[[], "Any"], run_s
             encoder=BaseTokenizerMsg.encoder,
         ),
     )
+
+    from freetoken.tokenizer.renderers import select_renderer_class
+
+    _GLOBAL_STATE.renderer_class = select_renderer_class(config.model_path)
 
     from .supervisor import LoadProgress, run_backend_supervisor
 

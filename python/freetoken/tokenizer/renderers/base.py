@@ -6,13 +6,26 @@ from typing import Any, ClassVar
 from transformers import PreTrainedTokenizerBase
 
 
+class ChatRenderError(ValueError):
+    """The request cannot be rendered for this model (a client error)."""
+
+
 class ChatRenderer(ABC):
     """Turns a chat request (messages, tools, template kwargs, images) into the prompt the model was trained on."""
 
     add_special_tokens: ClassVar[bool]
+    # True: prepare_request settles reasoning_effort / enable_thinking, so the generic effort quantization is skipped
+    resolves_effort: ClassVar[bool] = False
 
     def __init__(self, tokenizer: PreTrainedTokenizerBase) -> None:
         self.tokenizer = tokenizer
+
+    @classmethod
+    def prepare_request(
+        cls, messages: list[dict[str, Any]], chat_template_kwargs: dict[str, Any] | None
+    ) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+        """Rewrite a request before the server collects its images and builds its parsers; needs no tokenizer."""
+        return messages, chat_template_kwargs
 
     @abstractmethod
     def render_text(

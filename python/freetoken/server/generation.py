@@ -26,6 +26,7 @@ from freetoken.message import TokenizeMsg
 from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
 from freetoken.tokenizer.effort import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
+from freetoken.tokenizer.renderers import ChatRenderError
 
 try:
     # Chat templates render through jinja2 (a transformers dependency): a TemplateError means
@@ -356,9 +357,24 @@ def split_tool_lists(
 # --------------------------------------------------------------------------- #
 # The primitive: submit + generate (consume a GenSpec, drive the engine waist).
 # --------------------------------------------------------------------------- #
+def _prepare_request(
+    messages: list[dict[str, Any]], chat_template_kwargs: dict[str, Any] | None, state: Any
+) -> tuple[list[dict[str, Any]], dict[str, Any] | None]:
+    renderer_class = getattr(state, "renderer_class", None)
+    if renderer_class is None:
+        return messages, chat_template_kwargs
+    try:
+        return renderer_class.prepare_request(messages, chat_template_kwargs)
+    except ChatRenderError as exc:
+        raise GenerationError(str(exc)) from exc
+
+
 async def submit_generation(spec: GenSpec, state: Any) -> int:
     """Enqueue one generation from a GenSpec; return its uid. Every protocol adapter
-    calls this — it takes the neutral spec, not a wire request type."""
+    calls this — it takes the neutral spec, not a wire request type. The renderer's
+    prepare_request rewrites ``spec`` first, so the parsers built from it later see
+    the request as rendered."""
+    spec.messages, spec.chat_template_kwargs = _prepare_request(spec.messages, spec.chat_template_kwargs, state)
     refs = collect_image_refs(spec.messages)
     images = await _resolve_images(refs, state) if refs else None
     uid = state.new_user()
@@ -396,6 +412,7 @@ async def count_prompt_tokens(
     class the generation path maps to a 400. A tokenizer *initialization* failure (missing
     template, load error) propagates as its original exception, a server fault. Load + tokenize
     run in a worker thread so the event loop is never blocked."""
+    messages, chat_template_kwargs = _prepare_request(messages, chat_template_kwargs, state)
     refs = collect_image_refs(messages)
     images = await _resolve_images(refs, state) if refs else None
     msg = TokenizeMsg(
@@ -412,7 +429,7 @@ async def count_prompt_tokens(
         (user_msg,) = await asyncio.to_thread(manager.tokenize, [msg])
     except InlineSystemError as exc:
         raise GenerationError(str(exc)) from exc
-    except _TemplateError as exc:
+    except (_TemplateError, ChatRenderError) as exc:
         raise GenerationError(str(exc)) from exc
     return int(user_msg.input_ids.numel())
 

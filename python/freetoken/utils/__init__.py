@@ -10,6 +10,7 @@ from .arch import (
 from .hf import (
     cached_load_hf_config,
     download_hf_weight,
+    is_qwen4_checkpoint,
     load_eos_token_ids,
     load_generation_sampling,
     load_image_processor,
@@ -32,6 +33,7 @@ from .torch_utils import aux_stream, float_dtype_name, if_runs_in_parallel, limi
 __all__ = [
     "cached_load_hf_config",
     "download_hf_weight",
+    "is_qwen4_checkpoint",
     "load_eos_token_ids",
     "load_generation_sampling",
     "load_tokenizer",

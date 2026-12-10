@@ -47,6 +47,20 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
     return tokenizer
 
 
+def is_qwen4_checkpoint(model_path: str) -> bool:
+    """Qwen4 (HF ``qwen4_moe``, or a GGUF whose tokenizer pre is "qwen4"), which renders and parses with the Qwen4 protocol."""
+    from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
+
+    try:
+        src = gguf_config_source(model_path)
+        if src is not None:
+            # Qwen4 and Qwen3.8-Flash GGUFs share the qwen4exp architecture; llama.cpp's converter marks the Qwen4 tokenizer as pre "qwen4"
+            return load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
+        return cached_load_hf_config(model_path).model_type == "qwen4_moe"
+    except Exception:  # noqa: BLE001 -- an unreadable checkpoint fails later with the loader's own error
+        return False
+
+
 def tokenizer_subfolder(model_path: str) -> str:
     """The family's ``ModelSpec.tokenizer_subfolder``, or "" (the checkpoint root)."""
     from freetoken.models.register import get_model_spec

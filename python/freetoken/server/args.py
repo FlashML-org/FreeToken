@@ -11,7 +11,7 @@ from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
 from freetoken.distributed import DistributedInfo
 from freetoken.engine.config import MAMBA_SSM_CACHE_DTYPES
 from freetoken.scheduler import SchedulerConfig
-from freetoken.utils import float_dtype_name, init_logger
+from freetoken.utils import float_dtype_name, init_logger, is_qwen4_checkpoint
 
 logger = init_logger(__name__)
 
@@ -201,16 +201,6 @@ def parse_args(
 
         return gpu_arg(value)
 
-    def _is_qwen4_gguf(model_path: str) -> bool:
-        # Qwen4 and Qwen3.8-Flash GGUFs share the qwen4exp architecture; llama.cpp's converter marks the Qwen4 tokenizer as pre "qwen4"
-        from freetoken.models.gguf.reader import gguf_config_source, load_gguf_metadata
-
-        try:
-            src = gguf_config_source(model_path)
-            return src is not None and load_gguf_metadata(src).get("tokenizer.ggml.pre") == "qwen4"
-        except Exception:
-            return False  # an unreadable file fails later with the loader's own error
-
     def _infer_tool_call_parser(model_path: str) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
@@ -247,7 +237,7 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if _is_qwen4_gguf(model_path):
+        if is_qwen4_checkpoint(model_path):
             return "qwen4"
         # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
@@ -301,7 +291,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if _is_qwen4_gguf(model_path):
+        if is_qwen4_checkpoint(model_path):
             return "qwen4"
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"

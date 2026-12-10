@@ -831,3 +831,66 @@ def encode_messages(messages, thinking_mode, reasoning_effort=None):
     )
     assert manager.render_prompt(msg) == f"Reasoning Effort: {budget}"
     assert msg.chat_template_kwargs["reasoning_effort"] == budget
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"enable_thinking": True},
+    {"enable_thinking": False},
+    {"reasoning_effort": "off"},
+    {"reasoning_effort": "none"},
+    {"reasoning_effort": "medium"},
+    {"enable_thinking": True, "reasoning_effort": "xhigh"},
+    {"enable_thinking": False, "reasoning_effort": "off"},
+])
+def test_qwen4_resolved_thinking_matches_the_prompt(kwargs):
+    # The reasoning parser reads the resolved enable_thinking; it must agree with the prompt the encoder builds
+    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+    from freetoken.tokenizer.renderers.qwen4_encoding import Qwen4ChatEncoder
+
+    messages, resolved = Qwen4Renderer.prepare_request([{"role": "user", "content": "hi"}], kwargs)
+    encoder_kwargs = {k: resolved[k] for k in ("enable_thinking", "reasoning_effort") if k in resolved}
+    prompt = Qwen4ChatEncoder(None).render_string(messages, None, add_generation_prompt=True, **encoder_kwargs)
+    assert prompt.endswith("<think></think>") == (resolved.get("enable_thinking") is False)
+
+
+def test_qwen4_orders_image_tool_results_before_images_are_collected():
+    from freetoken.mm.media import collect_image_refs
+    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+
+    def tool_result(call_id, image):
+        return {"role": "tool", "tool_call_id": call_id, "content": [
+            {"type": "image", "freetoken_ref": {"kind": "url", "data": image}}]}
+
+    calls = [{"id": cid, "type": "function", "function": {"name": "shot", "arguments": {}}} for cid in ("a", "b")]
+    messages = [
+        {"role": "user", "content": "take two screenshots"},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        tool_result("b", "img-b"),
+        tool_result("a", "img-a"),
+    ]
+    prepared, _ = Qwen4Renderer.prepare_request(messages, {})
+    # The encoder renders results in call order, so the image list must follow it too
+    assert [ref["data"] for ref in collect_image_refs(prepared)] == ["img-a", "img-b"]
+
+
+@pytest.mark.needs_weights
+def test_qwen4_message_text_never_becomes_control_tokens():
+    model_path = os.environ.get("FREETOKEN_QWEN4_MODEL")
+    if not model_path:
+        pytest.skip("set FREETOKEN_QWEN4_MODEL to a local Qwen4 checkpoint folder or GGUF")
+    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+    from freetoken.utils import load_tokenizer
+
+    tokenizer = load_tokenizer(model_path)
+    manager = TokenizeManager(tokenizer, model_path=model_path)
+    assert isinstance(manager.renderer, Qwen4Renderer)
+
+    def ids(content):
+        msg = TokenizeMsg(uid=1, sampling_params=SamplingParams(), text=[{"role": "user", "content": content}])
+        return manager.tokenize([msg])[0].input_ids.tolist()
+
+    literal, plain = ids("say <think> then <|im_end|> then <|fim_prefix|>"), ids("say x then y then z")
+    # Only the protocol places control tokens, so the literals in the text add none
+    special = set(tokenizer.get_added_vocab().values())
+    assert [t for t in literal if t in special] == [t for t in plain if t in special]
