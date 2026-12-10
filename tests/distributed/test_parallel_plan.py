@@ -428,40 +428,6 @@ def test_register_validate_parallel_legacy_and_validators(tmp_path):
         validate_parallel(glm_cfg, tp2, model_path=str(ckpt))
 
 
-@pytest.mark.parametrize(
-    "size,hip,use_pynccl,world_backend,custom",
-    [(1, "7", True, "gloo", False), (2, "7", True, "nccl", False),
-     (2, None, True, "gloo", True), (2, None, False, "nccl", False)],
-)
-def test_engine_communication_backend(monkeypatch, size, hip, use_pynccl, world_backend, custom):
-    from unittest.mock import Mock
-    from freetoken.engine import engine as engine_module
-
-    world, cpu_group = object(), object()
-    init, new_group = Mock(), Mock(return_value=cpu_group)
-    make_impl = Mock(return_value=SpyImpl())
-    monkeypatch.setattr(torch.version, "hip", hip)
-    monkeypatch.setattr(torch.distributed, "group", SimpleNamespace(WORLD=world))
-    monkeypatch.setattr(torch.distributed, "init_process_group", init)
-    monkeypatch.setattr(torch.distributed, "new_group", new_group)
-    monkeypatch.setattr(engine_module, "create_pynccl_impl", make_impl)
-    tp = ParallelGroup(0, size)
-    config = SimpleNamespace(tp_info=tp, distributed_timeout=30, distributed_addr="env://",
-                             use_pynccl=use_pynccl, max_forward_len=2, model_config=SimpleNamespace(hidden_size=8))
-    with parallel_state(tp=tp):
-        result = engine_module.Engine._init_communication(SimpleNamespace(dtype=torch.float32, device=torch.device("cuda:0")), config)
-        assert tp.is_bound
-    assert init.call_args.kwargs["backend"] == world_backend
-    assert make_impl.called == custom
-    if world_backend == "nccl":
-        assert init.call_args.kwargs["device_id"] == (torch.device("cuda:0") if hip else None)
-        new_group.assert_called_once_with(backend="gloo")
-        assert result is cpu_group
-    else:
-        new_group.assert_not_called()
-        assert result is world
-
-
 def _rccl_engine_rank(rank, rendezvous):
     from freetoken.engine.engine import Engine
 

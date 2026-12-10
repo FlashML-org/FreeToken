@@ -761,10 +761,10 @@ class Engine:
                     create_pynccl_impl(config.tp_info.rank, config.tp_info.size, tp_cpu_group, max_bytes)
                 )
         else:
-            # Establish RCCL before allocating the expert banks and serving the first embedding collective.
+            # Create the communicator before sizing the KV cache and allocating expert banks.
             torch.distributed.init_process_group(
                 backend="nccl",
-                device_id=self.device if torch.version.hip is not None else None,
+                device_id=self.device,
                 rank=config.tp_info.rank,
                 world_size=config.tp_info.size,
                 timeout=timedelta(seconds=config.distributed_timeout),
