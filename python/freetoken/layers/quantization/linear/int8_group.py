@@ -12,7 +12,7 @@ from .base import LinearKernel, LinearMethod
 
 
 class TritonInt8GroupLinearKernel(LinearKernel):
-    """W8A16: CUDA-core GEMV at M <= 2, a tensor-core GEMM template above."""
+    """W8A16: CUDA-core GEMV at M <= 2, a tensor-core GEMM template above; on gfx12 a split-K FMA GEMV up to M = 4."""
 
     name = "triton"
 
