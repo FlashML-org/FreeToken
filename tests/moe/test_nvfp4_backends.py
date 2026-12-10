@@ -679,3 +679,61 @@ def test_b12x_pack_keeps_per_layer_banks_and_flat_alphas():
     assert len(cache.bank_sources["gate_up"]) == L
     assert sum(t.shape[0] for t in cache.bank_sources["gate_up"]) == total
     assert cache.gate_up_alpha.shape == (total,)
+
+
+@cuda
+@pytest.mark.parametrize("rows", [32, 96])
+def test_triton_wide_decode_gemm_replays_in_a_cuda_graph_as_it_runs_eager(monkeypatch, rows):
+    """A wide decode step on resident banks runs the prefill GEMM inside the decode CUDA graph: captured at the step's
+    rows (8 requests with 3 drafts, 16 with 5) at the 35B-A3B shapes, a replay over new activations, routes and weights
+    gives the eager call's bits, and its output is the decode GEMV's up to the order of the sums."""
+    from types import SimpleNamespace
+
+    from freetoken.kernel import nvfp4_moe
+    from freetoken.layers.quantization import ExpertView
+    from freetoken.layers.quantization.moe.nvfp4 import TritonNvfp4MoEKernel
+
+    device = torch.device("cuda")
+    experts, top_k, hidden_size, inter = 256, 8, 2048, 512
+    g = torch.Generator().manual_seed(rows)
+
+    def bank(n, k):
+        packed = torch.randint(0, 256, (experts, n, k // 2), dtype=torch.uint8, generator=g)
+        scale = (torch.rand(experts, n, k // 16, generator=g) * 1.5 + 0.25).to(torch.float8_e4m3fn)
+        return packed.to(device), scale.to(device), (torch.rand(experts, n, generator=g) + 0.5).to(device)
+
+    def inputs():
+        x = (torch.randn(rows, hidden_size, generator=g) / 4).to(device, torch.bfloat16)
+        weights = torch.rand(rows, top_k, generator=g).to(device)
+        ids = torch.stack([torch.randperm(experts, generator=g)[:top_k] for _ in range(rows)])
+        return x, weights, ids.to(device, torch.int32).contiguous()
+
+    roles = ("gate_up", "gate_up_scale", "gate_up_global", "down", "down_scale", "down_global")
+    view = ExpertView(dict(zip(roles, (*bank(2 * inter, hidden_size), *bank(hidden_size, inter)))), n=experts)
+    layer = SimpleNamespace(activation="silu", alpha=1.702, limit=7.0, apply_router_weight_on_input=False)
+    kernel = TritonNvfp4MoEKernel()
+    monkeypatch.setattr(nvfp4_moe, "_DECODE_GEMM_ROWS", 32)
+    static = inputs()
+
+    def step():
+        return kernel.apply(layer, *static, view, is_prefill=False)
+
+    for _ in range(3):
+        step()
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = step()
+    fresh = inputs()
+    for into, value in zip(static, fresh):
+        into.copy_(value)
+    graph.replay()
+    torch.cuda.synchronize()
+    eager = kernel.apply(layer, fresh[0].clone(), *fresh[1:], view, is_prefill=True)
+    assert captured.shape == (rows, hidden_size)
+    assert not torch.isnan(captured).any()
+    assert torch.equal(captured.view(torch.int16), eager.view(torch.int16))
+
+    monkeypatch.setattr(nvfp4_moe, "_DECODE_GEMM_ROWS", 0)
+    gemv = kernel.apply(layer, *fresh, view, is_prefill=False).float()
+    assert ((captured.float() - gemv).norm() / gemv.norm()).item() < 2e-2
