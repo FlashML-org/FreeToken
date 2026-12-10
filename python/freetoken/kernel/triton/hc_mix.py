@@ -4,6 +4,7 @@
 program of a row group reduces); ``_hc_mix_up_kernel`` runs the up projection and the sigmoid-gated stream mean.
 The down and up projections are each bf16, or int8 with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``), rounded to bf16
 before the dot; the inject rows follow the lora rows in the down weight, or sit bf16 in their own tensor.
+On gfx12 the products are fp32 multiply-reduces over the tokens padded to a power of two, up to 8 tokens.
 """
 
 from __future__ import annotations
@@ -16,15 +17,17 @@ import triton.language as tl
 
 from freetoken.kernel.triton.hc import _pdl_supported
 from freetoken.kernel.utils import _is_rocm
+from freetoken.utils.arch import get_rocm_gfx_arch
 
-MAX_TOKENS = 16
+# on ROCm the per-token FMA trails the unfused chain past 8 tokens
+MAX_TOKENS = 8 if _is_rocm() else 16
 K_SLICE = 256  # K slice of one down program, inside one stream
 DOWN_ROWS = 32  # down rows of one program
 SCALE_GROUP = tl.constexpr(32)  # input elements per int8 scale
 
 
 @triton.jit
-def load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.constexpr, K: tl.constexpr, KN: tl.constexpr, W8: tl.constexpr):
+def load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.constexpr, K: tl.constexpr, KN: tl.constexpr, W8: tl.constexpr, FMA: tl.constexpr):
     """bf16 weights of ``N`` rows over ``K`` inputs from ``k0`` (``KN`` of them real); int8 rows times their scales when ``W8``."""
     offs_k = tl.arange(0, K)
     mask = rmask[:, None] & (offs_k < KN)[None, :]
@@ -33,11 +36,28 @@ def load_rows(W_ptr, WS_ptr, stride_w, stride_ws, rows, rmask, k0, N: tl.constex
         offs_g = tl.arange(0, K // SCALE_GROUP)
         smask = rmask[:, None] & (offs_g < KN // SCALE_GROUP)[None, :]
         sc = tl.load(WS_ptr + rows[:, None] * stride_ws + k0 // SCALE_GROUP + offs_g[None, :], mask=smask, other=0.0)
-        # int8 is exact in bf16 and the bf16 product rounds once, as an fp32 product would; an fp32 tile spills the down kernel on sm_89
-        w = tl.reshape(q.to(tl.bfloat16), (N, K // SCALE_GROUP, SCALE_GROUP)) * sc.to(tl.bfloat16)[:, :, None]
+        if FMA:
+            # ROCm truncates a bf16 product, so multiply in fp32 and round to nearest
+            w = (tl.reshape(q.to(tl.float32), (N, K // SCALE_GROUP, SCALE_GROUP)) * sc.to(tl.float32)[:, :, None]).to(tl.bfloat16)
+        else:
+            # int8 is exact in bf16 and the bf16 product rounds once, as an fp32 product would; an fp32 tile spills the down kernel on sm_89
+            w = tl.reshape(q.to(tl.bfloat16), (N, K // SCALE_GROUP, SCALE_GROUP)) * sc.to(tl.bfloat16)[:, :, None]
         return tl.reshape(w, (N, K))
     else:
         return tl.load(W_ptr + rows[:, None] * stride_w + k0 + offs_k[None, :], mask=mask, other=0.0)
+
+
+@triton.jit
+def rows_dot(w, x, offs_t, N: tl.constexpr, TP: tl.constexpr, FMA: tl.constexpr):
+    """``w [N, K] @ x [TP, K].T`` in fp32: ``tl.dot`` (TP >= 16), or one fp32 multiply-reduce per token with ``FMA``."""
+    if not FMA:
+        return tl.dot(w, tl.trans(x))
+    wf = w.to(tl.float32)
+    acc = tl.zeros((N, TP), dtype=tl.float32)
+    for t in tl.static_range(TP):
+        xt = tl.sum(tl.where((offs_t == t)[:, None], x.to(tl.float32), 0.0), axis=0)
+        acc += tl.where((offs_t == t)[None, :], tl.sum(wf * xt[None, :], axis=1)[:, None], 0.0)
+    return acc
 
 
 @triton.jit(do_not_specialize=["T"])
@@ -49,7 +69,8 @@ def _hc_mix_down_kernel(
     LORA_ptr, SOUT_ptr, RS_ptr,
     T, eps,
     HIDDEN: tl.constexpr, HC: tl.constexpr, LR: tl.constexpr, SPLIT: tl.constexpr, KS: tl.constexpr,
-    BR: tl.constexpr, TP: tl.constexpr, W8: tl.constexpr, INJ_APART: tl.constexpr, COMBINE: tl.constexpr, GATED: tl.constexpr, launch_pdl: tl.constexpr,
+    BR: tl.constexpr, TP: tl.constexpr, W8: tl.constexpr, INJ_APART: tl.constexpr, COMBINE: tl.constexpr, GATED: tl.constexpr, FMA: tl.constexpr,
+    launch_pdl: tl.constexpr,
 ):
     g = tl.program_id(0)
     split = tl.program_id(1)
@@ -61,9 +82,9 @@ def _hc_mix_down_kernel(
     k0 = split * KS
     # the weights do not depend on the kernel before: load them ahead of the wait
     if INJ_APART and row0 >= LR:
-        w = load_rows(WI_ptr, WI_ptr, stride_wi, stride_wi, row0 - LR + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, False)
+        w = load_rows(WI_ptr, WI_ptr, stride_wi, stride_wi, row0 - LR + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, False, FMA)
     else:
-        w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, row0 + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, W8)
+        w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, row0 + offs_r, (row0 + offs_r) < rows, k0, BR, KS, KS, W8, FMA)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
     c = k0 // HIDDEN
@@ -88,7 +109,7 @@ def _hc_mix_down_kernel(
     x = (r + r * wn[None, :]).to(tl.bfloat16)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
-    acc = tl.dot(w, tl.trans(x))
+    acc = rows_dot(w, x, offs_t, BR, TP, FMA)
     # real tokens only: the padding would multiply the split-K traffic by 16 at one token
     tl.store(PART_ptr + (split * TP + offs_t[None, :]) * (groups * BR) + row0 + offs_r[:, None], acc, mask=tmask[None, :])
     tl.store(SS_ptr + (g * SPLIT + split) * TP + offs_t, ss, mask=tmask)
@@ -125,7 +146,7 @@ def _hc_mix_down_kernel(
 def _hc_mix_up_kernel(
     W_ptr, WS_ptr, stride_w, stride_ws, LORA_ptr, RS_ptr, R_ptr, stride_R, NORM_ptr, X_ptr, stride_x, T,
     HIDDEN: tl.constexpr, HC: tl.constexpr, LR: tl.constexpr, LRP: tl.constexpr, BC: tl.constexpr, TP: tl.constexpr,
-    W8: tl.constexpr, launch_pdl: tl.constexpr,
+    W8: tl.constexpr, FMA: tl.constexpr, launch_pdl: tl.constexpr,
 ):
     d0 = tl.program_id(0) * BC
     offs_m = tl.arange(0, HC * BC)  # row m: stream m // BC, column d0 + m % BC
@@ -133,7 +154,7 @@ def _hc_mix_up_kernel(
     offs_t = tl.arange(0, TP)
     lmask = offs_l < LR
     col = (offs_m // BC) * HIDDEN + d0 + offs_m % BC
-    w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, col, col >= 0, 0, HC * BC, LRP, LR, W8)
+    w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, col, col >= 0, 0, HC * BC, LRP, LR, W8, FMA)
     wn = tl.load(NORM_ptr + col).to(tl.float32)
     if launch_pdl:
         tl.extra.cuda.gdc_wait()
@@ -143,7 +164,7 @@ def _hc_mix_up_kernel(
     rs = tl.load(RS_ptr + offs_t[None, :] * HC + (offs_m // BC)[:, None], mask=tmask[None, :], other=0.0)
     if launch_pdl:
         tl.extra.cuda.gdc_launch_dependents()
-    gate = tl.dot(w, tl.trans(lora)).to(tl.bfloat16).to(tl.float32)
+    gate = rows_dot(w, lora, offs_t, HC * BC, TP, FMA).to(tl.bfloat16).to(tl.float32)
     xn = r * rs
     xn = (xn + xn * wn[:, None]).to(tl.bfloat16).to(tl.float32)
     x = tl.sum(tl.reshape(tl.sigmoid(gate) * xn, (HC, BC, TP)), axis=0) / HC
@@ -158,7 +179,7 @@ def up_cols(lowrank: int) -> int:
 def supported(hidden: int, lowrank: int, hc: int) -> bool:
     """Whether ``hc_mix`` takes this shape."""
     return (
-        not _is_rocm()
+        (not _is_rocm() or (get_rocm_gfx_arch() or "").startswith("gfx12"))
         and hc & (hc - 1) == 0
         and hidden % K_SLICE == 0
         and lowrank % DOWN_ROWS == 0
@@ -209,6 +230,10 @@ def hc_mix(
     s = torch.empty(T, hc, dtype=torch.float32, device=R.device)
     rs = torch.empty(T, hc, dtype=torch.float32, device=R.device)
     pdl = _pdl_supported()
+    assert T <= MAX_TOKENS, (T, MAX_TOKENS)
+    # gfx1201: the dot over tokens padded to 16 is about 2x slower than an FMA over the tokens padded to a power of two
+    fma = _is_rocm()
+    tp = triton.next_power_of_2(T) if fma else MAX_TOKENS
     ds = down_scale if down_scale is not None else w_down
     wi = w_inject if w_inject is not None else w_down
     _hc_mix_down_kernel[(groups, split)](
@@ -216,16 +241,17 @@ def hc_mix(
         R, R.stride(0), y, y.stride(0), s_prev, s_prev.stride(0), y_shared, y_shared.stride(0), gate, gate.stride(0),
         w_norm, R_out, R_out.stride(0),
         partial, ss, counter, lora, s, rs, T, eps,
-        HIDDEN=hidden, HC=hc, LR=lowrank, SPLIT=split, KS=K_SLICE, BR=DOWN_ROWS, TP=MAX_TOKENS, W8=down_scale is not None, INJ_APART=w_inject is not None,
-        COMBINE=pending is not None, GATED=shared is not None, launch_pdl=pdl, num_warps=4,
+        HIDDEN=hidden, HC=hc, LR=lowrank, SPLIT=split, KS=K_SLICE, BR=DOWN_ROWS, TP=tp, W8=down_scale is not None, INJ_APART=w_inject is not None,
+        COMBINE=pending is not None, GATED=shared is not None, FMA=fma, launch_pdl=pdl, num_warps=4,
     )
     x = torch.empty(T, hidden, dtype=R.dtype, device=R.device)
-    bc = up_cols(lowrank)
+    # the FMA path reads its up rows fastest in narrow programs of one warp
+    bc, up_warps = (2, 1) if fma else (up_cols(lowrank), 4)
     us = up_scale if up_scale is not None else w_up
     _hc_mix_up_kernel[(hidden // bc,)](
         w_up, us, w_up.stride(0), us.stride(0), lora, rs, R_out, R_out.stride(0), w_norm, x, x.stride(0), T,
-        HIDDEN=hidden, HC=hc, LR=lowrank, LRP=triton.next_power_of_2(lowrank), BC=bc, TP=MAX_TOKENS,
-        W8=up_scale is not None, launch_pdl=pdl, num_warps=4,
+        HIDDEN=hidden, HC=hc, LR=lowrank, LRP=triton.next_power_of_2(lowrank), BC=bc, TP=tp,
+        W8=up_scale is not None, FMA=fma, launch_pdl=pdl, num_warps=up_warps,
     )
     return R_out, x, (s if rows > lowrank else None)
 
