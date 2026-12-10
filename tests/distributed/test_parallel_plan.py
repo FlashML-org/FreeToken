@@ -426,3 +426,30 @@ def test_register_validate_parallel_legacy_and_validators(tmp_path):
     )
     with pytest.raises(ValueError, match="bf16 dense weights"):
         validate_parallel(glm_cfg, tp2, model_path=str(ckpt))
+
+
+def _rccl_engine_rank(rank, rendezvous):
+    from freetoken.engine.engine import Engine
+
+    torch.cuda.set_device(rank)
+    tp = ParallelGroup(rank, 2)
+    config = SimpleNamespace(tp_info=tp, use_pynccl=True, distributed_timeout=30,
+                             distributed_addr=rendezvous, max_forward_len=1, model_config=SimpleNamespace(hidden_size=8))
+    try:
+        with parallel_state(tp=tp):
+            cpu_group = Engine._init_communication(SimpleNamespace(dtype=torch.bfloat16, device=torch.device("cuda", rank)), config)
+            value = torch.tensor([rank + 1.0], device=f"cuda:{rank}")
+            assert tp.all_reduce(value).item() == 3
+            assert tp.all_gather(value).tolist() == [3, 3]
+            count = torch.tensor([1])
+            torch.distributed.all_reduce(count, group=cpu_group)
+            assert count.item() == 2
+    finally:
+        if torch.distributed.is_initialized():
+            torch.distributed.destroy_process_group()
+
+
+@pytest.mark.slow
+@pytest.mark.skipif(torch.version.hip is None or torch.cuda.device_count() < 2, reason="needs two ROCm GPUs")
+def test_engine_routes_gpu_and_cpu_collectives_on_rocm(tmp_path):
+    torch.multiprocessing.spawn(_rccl_engine_rank, args=(f"file://{tmp_path}/rdzv",), nprocs=2)
