@@ -962,15 +962,14 @@ def test_tool_result_carries_the_wire_tool_use_id():
 
 
 def test_count_tokens_reads_the_real_manager_return_contract():
-    import torch
     from freetoken.tokenizer.tokenize import TokenizeManager
 
     class _Tokenizer:
         def apply_chat_template(self, messages, **kwargs):
             return "rendered"
 
-        def encode(self, prompt, return_tensors=None, add_special_tokens=True):
-            return torch.tensor([[7, 8, 9, 10, 11]], dtype=torch.long)
+        def encode(self, prompt, add_special_tokens=True):
+            return [7, 8, 9, 10, 11]
 
     client, _ = _count_client(TokenizeManager(_Tokenizer()))
     r = client.post(

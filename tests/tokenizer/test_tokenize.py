@@ -5,11 +5,11 @@ import os
 from copy import deepcopy
 
 import pytest
-import torch
 
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg
-from freetoken.tokenizer.tokenize import TokenizeManager, _dsv4_arguments_str
+from freetoken.tokenizer.renderers.dsv4 import Dsv4Renderer, _dsv4_arguments_str
+from freetoken.tokenizer.tokenize import TokenizeManager
 from freetoken.tokenizer.inline_system import InlineSystemError, normalize_inline_system, probe_inline_system
 
 
@@ -309,13 +309,12 @@ class FakeTokenizer:
         self.chat_template_messages = deepcopy(messages)
         return "rendered prompt"
 
-    def encode(self, prompt, return_tensors=None, add_special_tokens=True):
+    def encode(self, prompt, add_special_tokens=True):
         assert prompt == "rendered prompt"
-        assert return_tensors == "pt"
         # The template rendered every special token already; encode must not
         # add another bos on top (the muse-glimmer/llama double-bos bug).
         assert add_special_tokens is False
-        return torch.tensor([[1, 2, 3]], dtype=torch.long)
+        return [1, 2, 3]
 
 
 def test_tokenize_manager_passes_chat_template_kwargs():
@@ -414,12 +413,11 @@ class FakeDsv4Tokenizer:
         self.name_or_path = str(model_path)
         self.prompt = None
 
-    def encode(self, prompt, return_tensors=None, add_special_tokens=True):
+    def encode(self, prompt, add_special_tokens=True):
         self.prompt = prompt
-        assert return_tensors == "pt"
         # dsv4's own encoder path keeps the default special-token behavior.
         assert add_special_tokens is True
-        return torch.tensor([[4, 5, 6]], dtype=torch.long)
+        return [4, 5, 6]
 
 
 def test_dsv41_encoder_gets_image_sources_before_and_after_fetch(tmp_path):
@@ -533,7 +531,7 @@ def native_dsv4_manager():
     from transformers import AutoTokenizer
 
     manager = TokenizeManager(AutoTokenizer.from_pretrained(model_path, local_files_only=True))
-    assert manager._dsv4_encoder is not None, "checkpoint must supply the native DSV4 encoder"
+    assert isinstance(manager.renderer, Dsv4Renderer), "checkpoint must supply the native DSV4 encoder"
     return manager
 
 
@@ -725,8 +723,8 @@ class Qwen38LikeTokenizer:
             return f"prompt effort={effort}"
         return "prompt effort=off"
 
-    def encode(self, prompt, return_tensors=None, add_special_tokens=True):
-        return torch.tensor([[7, 8]], dtype=torch.long)
+    def encode(self, prompt, add_special_tokens=True):
+        return [7, 8]
 
 
 def test_tokenize_quantizes_foreign_effort_onto_the_template_vocabulary():

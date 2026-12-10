@@ -8,7 +8,7 @@ text-only edge models need.
 
 DeepSeek-V4 / V3.2 inject the opening ``<think>`` at the generation prompt, so
 the model output *starts inside* the reasoning block and only ever emits the
-closing ``</think>`` (see ``tokenizer/tokenize.py``). When
+closing ``</think>`` (see ``tokenizer/renderers/dsv4.py``). When
 thinking is active the caller must construct the parser with
 ``force_reasoning=True`` so the leading text is attributed to reasoning. The
 model also sometimes skips ``</think>`` and jumps straight to the ``｜DSML｜``
