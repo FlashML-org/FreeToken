@@ -6,6 +6,17 @@ from typing import Any, ClassVar
 from transformers import PreTrainedTokenizerBase
 
 
+def join_text_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Messages whose content is only text parts get that text as one string, as chat templates expect."""
+    out = []
+    for m in messages:
+        content = m.get("content")
+        if isinstance(content, list) and all(isinstance(p, dict) and p.get("type") == "text" for p in content):
+            m = {**m, "content": "".join(p.get("text") or "" for p in content)}
+        out.append(m)
+    return out
+
+
 class ChatRenderError(ValueError):
     """The request cannot be rendered for this model (a client error)."""
 

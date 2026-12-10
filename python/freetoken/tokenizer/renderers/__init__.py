@@ -4,7 +4,7 @@ from transformers import PreTrainedTokenizerBase
 
 from freetoken.utils import is_qwen4_checkpoint
 
-from .base import ChatRenderError, ChatRenderer
+from .base import ChatRenderError, ChatRenderer, join_text_parts
 from .dsv4 import Dsv4Renderer, load_dsv4_encoder
 from .jinja import JinjaRenderer
 from .qwen4 import Qwen4Renderer
@@ -43,6 +43,7 @@ __all__ = [
     "Dsv4Renderer",
     "JinjaRenderer",
     "Qwen4Renderer",
+    "join_text_parts",
     "resolve_tokenizer_mode",
     "select_renderer",
     "select_renderer_class",
