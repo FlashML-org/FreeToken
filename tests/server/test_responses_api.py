@@ -1058,4 +1058,5 @@ def test_convert_function_call_output_text_list_stays_a_plain_tool_message():
     )
     spec = RP.convert_responses_to_genspec(req, {})
     assert [m["role"] for m in spec.messages] == ["user", "assistant", "tool"]
-    assert spec.messages[2]["content"] == "ab"
+    # the parts stay apart; renderers whose template needs one string join them
+    assert spec.messages[2]["content"] == [{"type": "text", "text": "a"}, {"type": "text", "text": "b"}]

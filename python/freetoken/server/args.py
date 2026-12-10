@@ -203,7 +203,7 @@ def parse_args(
 
         return gpu_arg(value)
 
-    def _infer_tool_call_parser(model_path: str, tokenizer_mode: str) -> str:
+    def _infer_tool_call_parser(model_path: str, qwen4_output: bool) -> str:
         try:
             from freetoken.utils import cached_load_hf_config
 
@@ -239,7 +239,7 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
-        if tokenizer_mode == "qwen4":
+        if qwen4_output:
             return "qwen4"
         # Qwen3.8-Flash (qwen4_exp) keeps the Qwen3 think and tool layout, so it must not match the bare "qwen4" below
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
@@ -266,7 +266,7 @@ def parse_args(
             return "mistral"
         return "llama3"
 
-    def _infer_reasoning_parser(model_path: str, tokenizer_mode: str) -> str | None:
+    def _infer_reasoning_parser(model_path: str, qwen4_output: bool) -> str | None:
         try:
             from freetoken.utils import cached_load_hf_config
 
@@ -293,7 +293,7 @@ def parse_args(
             tag in marker for tag in ("v4", "deepseek_v4", "v3.2", "v32")
         ):
             return "deepseekv32"
-        if tokenizer_mode == "qwen4":
+        if qwen4_output:
             return "qwen4"
         if "qwen4_exp" in marker or "qwen4exp" in marker or "qwen3.8-flash" in marker:
             return "qwen3"
@@ -1162,11 +1162,17 @@ def parse_args(
 
         kwargs["tokenizer_mode"] = resolve_tokenizer_mode(kwargs["model_path"])
 
+    # A Qwen4 checkpoint emits the Qwen4 output format whatever renders its prompt
+    if kwargs["tool_call_parser"] == "auto" or kwargs["reasoning_parser"] == "auto":
+        from freetoken.utils import is_qwen4_checkpoint
+
+        qwen4_output = kwargs["tokenizer_mode"] == "qwen4" or is_qwen4_checkpoint(kwargs["model_path"])
+
     if kwargs["tool_call_parser"] == "auto":
-        kwargs["tool_call_parser"] = _infer_tool_call_parser(kwargs["model_path"], kwargs["tokenizer_mode"])
+        kwargs["tool_call_parser"] = _infer_tool_call_parser(kwargs["model_path"], qwen4_output)
 
     if kwargs["reasoning_parser"] == "auto":
-        kwargs["reasoning_parser"] = _infer_reasoning_parser(kwargs["model_path"], kwargs["tokenizer_mode"])
+        kwargs["reasoning_parser"] = _infer_reasoning_parser(kwargs["model_path"], qwen4_output)
     elif kwargs["reasoning_parser"] == "off":
         kwargs["reasoning_parser"] = None
 

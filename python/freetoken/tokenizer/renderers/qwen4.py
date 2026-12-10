@@ -6,6 +6,7 @@ from typing import Any
 from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerBase
 
+from ..effort import EFFORT_SCALE
 from .base import ChatRenderError, ChatRenderer
 from .qwen4_encoding import Qwen4ChatEncoder
 
@@ -42,9 +43,8 @@ def _encoder_effort(value: Any) -> str:
     if isinstance(value, str) and value.lower() in _EFFORTS:
         return _EFFORTS[value.lower()]
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 0.99:
-        if value == 0:
-            return "off"
-        return "low" if value < 1 / 3 else "high" if value < 2 / 3 else "xhigh"
+        # numbers take the nearest named level on the engine's effort scale, so 0.9 and "high" agree
+        return _EFFORTS[min(EFFORT_SCALE, key=lambda name: abs(EFFORT_SCALE[name] - value))]
     raise ChatRenderError(
         f"unsupported reasoning_effort {value!r} for Qwen4; expected one of {sorted(_EFFORTS)} or a number in [0, 0.99]"
     )
