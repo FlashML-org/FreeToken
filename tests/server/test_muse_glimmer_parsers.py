@@ -1223,11 +1223,9 @@ class _MuseLikeTokenizer:
         strength = kwargs.get("reasoning_strength") or "high"
         return f"<|begin_of_text|>system: Reasoning strength: {strength}. user: ping"
 
-    def encode(self, prompt, return_tensors=None, add_special_tokens=True):
-        import torch
-
+    def encode(self, prompt, add_special_tokens=True):
         assert add_special_tokens is False  # the template owns the bos
-        return torch.tensor([[1, 2, 3]], dtype=torch.long)
+        return [1, 2, 3]
 
 
 def test_effort_broadcast_reaches_reasoning_strength():

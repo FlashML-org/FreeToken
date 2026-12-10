@@ -72,6 +72,26 @@ THINKING_ON_KWARGS = {"enable_thinking": True, "thinking_mode": "enabled"}
 THINKING_ADAPTIVE_KWARGS = {"thinking_mode": "adaptive"}
 
 
+def resolve_thinking_mode(chat_template_kwargs: dict[str, Any] | None, tools: Any | None) -> str:
+    """Resolve the thinking mode (``"thinking"`` or ``"chat"``) for a chat request.
+
+    The single source of truth for this decision: the encode side
+    (``renderers/dsv4.py``) uses it to pick the prompt the model
+    sees, and the frontend parse side (``server/generation.py``) imports it to
+    decide whether the model's output begins inside a reasoning block. Keeping
+    one implementation prevents the two sides from disagreeing. Thinking is on
+    when tools are offered (dsv4 only emits well-formed tool calls in thinking
+    mode) or when the caller requests it via ``chat_template_kwargs``.
+    """
+    ctk = chat_template_kwargs or {}
+    mode = str(ctk.get("thinking_mode") or "chat")
+    if tools or ctk.get("enable_thinking") or ctk.get("thinking"):
+        mode = "thinking"
+    if mode not in ("chat", "thinking"):
+        mode = "chat"
+    return mode
+
+
 @dataclass(frozen=True)
 class EffortProfile:
     """What one checkpoint's template/encoder accepts, learned by probing it.

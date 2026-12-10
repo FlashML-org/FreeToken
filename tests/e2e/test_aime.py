@@ -162,11 +162,11 @@ def recommended_sampling(model_dir: Path) -> tuple[SamplingParams, int]:
 
 def format_chat(tokenizer, messages: list[dict]) -> str:
     """The thinking-mode prompt: the checkpoint's chat template, or DeepSeek-V4's encoder module."""
-    from freetoken.tokenizer.tokenize import _apply_dsv4_chat_encoder, _load_dsv4_encoder_if_needed
+    from freetoken.tokenizer.renderers import Dsv4Renderer, select_renderer
 
-    encoder = _load_dsv4_encoder_if_needed(tokenizer)
-    if encoder is not None:
-        return _apply_dsv4_chat_encoder(encoder, messages, None, {"enable_thinking": True})
+    renderer = select_renderer(tokenizer)
+    if isinstance(renderer, Dsv4Renderer):
+        return renderer.render_text(messages, None, {"enable_thinking": True})
     return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
 
 

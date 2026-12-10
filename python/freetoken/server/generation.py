@@ -24,7 +24,7 @@ from . import request_ring
 from freetoken.core import SamplingParams
 from freetoken.message import TokenizeMsg
 from freetoken.mm.media import collect_image_refs, fetch_image_bytes, image_reject_reason
-from freetoken.tokenizer.tokenize import resolve_thinking_mode
+from freetoken.tokenizer.effort import resolve_thinking_mode
 from freetoken.tokenizer.inline_system import InlineSystemError
 
 try:
