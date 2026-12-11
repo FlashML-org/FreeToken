@@ -104,7 +104,7 @@ def test_dry_run_prints_a_placeholder_instead_of_the_key(agent, monkeypatch, cap
     assert launch.main([agent, "--dry-run", "--api-key", key]) == 0
     out = capsys.readouterr().out
     assert key not in out and json.dumps(key)[1:-1] not in out
-    if agent in ("claude", "codex", "dsh", "opencode"):
+    if agent in ("claude", "codex", "dsh", "freehand", "opencode"):
         assert "<api-key>" in out
 
 
@@ -124,7 +124,7 @@ def test_dsh_keeps_the_key_out_of_the_variable_its_web_search_reads(monkeypatch,
     assert env[settings["llm-deepseek"]["apiKeyEnv"]] == KEY
 
 
-@pytest.mark.parametrize("agent", ["hermes", "openclaw"])
+@pytest.mark.parametrize("agent", ["hermes", "openclaw", "ouroboros"])
 def test_config_files_holding_the_key_are_owner_only(agent, monkeypatch, tmp_path):
     monkeypatch.setenv("HOME", str(tmp_path))
     old_umask = os.umask(0o022)
