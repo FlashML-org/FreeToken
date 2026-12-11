@@ -642,3 +642,32 @@ def test_expert_tp_layer_over_two_gpus_matches_one_gpu(is_prefill, tmp_path):
             h = gate_up[e] @ x[t].float()
             ref[t] += w[t, k] * (down[e] @ (F.silu(h[:512]) * h[512:]))
     torch.testing.assert_close(y0, ref, rtol=2e-2, atol=2e-2 * float(ref.abs().max()))
+
+
+def test_split_experts_load_banks_falls_back_to_serial_reader(monkeypatch):
+    from freetoken.moe import expert_banks, expert_pieces, shared_banks
+    from freetoken.moe.split_experts import SplitExperts
+
+    calls = []
+
+    def fake_iter(model_path, model_config, kind, *, layers=None, parallel=False):
+        calls.append((tuple(layers), parallel))
+        if parallel:
+            raise NotImplementedError("no iter_weights_parallel")
+        return iter([("ok", layers)])
+
+    monkeypatch.setattr(expert_banks, "_PARALLEL_READER_SUPPORTED", True)
+    monkeypatch.setattr(expert_banks, "_host_ram_fits_parallel", lambda *a, **kw: True)
+    monkeypatch.setattr(expert_pieces, "iter_expert_pieces", fake_iter)
+    monkeypatch.setattr(shared_banks, "load_placed_expert_banks", lambda placement, rank, method, read, **kw: list(read((0,))))
+
+    cfg = SimpleNamespace(
+        expert_load="auto",
+        use_dummy_weight=False,
+        model_path="/tmp/unused",
+        tp_info=SimpleNamespace(size=2),
+        model_config=SimpleNamespace(num_experts=4, num_moe_layers=1),
+    )
+    out = SplitExperts(SimpleNamespace(), rank=0).load_banks(cfg, SimpleNamespace(kind="none"), torch.device("cpu"))
+    assert out == [("ok", (0,))]
+    assert calls == [((0,), True), ((0,), False)]
