@@ -127,49 +127,68 @@ def parallel_state(
 
 
 @dataclass(frozen=True)
+class ShardPart:
+    """One contiguous segment of a sharded axis: split evenly across all ranks (``max_ways=None``),
+    kept whole (``1``), or cut into ``min(max_ways, group_size)`` equal slices replicated across
+    ``group_size // min(max_ways, group_size)`` ranks."""
+
+    size: int
+    max_ways: int | None = None
+
+    def __post_init__(self) -> None:
+        if isinstance(self.size, bool) or self.size <= 0:
+            raise ValueError(f"ShardPart size must be a positive int, got {self.size!r}")
+        if self.max_ways is not None and (isinstance(self.max_ways, bool) or self.max_ways < 1):
+            raise ValueError(f"ShardPart max_ways must be None or an int >= 1, got {self.max_ways!r}")
+
+    def ways_for(self, group_size: int) -> int:
+        if self.max_ways is None:
+            return group_size
+        if self.max_ways % group_size and group_size % self.max_ways:
+            raise ValueError(f"cannot cut {self.size} entries ({self.max_ways} units) across {group_size} ranks")
+        return min(self.max_ways, group_size)
+
+    def scale(self, numer: int, denom: int) -> ShardPart:
+        if (self.size * numer) % denom:
+            raise ValueError(f"{self} does not scale evenly by {numer}/{denom}")
+        return ShardPart(self.size * numer // denom, self.max_ways)
+
+
+@dataclass(frozen=True)
 class ShardSpec:
-    """Load-time cut of a tensor along ``axis``: each ``(size, max_ways)`` part is cut evenly across all ranks
-    (``max_ways=None``), kept whole (``1``), or cut into ``min(max_ways, group_size)`` equal slices replicated across
-    ``group_size // min(max_ways, group_size)`` ranks; ``parts=None`` cuts the whole axis across all ranks.
-    ``once=True`` keeps rank 0's tensor and zeros the rest."""
+    """Load-time cut of a tensor along ``axis``: each ``ShardPart`` is cut according to its ``max_ways``;
+    ``parts=None`` cuts the whole axis across all ranks. ``once=True`` keeps rank 0's tensor and zeros the rest."""
 
     axis: int = 0
-    parts: tuple[tuple[int, int | None], ...] | None = None
+    parts: tuple[ShardPart, ...] | None = None
     once: bool = False
 
     def __post_init__(self) -> None:
         if self.once and (self.parts is not None or self.axis != 0):
             raise ValueError("ShardSpec(once=True) cannot combine with parts or a non-zero axis")
         if self.parts is not None:
-            for part_size, max_ways in self.parts:
-                if isinstance(part_size, bool) or part_size <= 0:
-                    raise ValueError(f"ShardSpec part size must be a positive int, got {part_size!r}")
-                if max_ways is not None and (isinstance(max_ways, bool) or max_ways < 1):
-                    raise ValueError(f"ShardSpec max_ways must be None or an int >= 1, got {max_ways!r}")
+            if not self.parts:
+                raise ValueError("ShardSpec parts cannot be empty")
+            for part in self.parts:
+                if not isinstance(part, ShardPart):
+                    raise TypeError(f"ShardSpec parts must be ShardPart instances, got {part!r}")
 
     def slice(self, tensor: torch.Tensor, rank: int, size: int) -> torch.Tensor:
         if self.once:
             return tensor if rank == 0 else torch.zeros_like(tensor)
         n = tensor.shape[self.axis]
-        parts = self.parts or ((n, None),)
-        if sum(p for p, _ in parts) != n:
-            raise ValueError(f"tensor has size {n} along axis {self.axis}, expected {sum(p for p, _ in parts)} from parts {parts}")
+        parts = self.parts or (ShardPart(n),)
+        if sum(p.size for p in parts) != n:
+            raise ValueError(f"tensor has size {n} along axis {self.axis}, expected {sum(p.size for p in parts)} from parts {parts}")
         chunks = []
-        for chunk, (p, max_ways) in zip(tensor.split([p for p, _ in parts], self.axis), parts):
-            if max_ways is None:
-                ways = size
-            else:
-                if max_ways % size and size % max_ways:
-                    raise ValueError(
-                        f"cannot cut {p} entries ({max_ways} units) of axis {self.axis} of a {tuple(tensor.shape)} tensor across {size} ranks"
-                    )
-                ways = min(max_ways, size)
+        for chunk, part in zip(tensor.split([p.size for p in parts], self.axis), parts):
+            ways = part.ways_for(size)
             if ways > 1:
-                if p % ways:
+                if part.size % ways:
                     raise ValueError(
-                        f"cannot cut {p} entries of axis {self.axis} of a {tuple(tensor.shape)} tensor {ways} ways for {size} ranks"
+                        f"cannot cut {part.size} entries of axis {self.axis} of a {tuple(tensor.shape)} tensor {ways} ways for {size} ranks"
                     )
-                step = p // ways
+                step = part.size // ways
                 chunk = chunk.narrow(self.axis, (rank * ways // size) * step, step)
             chunks.append(chunk)
         # a copy, so the whole tensor's storage is not kept alive by this rank's part
@@ -216,6 +235,7 @@ __all__ = [
     "try_get_parallel",
     "destroy_parallel_state",
     "parallel_state",
+    "ShardPart",
     "ShardSpec",
     "collect_shard_specs",
     "shard_weights",

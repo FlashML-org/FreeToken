@@ -12,6 +12,7 @@ from freetoken.distributed import (
     SINGLE_GROUP,
     DistributedImpl,
     ParallelGroup,
+    ShardPart,
     ShardSpec,
     collect_shard_specs,
     get_parallel,
@@ -110,33 +111,36 @@ def test_axis_and_segmented_shard_specs():
     assert torch.equal(torch.cat([s0, s1], dim=0), t)
     assert s0.untyped_storage().data_ptr() != t.untyped_storage().data_ptr()
 
-    seg = ShardSpec(0, ((2, None), (2, None), (2, 1)))
+    seg = ShardSpec(0, (ShardPart(2), ShardPart(2), ShardPart(2, max_ways=1)))
     r0 = seg.slice(t, 0, 2)
     r1 = seg.slice(t, 1, 2)
     assert torch.equal(r0, torch.cat([t[0:1], t[2:3], t[4:6]], dim=0))
     assert torch.equal(r1, torch.cat([t[1:2], t[3:4], t[4:6]], dim=0))
 
     with pytest.raises(ValueError, match="expected 6"):
-        ShardSpec(0, ((2, None), (4, None))).slice(t[:5], 0, 2)
+        ShardSpec(0, (ShardPart(2), ShardPart(4))).slice(t[:5], 0, 2)
 
     # max_ways splits evenly when >= size, replicates when < size, and rejects non-dividing pairs
     big = torch.arange(24, dtype=torch.float32).view(12, 2)
-    assert torch.equal(ShardSpec(0, ((12, 4),)).slice(big, 1, 2), big[6:12])
+    assert torch.equal(ShardSpec(0, (ShardPart(12, max_ways=4),)).slice(big, 1, 2), big[6:12])
     with pytest.raises(ValueError, match="6 units"):
-        ShardSpec(0, ((12, 6),)).slice(big, 0, 4)
+        ShardSpec(0, (ShardPart(12, max_ways=6),)).slice(big, 0, 4)
 
     # __post_init__ rejects invalid part sizes, max_ways (including bools), and once + parts/axis
     for bad in (
-        lambda: ShardSpec(0, ((4, 0),)),
-        lambda: ShardSpec(0, ((4, -2),)),
-        lambda: ShardSpec(0, ((4, True),)),
-        lambda: ShardSpec(0, ((4, False),)),
-        lambda: ShardSpec(0, ((0, None),)),
-        lambda: ShardSpec(0, ((4, None),), once=True),
+        lambda: ShardPart(4, max_ways=0),
+        lambda: ShardPart(4, max_ways=-2),
+        lambda: ShardPart(4, max_ways=True),
+        lambda: ShardPart(4, max_ways=False),
+        lambda: ShardPart(0),
+        lambda: ShardSpec(0, ()),
+        lambda: ShardSpec(0, (ShardPart(4),), once=True),
         lambda: ShardSpec(1, once=True),
     ):
         with pytest.raises(ValueError):
             bad()
+    with pytest.raises(TypeError):
+        ShardSpec(0, ((4, None),))  # type: ignore[arg-type]
 
 
 class _TwoLayerMLP(BaseOP):
@@ -200,7 +204,7 @@ def test_col_parallel_merged_slices_each_segment_and_kda_private_subclass():
     for rank in range(2):
         tp = ParallelGroup(rank, 2)
         with parallel_state(tp=tp):
-            layer = _KdaInProjLinear(hidden, ((8, None), (12, None), (4, 1)))
+            layer = _KdaInProjLinear(hidden, (ShardPart(8), ShardPart(12), ShardPart(4, max_ways=1)))
         sharded = dict(shard_weights(layer, [("weight", full)], tp))
         want = torch.cat([w_a.chunk(2)[rank], w_b.chunk(2)[rank], w_c], dim=0)
         assert torch.equal(sharded["weight"], want)
@@ -234,11 +238,11 @@ _KDA_PARTS = ((512, True), (256, True), (128, False))
 
 
 def _kda_in_proj(q):
-    from freetoken.distributed import get_parallel
     from freetoken.models.glm5_next.kda import _KdaInProjLinear
 
-    tp = get_parallel().tp.size
-    return _KdaInProjLinear(256, tuple((n, tp if s else 1) for n, s in _KDA_PARTS), quant_config=q, prefix="x")
+    return _KdaInProjLinear(
+        256, tuple(ShardPart(n, max_ways=None if s else 1) for n, s in _KDA_PARTS), quant_config=q, prefix="x"
+    )
 
 
 # builder, layer axis it splits, (size, split) parts of the layer along that axis
@@ -495,7 +499,7 @@ def test_gqa_head_replication_and_row_parallel_bias_parity():
     # Head-replicated parts: 2 KV heads across 4 ranks -> [0, 0, 1, 1]
     kv = torch.arange(24, dtype=torch.float32).view(4, 6)
     for rank in range(4):
-        assert torch.equal(ShardSpec(0, ((4, 2),)).slice(kv, rank, 4), kv[:2] if rank < 2 else kv[2:])
+        assert torch.equal(ShardSpec(0, (ShardPart(4, max_ways=2),)).slice(kv, rank, 4), kv[:2] if rank < 2 else kv[2:])
 
     # LinearQKVMerged (with bias) shards Q 4 ways and replicates 2 KV heads across 4 ranks
     g = torch.Generator().manual_seed(19)
@@ -510,8 +514,10 @@ def test_gqa_head_replication_and_row_parallel_bias_parity():
                 qkv = LinearQKVMerged(H, D, NQ, NKV, has_bias=True)
                 k_sep = LinearColParallel(H, NKV * D, has_bias=True, num_heads=NKV)
             # ShardSpecs express layer geometry only and do not bake in tp_size
-            assert collect_shard_specs(qkv)["weight"] == ShardSpec(0, ((NQ * D, None), (NKV * D, NKV), (NKV * D, NKV)))
-            assert collect_shard_specs(k_sep)["weight"] == ShardSpec(0, ((NKV * D, NKV),))
+            assert collect_shard_specs(qkv)["weight"] == ShardSpec(
+                0, (ShardPart(NQ * D), ShardPart(NKV * D, max_ways=NKV), ShardPart(NKV * D, max_ways=NKV))
+            )
+            assert collect_shard_specs(k_sep)["weight"] == ShardSpec(0, (ShardPart(NKV * D, max_ways=NKV),))
             sh = dict(shard_weights(qkv, [("weight", full_w), ("bias", full_b)], tp))
             k_idx = rank * min(NKV, tp_size) // tp_size
             k_step = (NKV * D) // min(NKV, tp_size)
@@ -623,8 +629,8 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
         with parallel_state(tp=tp4, expert_shard=Interval(0, 16)), torch.device("meta"):
             glm = Glm4MoeForCausalLM(glm_cfg)
         specs = collect_shard_specs(glm)
-        assert specs["model.layers.0.self_attn.k_proj.weight"] == ShardSpec(0, ((128, 2),))
-        assert specs["model.layers.0.self_attn.k_proj.bias"] == ShardSpec(0, ((128, 2),))
+        assert specs["model.layers.0.self_attn.k_proj.weight"] == ShardSpec(0, (ShardPart(128, max_ways=2),))
+        assert specs["model.layers.0.self_attn.k_proj.bias"] == ShardSpec(0, (ShardPart(128, max_ways=2),))
         assert "model.layers.0.self_attn.q_norm.weight" not in specs
         assert "model.layers.1.mlp.gate.weight" not in specs
         assert glm.model.layers.op_list[1].mlp.experts.expert_shard == (0, 16)
@@ -647,7 +653,9 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
             vl = Qwen3VLForConditionalGeneration(vl_cfg)
         vl_specs = collect_shard_specs(vl)
         assert not any(k.startswith("visual.") for k in vl_specs)
-        assert vl_specs["model.layers.0.self_attn.qkv_proj.weight"] == ShardSpec(0, ((512, None), (128, 2), (128, 2)))
+        assert vl_specs["model.layers.0.self_attn.qkv_proj.weight"] == ShardSpec(
+            0, (ShardPart(512), ShardPart(128, max_ways=2), ShardPart(128, max_ways=2))
+        )
 
         # Flint, gpt-oss, Muse-Glimmer, and Gemma-4 attention ShardSpecs
         swa_full = (
@@ -669,7 +677,9 @@ def test_gqa_families_validate_and_meta_shard_specs(tmp_path):
         gpt_specs = collect_shard_specs(gptoss)
         assert gpt_specs["sinks"] == ShardSpec(0) and gpt_specs["o_proj.bias"] == ShardSpec(once=True)
         assert "gate_proj.weight" in collect_shard_specs(muse)
-        assert collect_shard_specs(gemma)["qkv_proj.weight"] == ShardSpec(0, ((512, None), (128, 2), (128, 2)))
+        assert collect_shard_specs(gemma)["qkv_proj.weight"] == ShardSpec(
+            0, (ShardPart(512), ShardPart(128, max_ways=2), ShardPart(128, max_ways=2))
+        )
     finally:
         rotary.set_rope_device(saved)
         rotary.get_rope.cache_clear()
