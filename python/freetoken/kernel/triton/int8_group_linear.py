@@ -59,7 +59,7 @@ _STREAM_WIDE_N = 1 << 16
 _T1024 = _StreamTile(1024, 1024, 2)
 _T512 = _StreamTile(512, 512, 2)
 _WIDE = _StreamTile(4096, 256, 8)
-# gfx1201, cold weights: from 6 rows a K of 256 is faster on the template
+# gfx1201, cold weights: the template is faster for K 256 from 6 rows and K 512 from 7 rows
 _STREAM_RULES_GFX120 = (
     _StreamRule(_T1024, _T1024, 256),
     _StreamRule(_T1024, _T1024, 256),
@@ -67,8 +67,8 @@ _STREAM_RULES_GFX120 = (
     _StreamRule(_T1024, _T1024, 256),
     _StreamRule(_T1024, _WIDE, 256),
     _StreamRule(_T1024, _WIDE, 512),
-    _StreamRule(_T512, _WIDE, 512),
-    _StreamRule(_T512, _WIDE, 512),
+    _StreamRule(_T512, _WIDE, 1024),
+    _StreamRule(_T512, _WIDE, 1024),
 )
 # gfx1100, cold weights
 _STREAM_RULES_GFX11 = (
