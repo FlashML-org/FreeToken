@@ -189,9 +189,9 @@ def max_split_k(block_m: int) -> int:
 def split_k_config(nb: int, n: int, k: int, sms: int, max_split: int) -> SplitKConfig:
     """Split K into about one wave of programs when that gives at least 3
     splits, preferring 16-column tiles; otherwise one 32-column tile over all
-    of K."""
+    of K. gfx12 always takes 16 columns and up to 16 splits of 64-wide K tiles."""
     if is_gfx12():
-        # gfx12 takes 16 columns and up to 16 K splits of 64-wide tiles per program on 2 warps: many small programs keep its memory busier than one wave of large ones
+        # many small 2-warp programs keep gfx12 memory busier than one wave of large ones
         k_tiles = triton.cdiv(k, 64)
         tiles_per_split = triton.cdiv(k_tiles, 16)
         return SplitKConfig(16, 64, triton.cdiv(k_tiles, tiles_per_split), tiles_per_split * 64, 2, 2)
