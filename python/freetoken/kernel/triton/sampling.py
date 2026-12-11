@@ -15,8 +15,8 @@ Design:
     Every boundary tie is kept, matching flashinfer, then the same kernel renormalizes or
     draws. No candidate buffer, data-dependent shape, or host sync is needed. Results are
     exact up to fp32 atomic summation order.
-  * ``FREETOKEN_SAMPLING_LAUNCH`` picks how a row's CTAs launch: cooperative (default except
-    gfx12), plain (default on gfx12; a normal launch, taken only when the grid fits on the GPU
+  * ``FREETOKEN_SAMPLING_LAUNCH`` picks how a row's CTAs launch: cooperative (default off
+    ROCm), plain (default on ROCm; a normal launch, taken only when the grid fits on the GPU
     at once), or single (one CTA per row). When the multi-CTA launch is unavailable, the same
     exact kernel runs with one CTA per row; only parallelism changes.
   * deterministic, generator and check_nan exist for flashinfer signature compatibility and are
@@ -36,7 +36,6 @@ import triton.language as tl
 from freetoken.env import ENV
 from freetoken.kernel.backend import is_rocm
 from freetoken.kernel.triton.autotune_cache import autotune_cache_kwargs
-from freetoken.utils.arch import get_rocm_gfx_arch
 
 logger = logging.getLogger(__name__)
 
@@ -561,8 +560,9 @@ _PLAIN_CAPACITY = {}
 
 @cache
 def _launch_mode():
-    default = "plain" if (get_rocm_gfx_arch() or "").startswith("gfx12") else "cooperative"
-    mode = str(ENV.SAMPLING_LAUNCH).strip().lower() or default
+    # NOTE: RDNA GPUs have 4 HW compute queues, and a cooperative launch takes one more of its own; the HW
+    # then preempts queues to time-slice them and the decode graphs run up to 2x slower, so ROCm launches plain
+    mode = str(ENV.SAMPLING_LAUNCH).strip().lower() or ("plain" if _IS_ROCM else "cooperative")
     if mode not in _LAUNCH_MODES:
         raise ValueError(f"FREETOKEN_SAMPLING_LAUNCH={mode!r}, expected one of {', '.join(_LAUNCH_MODES)}")
     return mode
