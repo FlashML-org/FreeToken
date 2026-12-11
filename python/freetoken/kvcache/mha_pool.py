@@ -60,23 +60,27 @@ class MHAKVCache(BaseKVCachePool):
     def _alloc(self, num_storage_layers: int, num_pages: int, page_size: int, local_kv_heads: int) -> None:
         fmt = self.kv_format
         elem_dim = fmt.elem_dim(self._head_dim)
-        # zeros: an unwritten e4m3 code can be NaN
-        new = torch.zeros if fmt.quantized else torch.empty
-        self._kv_buffer = new(
+        self._kv_buffer = self._new_buffer(
+            "kv",
             (2, num_storage_layers, num_pages, page_size, local_kv_heads, elem_dim),
-            device=self._device,
-            dtype=fmt.elem_tensor_dtype(self._dtype),
+            fmt.elem_tensor_dtype(self._dtype),
+            zero=fmt.quantized,  # an unwritten e4m3 code can be NaN
         )
         self._scale_buffer = None
         if fmt.scale_dtype is not None:
-            self._scale_buffer = torch.zeros(
+            self._scale_buffer = self._new_buffer(
+                "scale",
                 (2, num_storage_layers, num_pages * page_size, local_kv_heads, fmt.scale_dim(self._head_dim)),
-                device=self._device,
-                dtype=fmt.scale_store_dtype,
+                fmt.scale_store_dtype,
+                zero=True,
             )
         self._k_buffer = self._kv_buffer[0]
         self._v_buffer = self._kv_buffer[1]
         self._storage_shape = (num_pages * page_size, local_kv_heads, elem_dim)
+
+    def _new_buffer(self, name: str, shape: tuple[int, ...], dtype: torch.dtype, *, zero: bool) -> torch.Tensor:
+        """Allocate the K/V (``name="kv"``) or scale (``"scale"``) slab; a subclass may place it off the device."""
+        return (torch.zeros if zero else torch.empty)(shape, device=self._device, dtype=dtype)
 
     def rebuild(self, num_pages: int) -> None:
         """Reallocate the KV buffer for ``num_pages`` pages IN PLACE.

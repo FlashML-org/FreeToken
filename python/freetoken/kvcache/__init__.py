@@ -12,6 +12,7 @@ from .base import (
     BaseCacheHandle,
     BaseKVCachePool,
     BasePrefixCache,
+    KVPlacement,
     MatchResult,
     SizeInfo,
 )
@@ -81,6 +82,22 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
     return MHAKVCache
 
 
+def check_kv_placement(model_config: ModelConfig, placement: KVPlacement) -> None:
+    """Refuse a K/V placement the model's pool family cannot serve: only the QSA sparse pool reads
+    few enough cached tokens per query for pinned host memory to feed it."""
+    if placement == "device":
+        return
+    if placement != "host":
+        raise ValueError(f"unknown KV placement {placement!r}; one of device, host")
+    from .qsa_pool import QSAKVCache
+
+    if resolve_pool_class(model_config) is not QSAKVCache:
+        raise ValueError(
+            f"--kv-placement {placement} is served by the QSA sparse pool only; this model "
+            "attends densely and would read its whole cache over PCIe for every query"
+        )
+
+
 def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dtype):
     """Build the engine's KV pool for ``num_pages`` USABLE pages (the dummy page and every
     secondary tier -- window pool, index slab, state rings -- are derived here or inside
@@ -90,6 +107,8 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
     from .dsv4.v4_pool import DSV4PagedKVCache
 
     model_config = config.model_config
+    # before the DSV4 branches, which never reach create_kvcache_pool's own check
+    check_kv_placement(model_config, getattr(config, "kv_placement", "device"))
     if resolve_pool_class(model_config) is DSV4PagedKVCache:
         # DSV4 is driven by the generic CacheManager over the shared page table; the pool is
         # the only DSV4-specific piece (the swa_pool plug-in: window tier + cmp/idx/state
@@ -143,6 +162,21 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
         kv_format=getattr(config, "kv_format", NONE),
         num_state_rows=num_state_rows,
         qsa_index_fp8=getattr(config, "indexer_kv_dtype", "auto") == "fp8",
+        **_host_placement_kwargs(config),
+    )
+
+
+def _host_placement_kwargs(config) -> dict:
+    """The placement and, for host placement, the device tiers' sizes; a device pool reads none."""
+    placement = getattr(config, "kv_placement", "device")
+    if placement == "device":
+        return {}
+    return dict(
+        placement=placement,
+        hot_tokens=config.kv_hot_tokens,
+        stage_tokens=config.kv_stage_tokens,
+        num_qo_heads=config.model_config.num_qo_heads,
+        max_forward_rows=config.max_forward_len,
     )
 
 
@@ -158,7 +192,13 @@ def create_kvcache_pool(
     kv_format: KVFormat = NONE,
     num_state_rows: Sequence[int] = (),
     qsa_index_fp8: bool = False,
+    placement: KVPlacement = "device",
+    hot_tokens: int = 0,
+    stage_tokens: int = 0,
+    num_qo_heads: int = 0,
+    max_forward_rows: int = 0,
 ) -> BaseKVCachePool:
+    check_kv_placement(model_config, placement)
     if model_config.has_swa_attention:
         from .hybrid_swa_pool import HybridSWAKVCache, ordered_window_states
 
@@ -244,6 +284,11 @@ def create_kvcache_pool(
             mrope=model_config.model_is_mrope,
             kv_format=kv_format,
             index_fp8=qsa_index_fp8,
+            placement=placement,
+            hot_tokens=hot_tokens,
+            stage_tokens=stage_tokens,
+            num_qo_heads=num_qo_heads,
+            max_forward_rows=max_forward_rows,
         )
 
     if len(kv_specs) == 1 and kv_specs[0].mla:
@@ -328,6 +373,7 @@ def create_prefix_cache(
 
 
 __all__ = [
+    "check_kv_placement",
     "create_kv_pool",
     "create_kvcache_pool",
     "create_prefix_cache",

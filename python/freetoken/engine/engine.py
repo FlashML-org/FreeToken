@@ -274,6 +274,58 @@ def _validate_kv_format(config, model_config) -> None:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
 
 
+def _validate_kv_placement(config, model_config) -> None:
+    from freetoken.kernel.backend import is_rocm
+    from freetoken.kvcache import check_kv_placement
+
+    placement = getattr(config, "kv_placement", "device")
+    for flag, tokens in (("--kv-hot-tokens", getattr(config, "kv_hot_tokens", None)),
+                         ("--kv-stage-tokens", getattr(config, "kv_stage_tokens", None))):
+        if tokens is not None and tokens < 0:
+            raise ValueError(f"{flag} must be >= 0 or auto, got {tokens}")
+    check_kv_placement(model_config, placement)
+    if placement == "device":
+        return
+    if config.num_token_override is None and config.num_page_override is None:
+        # sized from free VRAM, a pool whose pages cost only their index keys on the device would pin far more host memory than exists
+        raise ValueError(f"--kv-placement {placement} needs the KV capacity given with --num-tokens or --num-pages")
+    if config.tp_info.size != 1:
+        raise ValueError(f"--kv-placement {placement} does not support tensor parallelism yet")
+    if is_rocm():
+        raise ValueError(f"--kv-placement {placement} is not supported on ROCm yet")
+
+
+def _place_attention_backend(config, override) -> None:
+    """A host-placed QSA pool is served by qsa_sparse_host, which reads it through its device tiers; the plain backend
+    would read the host slabs in place on every step. qsa_sparse_host has nothing to read on a device-placed pool."""
+    parts = [p.strip() for p in config.attention_backend.split(",")]
+    if getattr(config, "kv_placement", "device") == "host":
+        placed = ",".join("qsa_sparse_host" if p == "qsa_sparse" else p for p in parts)
+        if placed != config.attention_backend:
+            logger.info_rank0(f"--kv-placement host: attention backend {config.attention_backend} -> {placed}")
+            override("attention_backend", placed)
+    elif "qsa_sparse_host" in parts:
+        raise ValueError("attention backend qsa_sparse_host serves --kv-placement host only; use qsa_sparse (or auto)")
+
+
+def _resolve_kv_tiers(config, override) -> None:
+    """Size a host-placed pool's device tiers once the KV capacity is final (``num_page_override``)."""
+    if getattr(config, "kv_placement", "device") != "host":
+        if getattr(config, "kv_hot_tokens", None) or getattr(config, "kv_stage_tokens", None):
+            logger.warning_rank0("--kv-hot-tokens and --kv-stage-tokens size a host-placed pool; ignored with --kv-placement device")
+        override("kv_hot_tokens", 0)
+        override("kv_stage_tokens", 0)
+        return
+    num_tokens = config.num_page_override * config.page_size
+    if config.kv_hot_tokens is None:
+        # room for 8 selections per layer, so two pages of one step rarely map to the same direct-mapped slot
+        override("kv_hot_tokens", min(8 * config.model_config.qwen4_args.index_budget, num_tokens))
+    if config.kv_stage_tokens is None:
+        override("kv_stage_tokens", min(131072, num_tokens))
+    # --moe-cache-auto reserves this floor of the per-token device cost (the index keys) before experts fill the rest
+    override("kv_reserve_tokens", max(config.kv_reserve_tokens, num_tokens))
+
+
 def _validate_attention_backend_choice(config, override, required: frozenset[AttnType]) -> None:
     """Config-time type x backend capability check for the resolved (or explicit)
     backend string: every comma part must serve every required type and have its
@@ -298,7 +350,7 @@ def _validate_attention_backend_choice(config, override, required: frozenset[Att
                 name
                 for name in (
                     "fa", "fi", "trtllm", "triton", "dsa", "dsv4_sparse", "m3_sparse",
-                    "qsa_sparse",
+                    "qsa_sparse", "qsa_sparse_host",
                 )
                 if required <= attention_backend_info(name).supported_types
             ]
@@ -1536,7 +1588,14 @@ class Engine:
         )
         if self.spec is not None:
             self.spec.capture_graphs(runner.graph_bs_list, runner.graph_pool)
+        self._reset_host_kv_tier()
         return runner
+
+    def _reset_host_kv_tier(self) -> None:
+        # capture and warmup forwards ran dummy rows through a host-placed pool's hot cache; serve from an empty one
+        host_tier = getattr(self.kv_cache, "host_tier", None)
+        if host_tier is not None:
+            host_tier.reset()
 
     def _prepare_verify_batch(self, batch: Batch) -> None:
         batch.features = self.spec.feature_sink(batch)
@@ -1643,6 +1702,7 @@ class Engine:
             dummy_row.fill_(dummy_slot)
             if self.moe_offload_cache is not None:
                 self.moe_offload_cache.reset()
+            self._reset_host_kv_tier()
         ended.record(self.stream)
         torch.cuda.synchronize(self.device)
         logger.info_rank0(
@@ -2219,12 +2279,14 @@ def _adjust_config(config: EngineConfig):
         # GGUF NVFP4 results are stored in the activation dtype before weight_scale_2 (~1e-4) multiplies them, which overflows fp16.
         raise ValueError("--dtype float16 with NVFP4 GGUF weight scales is unsupported (the unscaled results overflow float16); use bfloat16.")
     _validate_kv_format(config, model_config)
+    _validate_kv_placement(config, model_config)
     if config.attention_backend == "auto":
         override(
             "attention_backend",
             _resolve_auto_attention_backend(required_attn_types, getattr(config, "kv_format", NONE)),
         )
         logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
+    _place_attention_backend(config, override)
     _validate_attention_backend_choice(config, override, required_attn_types)
     if getattr(config, "speculative_algorithm", None) is not None:
         _adjust_spec_config(config, override, is_dsv4 or is_dsv41 or has_swa_attention)
@@ -2412,6 +2474,7 @@ def _adjust_config(config: EngineConfig):
                 f"{(config.num_token_override // config.page_size + 1) * config.page_size}"
             )
         override("num_page_override", config.num_token_override // config.page_size)
+    _resolve_kv_tiers(config, override)
 
     # The rope cos/sin table covers rotary_config.table_positions, and neither rope kernel
     # bounds-checks the position it gathers with -- a longer ceiling reads past the table.

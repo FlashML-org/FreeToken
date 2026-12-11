@@ -155,7 +155,11 @@ class Fixture:
         dtype: torch.dtype = torch.bfloat16,
         page_size: int = 64,
         num_speculative_tokens: int = 0,
+        pool_kwargs: dict | None = None,
+        backend_cls: type | None = None,
     ) -> None:
+        """``pool_kwargs`` go to ``create_kvcache_pool`` (placement, kv_format, ...);
+        ``backend_cls`` replaces ``QSASparseAttnBackend``."""
         from freetoken.attention.qsa_sparse import QSASparseAttnBackend
         from freetoken.kvcache import create_kvcache_pool
 
@@ -172,6 +176,7 @@ class Fixture:
             device=self.device,
             num_req_slots=self.num_req_slots,
             num_speculative_tokens=num_speculative_tokens,
+            **(pool_kwargs or {}),
         )
         self.page_table = torch.zeros(
             (self.num_req_slots, num_pages * page_size), dtype=torch.int32, device=self.device
@@ -180,7 +185,7 @@ class Fixture:
         self.ctx = fresh_ctx(
             page_size=page_size, page_table=self.page_table, kv_cache=self.pool
         )
-        self.backend = QSASparseAttnBackend(config)
+        self.backend = (backend_cls or QSASparseAttnBackend)(config)
         self.ctx.attn_backend = self.backend
         self._free = list(range(num_pages))
 

@@ -18,6 +18,11 @@ Two tiers ride alongside the shadow slab and are NOT per-token:
 
 The slab is amortized into the per-token KV price (``unit_bytes``); the ring and scratch are
 fixed and priced through ``kv_cost``'s ``fixed_cache_size``.
+
+``placement="host"`` (``--kv-placement host``) puts the K/V slabs and their scales in pinned host
+memory behind a CUDA alias, so every store and attend kernel reads and writes them in place over
+PCIe; the index tiers stay on the device. ``host_tier`` (``qsa_host_tier.QSAHostTier``) holds the
+device-side hot cache, prefill window and fold workspace that host placement adds.
 """
 
 from __future__ import annotations
@@ -26,9 +31,14 @@ import math
 from typing import Sequence
 
 import torch
+from freetoken.utils import div_even, init_logger, mem_GB
 
+from .base import KVPlacement
 from .format import NONE, QSA_KV_FORMATS, KVFormat
 from .mha_pool import MHAKVCache
+from .qsa_host_tier import QSAHostTier, pages_for
+
+logger = init_logger(__name__)
 
 # The pending ring is always 2-byte (compute dtype); the compressed slab is 2-byte or e4m3 (qsa_index_bytes).
 _INDEX_DTYPE_BYTES = 2
@@ -71,7 +81,17 @@ class QSAKVCache(MHAKVCache):
         mrope: bool = False,
         kv_format: KVFormat = NONE,
         index_fp8: bool = False,
+        placement: KVPlacement = "device",
+        hot_tokens: int = 0,
+        stage_tokens: int = 0,
+        num_qo_heads: int = 0,
+        max_forward_rows: int = 0,
     ) -> None:
+        """``hot_tokens``, ``stage_tokens``, ``num_qo_heads`` and ``max_forward_rows`` size a
+        host-placed pool's device tiers (per-layer hot cache, prefill window, fold workspace);
+        a device-placed pool ignores them."""
+        if placement not in ("device", "host"):
+            raise ValueError(f"unknown KV placement {placement!r}; one of device, host")
         if index_ratio < 1 or page_size % index_ratio != 0:
             # slot // index_ratio only names one group when a group never straddles a page.
             raise ValueError(
@@ -98,6 +118,9 @@ class QSAKVCache(MHAKVCache):
         self._index_fp8 = index_fp8
         self._page_size = page_size
         self._mrope = mrope
+        self._placement: KVPlacement = placement
+        # the pinned host tensors behind the K/V and scale aliases, by slab name
+        self._host_slabs: dict[str, torch.Tensor] = {}
         super().__init__(
             num_kv_heads=num_kv_heads,
             num_layers=num_layers,
@@ -111,12 +134,51 @@ class QSAKVCache(MHAKVCache):
         )
         self._zero_kv_slabs()
         self._alloc_index_tiers(num_pages)
+        self.host_tier: QSAHostTier | None = None
+        if placement == "host":
+            self.host_tier = QSAHostTier(
+                self._kv_buffer,
+                self._scale_buffer,
+                kv_format,
+                head_dim=head_dim,
+                hot_pages=pages_for(hot_tokens, page_size),
+                stage_pages=pages_for(stage_tokens, page_size),
+                num_qo_heads=num_qo_heads,
+                max_forward_rows=max_forward_rows,
+                dtype=dtype,
+                device=device,
+            )
+            tier = self.host_tier
+            logger.info(
+                f"K/V in pinned host memory: {mem_GB(self.host_bytes)}; the device keeps the index tiers, "
+                f"{tier.hot_pages} hot pages per layer, a {tier.stage_pages}-page prefill window and "
+                f"a {max_forward_rows}-row fold workspace"
+            )
+
+    def _new_buffer(self, name: str, shape: tuple[int, ...], dtype: torch.dtype, *, zero: bool) -> torch.Tensor:
+        if self._placement == "device":
+            return super()._new_buffer(name, shape, dtype, zero=zero)
+        from freetoken.kernel.pinned import alloc_pinned_tensor, mapped_cuda_view
+
+        try:
+            host = alloc_pinned_tensor(*shape, dtype=dtype)
+        except RuntimeError as exc:
+            nbytes = math.prod(shape) * dtype.itemsize
+            raise RuntimeError(
+                f"could not pin {mem_GB(nbytes)} of host memory for the K/V {name} slab "
+                "(--kv-placement host); lower --num-tokens or free host memory"
+            ) from exc
+        # zeroed on the CPU: a memset through the alias would cross PCIe
+        host.zero_()
+        self._host_slabs[name] = host
+        return mapped_cuda_view(host, self._device)
 
     def _zero_kv_slabs(self) -> None:
         # Defense-in-depth: the attend kernels pos-mask every K/V load (the real fix for
         # torch.empty's recycled NaN/Inf bit patterns), but a zeroed slab keeps any future
         # unmasked read finite instead of model-poisoning. One memset per (re)allocation.
-        self._kv_buffer.zero_()
+        if self._placement == "device":
+            self._kv_buffer.zero_()
 
     def _alloc_index_tiers(self, num_pages: int) -> None:
         # ZERO-initialized: the score kernel reads whole rows of blocks unmasked and relies on
@@ -154,6 +216,11 @@ class QSAKVCache(MHAKVCache):
         self._cmp_k_buffer = None
         self._pending_ring = None
         self._rope_positions = None
+        if self._placement == "host" and self._device.type == "cuda":
+            # cudaFreeHost is not stream-ordered: let in-flight kernels finish with the old slabs
+            # before the last reference to them drops.
+            torch.cuda.synchronize(self._device)
+        self._host_slabs = {}
         super().rebuild(num_pages)
         self._zero_kv_slabs()
         try:
@@ -163,20 +230,43 @@ class QSAKVCache(MHAKVCache):
             self._k_buffer = None
             self._v_buffer = None
             self._scale_buffer = None
+            self._host_slabs = {}
             raise
+        if self.host_tier is not None:
+            self.host_tier.attach(self._kv_buffer, self._scale_buffer)
+            self.host_tier.reset()
 
     @classmethod
     def kv_cost(cls, config) -> tuple[int, int, int, int]:
-        from .base import spec_kv_bytes_per_token
+        """Device bytes only: a host-placed pool's K/V costs nothing per token, and its device
+        tiers (``QSAHostTier``) are fixed."""
+        from .base import spec_index_bytes_per_token, spec_kv_slab_bytes_per_token
         from freetoken.attention import AttnType
 
+        fmt = getattr(config, "kv_format", NONE)
+        host = getattr(config, "kv_placement", "device") == "host"
         num_req_slots = config.max_running_req + 1
         per_token = 0
         fixed = 0
         for spec in config.model_config.kv_cache_group_specs():
             if spec.is_swa:
                 continue
-            per_token += spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
+            per_token += spec_index_bytes_per_token(spec, config)
+            if host:
+                fixed += QSAHostTier.device_bytes(
+                    num_layers=spec.num_layers,
+                    hot_pages=pages_for(config.kv_hot_tokens, config.page_size),
+                    stage_pages=pages_for(config.kv_stage_tokens, config.page_size),
+                    page_size=config.page_size,
+                    kv_heads=div_even(spec.num_kv_heads, config.tp_info.size, allow_replicate=True),
+                    head_dim=spec.head_dim,
+                    kv_format=fmt,
+                    dtype=config.dtype,
+                    num_qo_heads=config.model_config.num_qo_heads,
+                    max_forward_rows=config.max_forward_len,
+                )
+            else:
+                per_token += spec_kv_slab_bytes_per_token(spec, config, fmt)
             if spec.attn_type is AttnType.QSA:
                 # One index-key row = all index layers at one position; a request slot holds a ring and one scratch slab row.
                 row = spec.index_head_dim * spec.num_index_layers
@@ -187,9 +277,11 @@ class QSAKVCache(MHAKVCache):
         return per_token * config.page_size, fixed, config.page_size, 0
 
     def unit_bytes(self) -> tuple[int, int]:
-        # Only the shadow slab scales with pages, and only its non-scratch rows; the ring and
-        # the scratch rows are the fixed term kv_cost reports separately.
+        # Only the shadow slab scales with pages, and only its non-scratch rows; the ring, the
+        # scratch rows and a host pool's device tiers are the fixed term kv_cost reports separately.
         kv, swa = super().unit_bytes()
+        if self._placement == "host":
+            kv = 0  # the K/V and scale slabs sit in pinned host memory
         tokens = int(self._kv_buffer.shape[2]) * int(self._kv_buffer.shape[3])
         slab = (
             self._num_index_layers
@@ -198,6 +290,15 @@ class QSAKVCache(MHAKVCache):
             * self._cmp_k_buffer.element_size()
         )
         return kv + slab // tokens + (_ROPE_POS_BYTES if self._mrope else 0), swa
+
+    @property
+    def placement(self) -> KVPlacement:
+        return self._placement
+
+    @property
+    def host_bytes(self) -> int:
+        """Pinned host bytes of the K/V slabs and their scales; zero on the device."""
+        return sum(t.nbytes for t in self._host_slabs.values())
 
     def cmp_k_cache(self, slot: int) -> torch.Tensor:
         """Compressed index keys of one sparse layer: ``[rows, index_head_dim]``, e4m3 codes in uint8 when ``index_fp8``."""
