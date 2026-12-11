@@ -162,6 +162,25 @@ def int8_group(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 
 
 @requires_cuda
+@pytest.mark.parametrize("tokens,rows,cols", [(2, 272, 8192), (3, 259, 2048), (4, 259, 288)])
+def test_int8_decode_on_gfx1100_matches_dequant_reference(tokens, rows, cols):
+    from freetoken.kernel.triton.int8_group_linear import int8_group_linear
+    from freetoken.utils.arch import get_rocm_gfx_arch
+
+    if get_rocm_gfx_arch() != "gfx1100":
+        pytest.skip("gfx1100 small-batch INT8 decode")
+    gen = torch.Generator(device="cuda").manual_seed(1034)
+    x = torch.randn((tokens, cols * 2), generator=gen, device="cuda", dtype=torch.bfloat16)[:, ::2]
+    q, scale = int8_group(torch.randn((rows, cols + 32), generator=gen, device="cuda") * 0.02)
+    q, scale = q[:, :cols], scale[:, : cols // 32]
+    bias = torch.randn(rows, generator=gen, device="cuda", dtype=torch.bfloat16)
+    weight = (q.float().unflatten(-1, (-1, 32)) * scale.float().unsqueeze(-1)).flatten(-2).bfloat16()
+    expected = F.linear(x.float(), weight.float()).bfloat16() + bias
+    actual = int8_group_linear(x, q, scale, bias)
+    torch.testing.assert_close(actual, expected, rtol=2**-7, atol=2**-10)
+
+
+@requires_cuda
 @pytest.mark.parametrize(
     "hidden,lowrank,inject,gated,int8",
     [

@@ -2,6 +2,7 @@
 
 ``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Three paths by the number of rows M:
 the rows kernel (M <= 2, M <= 4 on gfx12, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
+On gfx1100, bf16 inputs also use the rows kernel through M = 4 and K = 8192, with the original tiles.
 Every path rounds ``w * scale`` to x's dtype before the product.
 """
 
@@ -38,6 +39,8 @@ class _RowsRule(NamedTuple):
 _ROWS_RULES = (_RowsRule(8192, 4096, 2, 8), _RowsRule(4096, 4096, 2, 8))
 # gfx1201, cold weights: the template pads M to 16, so the rows kernel takes up to 4 rows, and 2 to 4 rows run faster on bigger tiles with fewer warps
 _ROWS_RULES_GFX12 = (_RowsRule(8192, 4096, 2, 8),) + (_RowsRule(8192, 16384, 4, 4),) * 3
+# gfx1100 cold-weight timings favor the original tile and warp count for up to four bf16 rows.
+_ROWS_RULES_GFX1100 = (_RowsRule(8192, 4096, 2, 8),) * 4
 # from here cuBLAS on a dequantized copy beats the template, whose scaled weight tile goes through shared memory; the cap bounds that copy
 _DEQUANT_MIN_M = 4096
 _DEQUANT_MAX_NK = 1 << 26
@@ -248,6 +251,8 @@ def int8_group_linear(
         b = bias.to(x.dtype) if bias is not None else None
         return torch.nn.functional.linear(x2, int8_group_dequant(weight, scale, x.dtype), b).reshape(*lead, N)
     rules = _rows_rules()
+    if 2 <= M <= 4 and x.dtype == torch.bfloat16 and get_rocm_gfx_arch() == "gfx1100":
+        rules = _ROWS_RULES_GFX1100
     if M <= len(rules) and K <= rules[M - 1].max_k:
         out = _gemv_rows(x2, weight, scale, x.dtype, rules[M - 1])
     else:
