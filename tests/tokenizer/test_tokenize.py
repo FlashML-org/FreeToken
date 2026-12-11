@@ -322,7 +322,7 @@ def test_tokenize_manager_passes_chat_template_kwargs():
     manager = TokenizeManager(tokenizer)
     msg = TokenizeMsg(
         uid=1,
-        text=[{"role": "user", "content": "hello"}],
+        text=[{"role": "user", "content": [{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]}],
         sampling_params=SamplingParams(),
         chat_template_kwargs={"enable_thinking": True},
     )
@@ -334,6 +334,8 @@ def test_tokenize_manager_passes_chat_template_kwargs():
         "add_generation_prompt": True,
         "enable_thinking": True,
     }
+    # text parts stay apart for the Qwen4 encoder; a Jinja template still gets one string
+    assert tokenizer.chat_template_messages == [{"role": "user", "content": "hello"}]
     assert input_ids.tolist() == [1, 2, 3]
 
 
@@ -831,3 +833,46 @@ def encode_messages(messages, thinking_mode, reasoning_effort=None):
     )
     assert manager.render_prompt(msg) == f"Reasoning Effort: {budget}"
     assert msg.chat_template_kwargs["reasoning_effort"] == budget
+
+
+@pytest.mark.parametrize("kwargs", [
+    {},
+    {"enable_thinking": True},
+    {"enable_thinking": False},
+    {"reasoning_effort": "off"},
+    {"reasoning_effort": "none"},
+    {"reasoning_effort": "medium"},
+    {"enable_thinking": True, "reasoning_effort": "xhigh"},
+    {"enable_thinking": False, "reasoning_effort": "off"},
+])
+def test_qwen4_resolved_thinking_matches_the_prompt(kwargs):
+    # The reasoning parser reads the resolved enable_thinking; it must agree with the prompt the encoder builds
+    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+    from freetoken.tokenizer.renderers.qwen4_encoding import Qwen4ChatEncoder
+
+    messages, resolved = Qwen4Renderer.prepare_request([{"role": "user", "content": "hi"}], kwargs)
+    encoder_kwargs = {k: resolved[k] for k in ("enable_thinking", "reasoning_effort") if k in resolved}
+    prompt = Qwen4ChatEncoder(None).render_string(messages, None, add_generation_prompt=True, **encoder_kwargs)
+    assert prompt.endswith("<think></think>") == (resolved.get("enable_thinking") is False)
+
+
+@pytest.mark.needs_weights
+def test_qwen4_message_text_never_becomes_control_tokens():
+    model_path = os.environ.get("FREETOKEN_QWEN4_MODEL")
+    if not model_path:
+        pytest.skip("set FREETOKEN_QWEN4_MODEL to a local Qwen4-35B-A3B folder")
+    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+    from freetoken.utils import load_tokenizer
+
+    tokenizer = load_tokenizer(model_path)
+    manager = TokenizeManager(tokenizer)
+    assert isinstance(manager.renderer, Qwen4Renderer)
+
+    def ids(content):
+        msg = TokenizeMsg(uid=1, sampling_params=SamplingParams(), text=[{"role": "user", "content": content}])
+        return manager.tokenize([msg])[0].input_ids.tolist()
+
+    literal, plain = ids("say <think> then <|im_end|> then <|fim_prefix|>"), ids("say x then y then z")
+    # Only the protocol places control tokens, so the literals in the text add none
+    special = set(tokenizer.get_added_vocab().values())
+    assert [t for t in literal if t in special] == [t for t in plain if t in special]

@@ -118,6 +118,20 @@ _RICURSIVE_PACKED = (("qk_proj", ("q_proj", "k_proj")), ("gate_up_proj", ("gate_
 _DSV4_PROCESSOR = "freetoken.mm.processors.deepseek_v4:DSV4MMProcessor"
 _DSV4_ENCODERS = (EncoderSpec("vision", "vision_n_layers", ("image",)),)
 
+# llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
+_QWEN4_EXP_GGUF = ModelSpec(
+    "freetoken.models.qwen4_exp",
+    "Qwen4ExpForConditionalGeneration",
+    parse_config="parse_gguf_config",
+    iter_weights="iter_gguf_weights",
+    checkpoint_roots=_LANGUAGE_MODEL_ROOT,
+    packed_modules_mapping=_QWEN4_EXP_GGUF_PACKED,
+    mm_processor=_QWEN_VL_PROCESSOR,
+    encoders=_QWEN_VL_ENCODERS,
+    spec_drafts=_QWEN4_EXP_DRAFTS,
+)
+
+
 _MODEL_REGISTRY: dict[str, ModelSpec] = {
     "FlintGGUFForCausalLM": ModelSpec(
         "freetoken.models.flint", "FlintForCausalLM",
@@ -399,18 +413,9 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         spec_drafts=_QWEN4_EXP_DRAFTS,
         tokenizer_subfolder="tokenizer-compat",
     ),
-    # llama.cpp qwen4exp GGUF: the same model classes with every tensor in its packed ggml type; the vision tower comes from an mmproj file and runs in bf16
-    "Qwen4ExpGGUFForCausalLM": ModelSpec(
-        "freetoken.models.qwen4_exp",
-        "Qwen4ExpForConditionalGeneration",
-        parse_config="parse_gguf_config",
-        iter_weights="iter_gguf_weights",
-        checkpoint_roots=_LANGUAGE_MODEL_ROOT,
-        packed_modules_mapping=_QWEN4_EXP_GGUF_PACKED,
-        mm_processor=_QWEN_VL_PROCESSOR,
-        encoders=_QWEN_VL_ENCODERS,
-        spec_drafts=_QWEN4_EXP_DRAFTS,
-    ),
+    # llama.cpp qwen4exp GGUF (Qwen3.8-Flash-Next) and the same architecture with Qwen4's tokenizer
+    "Qwen4ExpGGUFForCausalLM": _QWEN4_EXP_GGUF,
+    "Qwen4MoeGGUFForCausalLM": _QWEN4_EXP_GGUF,
     # Dense Qwen3.x (no "Moe" in the arch name, num_experts==0, e.g. Qwen3.6-27B). Shares the
     # qwen3_5_moe package: the decoder routes its MLP through the dense Qwen3_5DenseMLP and the
     # loader handles the compressed-tensors NVFP4 layout.

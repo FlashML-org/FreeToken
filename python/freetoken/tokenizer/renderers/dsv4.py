@@ -9,11 +9,12 @@ from typing import Any
 from transformers import PreTrainedTokenizerBase
 
 from ..effort import resolve_thinking_mode
-from .base import ChatRenderer
+from .base import ChatRenderer, join_text_parts
 
 
-def load_dsv4_encoder(tokenizer: PreTrainedTokenizerBase) -> ModuleType | None:
-    if getattr(tokenizer, "chat_template", None):
+def load_dsv4_encoder(tokenizer: PreTrainedTokenizerBase, *, force: bool = False) -> ModuleType | None:
+    """The checkpoint's DeepSeek-V4 encoder module; unless ``force``, only when it ships no chat template."""
+    if not force and getattr(tokenizer, "chat_template", None):
         return None
     model_path = getattr(tokenizer, "name_or_path", None) or getattr(tokenizer, "_name_or_path", "")
     if not model_path:
@@ -51,7 +52,7 @@ class Dsv4Renderer(ChatRenderer):
         chat_template_kwargs: dict[str, Any],
         *, images: list[bytes] | None = None,
     ) -> str:
-        rendered_messages = [dict(message) for message in messages]
+        rendered_messages = [dict(message) for message in join_text_parts(messages)]
         image_data = iter(images) if images is not None else None
         for message in rendered_messages:
             if isinstance(message.get("content"), list):

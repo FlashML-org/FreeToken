@@ -150,3 +150,39 @@ def test_image_token_budget_flags_land_in_the_multimodal_config():
         assert parse_args(["--model", "/models/anon"])[0].mm.processor_kwargs == {}
         with pytest.raises(SystemExit):  # argparse reports the bad pair and exits
             parse_args(["--model", "/models/anon", "--image-min-tokens", "2048", "--image-max-tokens", "1024"])
+
+
+def test_submit_generation_prepares_qwen4_requests(monkeypatch):
+    # The renderer's prepare_request must run before images are collected and before the parsers read the kwargs
+    from freetoken.core import SamplingParams
+    from freetoken.server import generation
+    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+
+    async def resolve(refs, state):
+        return [ref["data"].encode() for ref in refs]
+
+    monkeypatch.setattr(generation, "_resolve_images", resolve)
+    sent = []
+
+    async def send_one(msg):
+        sent.append(msg)
+
+    def tool_result(call_id, image):
+        return {"role": "tool", "tool_call_id": call_id, "content": [
+            {"type": "image", "freetoken_ref": {"kind": "url", "data": image}}]}
+
+    calls = [{"id": cid, "type": "function", "function": {"name": "shot", "arguments": {}}} for cid in ("a", "b")]
+    spec = generation.GenSpec(
+        messages=[{"role": "user", "content": "two screenshots"}, {"role": "assistant", "content": "", "tool_calls": calls},
+                  tool_result("b", "img-b"), tool_result("a", "img-a")],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"reasoning_effort": "off"},
+    )
+    state = SimpleNamespace(renderer_class=Qwen4Renderer, new_user=lambda: 1, send_one=send_one,
+                            config=SimpleNamespace(reasoning_parser="qwen4"))
+    asyncio.run(generation.submit_generation(spec, state))
+
+    # The encoder renders tool results in call order, so the images must follow it
+    assert sent[0].images == [b"img-a", b"img-b"]
+    # Thinking is off in the prompt, so the answer is content, not reasoning
+    assert generation._make_reasoning_parser(spec, state).parse_non_stream("5") == ("", "5")

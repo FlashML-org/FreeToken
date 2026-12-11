@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from typing import Any
 
-from .base import ChatRenderer
+from .base import ChatRenderer, join_text_parts
 
 
 class JinjaRenderer(ChatRenderer):
@@ -21,6 +21,7 @@ class JinjaRenderer(ChatRenderer):
         chat_template_kwargs: dict[str, Any],
         *, images: list[bytes] | None = None,
     ) -> str:
+        messages = join_text_parts(messages)
         if any(m.get("role") == "developer" for m in messages):
             # OpenAI's "developer" is the newer spelling of "system". Templates that do not
             # name it drop it, raise on it, or render it as a role the model never saw.

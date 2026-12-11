@@ -31,10 +31,13 @@ _EFFORT_PROBE_MESSAGES = [{"role": "user", "content": "ping"}]
 
 
 class TokenizeManager:
-    def __init__(self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None) -> None:
+    def __init__(
+        self, tokenizer: PreTrainedTokenizerBase, mm_processor: MMProcessor | None = None, *, tokenizer_mode: str = "auto"
+    ) -> None:
         self.tokenizer = tokenizer
         self.mm_processor = mm_processor  # None: the model takes no images
-        self.renderer = select_renderer(tokenizer)
+        # The server passes the mode it resolved once; "auto" can only read name_or_path, which GGUF tokenizers lack
+        self.renderer = select_renderer(tokenizer, tokenizer_mode)
         self._effort_profile: EffortProfile | None = None
         self._thinking_profile: ThinkingProfile | None = None
         self._effort_lock = threading.Lock()
@@ -75,18 +78,22 @@ class TokenizeManager:
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
         validate a request before committing an SSE stream. Sanitizes
-        ``reasoning_effort`` first: every render path (worker, frontend
-        validation, count_tokens) must quantize identically."""
+        ``reasoning_effort`` first (or runs the renderer's ``prepare_request``):
+        every render path (worker, frontend validation, count_tokens) must
+        resolve it identically."""
         if not isinstance(msg.text, list):
             return msg.text
         messages, kwargs = self._chat_inputs(msg)
         return self.renderer.render_text(messages, msg.tools, kwargs, images=msg.images)
 
     def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any]]:
-        kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
-        if kwargs.get("enable_thinking") is False:
-            kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
-        messages = msg.text
+        if self.renderer.resolves_effort:
+            messages, kwargs = self.renderer.prepare_request(msg.text, msg.chat_template_kwargs)
+        else:
+            messages = msg.text
+            kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+            if kwargs.get("enable_thinking") is False:
+                kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
         if msg.inline_system_policy is not None:
             if msg.inline_system_policy not in ("auto", "preserve", "fold"):
                 raise ValueError(f"invalid inline system policy: {msg.inline_system_policy}")

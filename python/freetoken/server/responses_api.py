@@ -227,7 +227,10 @@ def convert_responses_to_genspec(
         for item in req.input:
             for m in _convert_input_item(item):
                 if m.get("role") == "system":
-                    system_texts.append(m.get("content") or "")
+                    content = m.get("content")
+                    if isinstance(content, list) and any(p.get("type") == "image" for p in content):
+                        raise ValueError("input_image is not supported in system or developer messages")
+                    system_texts.append(_text_of(content))
                 else:
                     other.append(m)
         other = _merge_assistant_run(other)
@@ -303,11 +306,12 @@ def _convert_input_item(item: dict[str, Any]) -> list[dict[str, Any]]:
         output = item.get("output")
         content = _input_content(output) if isinstance(output, list) else _stringify(output)
         tool_msg = {"role": "tool", "tool_call_id": item.get("call_id", ""), "content": content}
-        if isinstance(content, str):
+        images = [p for p in content if p["type"] == "image"] if isinstance(content, list) else []
+        if not images:
             return [tool_msg]
         # Chat templates render tool messages as text, so the images ride on a user turn after the tool message (the Anthropic path does the same).
-        tool_msg["content"] = "".join(p["text"] for p in content if p["type"] == "text")
-        return [tool_msg, {"role": "user", "content": [p for p in content if p["type"] == "image"]}]
+        tool_msg["content"] = _text_content([p for p in content if p["type"] == "text"])
+        return [tool_msg, {"role": "user", "content": images}]
     if itype == "reasoning":
         # Folded into its assistant turn by _merge_assistant_run; summary-only /
         # encrypted items carry no recoverable text.
@@ -352,11 +356,10 @@ def _merge_assistant_run(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _input_content(content: Any) -> str | list[dict[str, Any]]:
-    """Like _input_text, but keeps input_image parts as template-ready image parts."""
+    """Like _input_text, but keeps text and input_image parts apart, as chat completions does; the renderer joins text when its template needs one string."""
     if not isinstance(content, list):
         return _input_text(content)
     parts: list[dict[str, Any]] = []
-    has_image = False
     for part in content:
         if isinstance(part, dict) and part.get("type") == "input_image":
             url = part.get("image_url") or part.get("url")
@@ -366,12 +369,22 @@ def _input_content(content: Any) -> str | list[dict[str, Any]]:
                 # an input_image without a url (e.g. a file_id) is not servable; fail rather than answer text-only
                 raise ValueError("input_image without image_url is not supported")
             parts.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
-            has_image = True
             continue
         parts.append({"type": "text", "text": _input_text([part])})
-    if not has_image:
-        return "".join(p["text"] for p in parts)
-    return parts
+    return _text_content(parts) if all(p["type"] == "text" for p in parts) else parts
+
+
+def _text_content(parts: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    """One text part, or only empty ones, reads as a plain string; several stay apart."""
+    if len(parts) > 1 and any(p["text"] for p in parts):
+        return parts
+    return "".join(p["text"] for p in parts)
+
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, list):
+        return "".join(p.get("text") or "" for p in content if p.get("type") == "text")
+    return content or ""
 
 
 def _input_text(content: Any) -> str:
