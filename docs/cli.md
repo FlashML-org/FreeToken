@@ -205,7 +205,7 @@ ft ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json
 ## ft launch
 
 ```bash
-ft launch {claude,codex,dsh,hermes,openclaw,opencode} [options] [-- <agent args>]
+ft launch {claude,codex,dsh,freehand,hermes,openclaw,opencode,ouroboros} [options] [-- <agent args>]
 ```
 
 Discovers the served model via `/v1/models`, writes the agent's provider
@@ -217,10 +217,16 @@ config declares the model image-capable, which Codex, OpenCode, OpenClaw and
 dsh require before their image tools and attachments send anything; Claude
 Code and Hermes need no declaration.
 
+Freehand runs with its own home, `~/.freehand/freetoken-launch`, so `~/.freehand`
+and the sessions and skills in it are neither changed nor used. Ouroboros has every
+model slot pointed at the server in `~/Ouroboros/data/settings.json`, which has to
+happen while it is stopped: if one is running with other settings, `ft launch` says
+so and changes nothing.
+
 | Flag | Meaning |
 |---|---|
 | `--server URL` | Server to point the agent at (default `http://127.0.0.1:1919`) |
-| `--api-key KEY` | Key of a server started with `--api-key` (default `$FREETOKEN_API_KEY`). The agent gets it in its environment; Hermes and OpenClaw keep it in their config files |
+| `--api-key KEY` | Key of a server started with `--api-key` (default `$FREETOKEN_API_KEY`). The agent gets it in its environment; Hermes, OpenClaw and Ouroboros keep it in their config files |
 | `--dry-run` | Print the planned config changes and command, touch nothing |
 | `-y`, `--yes` | Approve install/config prompts |
 | `--config` | Configure without launching |

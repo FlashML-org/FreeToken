@@ -126,6 +126,33 @@ AGENT_INSTALLERS = {
         argv=("npm", "install", "--global", "@deepseek-ai/dsh"),
         dependencies=("npm", "node"),
     ),
+    "freehand": AgentInstaller(
+        display_name="Freehand",
+        argv=(
+            "bash",
+            "-c",
+            "set -o pipefail; curl -fsSL https://raw.githubusercontent.com/microsoft/FreeHand/main/install.sh | sh",
+        ),
+        dependencies=("bash", "curl", "git"),
+    ),
+    "ouroboros": AgentInstaller(
+        display_name="Ouroboros",
+        # The release build (about 1 GB): `uv tool install` ignores the project's lock, and model
+        # calls failed with what it resolved. User data is in ~/Ouroboros.
+        argv=(
+            "bash",
+            "-c",
+            (
+                "set -eo pipefail; "
+                "url=$(curl -fsSL https://api.github.com/repos/razzant/ouroboros/releases/latest"
+                " | grep -o 'https://[^\" ()]*-linux-x86_64\\.tar\\.gz' | tail -1); "
+                'app=$HOME/.local/share/Ouroboros; rm -rf "$app.new"; mkdir -p "$app.new"; '
+                'curl -fL "$url" | tar -xz --strip-components=1 -C "$app.new"; '
+                'rm -rf "$app"; mv "$app.new" "$app"; "$app/bin/install-ouroboros-cli" --force'
+            ),
+        ),
+        dependencies=("bash", "curl", "git", "tar"),
+    ),
 }
 
 
@@ -844,6 +871,109 @@ def prepare_dsh(ctx: LaunchContext) -> CommandSpec:
     return CommandSpec(argv=argv, env=env, unset_env=CLOUD_PROVIDER_API_KEY_ENV)
 
 
+def prepare_freehand(ctx: LaunchContext) -> CommandSpec:
+    """Microsoft's Freehand. It gets its own FREEHAND_HOME: the CLI flags would leave the user's
+    home alone too, but `freehand web` ignores them, and a context window set there for another
+    model would carry over."""
+    home = Path.home() / ".freehand" / "freetoken-launch"
+    if not ctx.dry_run:
+        config_path = home / "config.json"
+        config = _load_json_object(config_path)
+        # These outrank or rewrite the endpoint below.
+        for key in ("gateway", "connections", "active_connection", "model_options"):
+            config.pop(key, None)
+        config.update(
+            provider="openai-chat",
+            model=ctx.model.model_id,
+            api_base=ctx.server.openai_base_url,
+            api_key_env=API_KEY_ENV,
+            auth="api_key",
+            context_window=_context_window(ctx),
+            max_output_tokens=_max_output_tokens(ctx),
+        )
+        _write_json_with_backup(config_path, config)
+    return CommandSpec(
+        argv=["freehand", *ctx.extra_args],
+        env={"FREEHAND_HOME": str(home), API_KEY_ENV: ctx.api_key or "freetoken"},
+        unset_env=CLOUD_PROVIDER_API_KEY_ENV,
+    )
+
+
+def _ouroboros_data_dir() -> Path:
+    return Path.home() / "Ouroboros" / "data"
+
+
+def _running_ouroboros() -> str | None:
+    try:
+        port = int((_ouroboros_data_dir() / "state" / "server_port").read_text())
+        origin = f"http://127.0.0.1:{port}"
+        health = _get_json(f"{origin}/api/health", None)
+    except (HTTPError, URLError, HTTPException, OSError, ValueError):
+        return None
+    # The port file outlives the server, so something else may answer there.
+    return origin if isinstance(health, dict) and "runtime_version" in health else None
+
+
+def _ouroboros_settings(ctx: LaunchContext) -> dict[str, object]:
+    model = f"openai-compatible::{ctx.model.model_id}"
+    window = _context_window(ctx)
+    # Every slot, as an unset one defaults to a cloud model.
+    return {
+        "OPENAI_COMPATIBLE_BASE_URL": ctx.server.openai_base_url,
+        "OPENAI_COMPATIBLE_API_KEY": ctx.api_key or "freetoken",
+        # Ouroboros withholds requests from a server it cannot rule out dropping history (Ollama
+        # does). FreeToken rejects a prompt that does not fit instead.
+        "OPENAI_COMPATIBLE_CONTINUE_UNCONFIRMED": ctx.server.openai_base_url,
+        "OUROBOROS_MODEL": model,
+        "OUROBOROS_MODEL_HEAVY": "",  # follows OUROBOROS_MODEL
+        "OUROBOROS_MODEL_LIGHT": model,
+        "OUROBOROS_MODEL_VISION": model,
+        "OUROBOROS_MODEL_CONSCIOUSNESS": model,
+        "OUROBOROS_MODEL_FALLBACKS": model,
+        "OUROBOROS_MODEL_CONTEXT_WINDOWS": json.dumps(
+            {role: window for role in ("main", "light", "vision", "consciousness")}
+            | {"fallback": [window]}
+        ),
+    }
+
+
+def prepare_ouroboros(ctx: LaunchContext) -> CommandSpec:
+    """Ouroboros (github.com/razzant/ouroboros). Its settings.json is edited only while it is
+    stopped: a running server may overwrite the file, and its settings API refuses the Light model,
+    which its safety checks follow."""
+    origin = _running_ouroboros()
+    if not ctx.dry_run:
+        path = _ouroboros_data_dir() / "settings.json"
+        current = _load_json_object(path)
+        settings = _ouroboros_settings(ctx)
+        if not origin:
+            # private: the file also holds the user's other provider keys
+            _write_json_with_backup(path, current | settings, private=True)
+        else:
+            keys = ["OPENAI_COMPATIBLE_BASE_URL", "OUROBOROS_MODEL"]
+            if ctx.api_key:
+                keys.append("OPENAI_COMPATIBLE_API_KEY")
+            if any(current.get(key) != settings[key] for key in keys):
+                raise RuntimeError(
+                    f"Ouroboros is running at {origin} with other settings. "
+                    "Stop it, then re-run:\n  ft launch ouroboros"
+                )
+
+    argv = ["ouroboros", "server"]
+    if ctx.extra_args:
+        argv = ["ouroboros", *ctx.extra_args]
+    elif origin:
+        argv = ["ouroboros", "status"]
+    elif cli := resolve_agent_binary("ouroboros", "ouroboros"):
+        # The packaged CLI refuses `server`: the desktop app next to it owns the runtime.
+        desktop = Path(cli).resolve().parent.parent / "Ouroboros"
+        if desktop.is_file():
+            argv = [str(desktop)]
+            if not (os.environ.get("DISPLAY") or os.environ.get("WAYLAND_DISPLAY")):
+                argv.append("--no-ui")
+    return CommandSpec(argv=argv, env={}, unset_env=CLOUD_PROVIDER_API_KEY_ENV)
+
+
 PREPARERS = {
     "codex": prepare_codex,
     "claude": prepare_claude,
@@ -851,6 +981,8 @@ PREPARERS = {
     "openclaw": prepare_openclaw,
     "hermes": prepare_hermes,
     "dsh": prepare_dsh,
+    "freehand": prepare_freehand,
+    "ouroboros": prepare_ouroboros,
 }
 
 
@@ -943,7 +1075,7 @@ def _agent_binary_fallbacks(agent: str, binary: str) -> list[Path]:
         return [home / ".opencode" / "bin" / filename]
     if agent == "openclaw":
         return [home / ".npm-global" / "bin" / filename]
-    if agent == "hermes":
+    if agent in ("hermes", "freehand", "ouroboros"):
         return [home / ".local" / "bin" / filename]
     if agent == "dsh":
         return [home / ".npm-global" / "bin" / filename]
@@ -1046,8 +1178,8 @@ def run_command(spec: CommandSpec) -> int:
 def main(argv: list[str] | None = None, prog: str = "python -m freetoken.launch") -> int:
     args = parse_argv(sys.argv[1:] if argv is None else argv, prog=prog)
     try:
-        # Installing a CLI needs neither a server nor a loaded model. Every preparer's argv[0] is
-        # the agent id (``resolve_agent_binary`` handles the openclaw→clawdbot alias), so the
+        # Installing a CLI needs neither a server nor a loaded model. Every agent's binary is named
+        # after its id (``resolve_agent_binary`` handles the openclaw→clawdbot alias), so the
         # binary name is known without building a spec — which is what let this jump ahead of
         # ``resolve_server_url``. Without it, the desktop's "Install" action would force the user
         # to load a model just to install an agent.
@@ -1078,7 +1210,7 @@ def main(argv: list[str] | None = None, prog: str = "python -m freetoken.launch"
             return 0
         binary_path = ensure_agent_installed(
             args.agent,
-            spec.argv[0],
+            args.agent,
             assume_yes=args.yes,
             force_reinstall=args.force_reinstall,
         )
@@ -1091,7 +1223,7 @@ def main(argv: list[str] | None = None, prog: str = "python -m freetoken.launch"
             api_key=api_key,
         )
         spec = PREPARERS[args.agent](ctx)
-        if binary_path != spec.argv[0]:
+        if spec.argv[0] == args.agent:
             spec = CommandSpec(
                 argv=[binary_path, *spec.argv[1:]],
                 env=spec.env,
