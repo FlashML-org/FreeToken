@@ -1,19 +1,20 @@
 """INT8 W8A16 dense linear with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``).
 
 ``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Three paths by the number of rows M:
-the rows kernel (M <= 2, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
+the rows kernel (M <= 2, M <= 4 on gfx12, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
 Every path rounds ``w * scale`` to x's dtype before the product.
 """
 
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 import triton
 import triton.language as tl
 
-from freetoken.utils.arch import is_sm90_supported
+from freetoken.utils.arch import get_rocm_gfx_arch, is_sm90_supported
 
 GROUP = 32
 
@@ -25,11 +26,18 @@ def int8_group_dequant(weight: torch.Tensor, scale: torch.Tensor, dtype: torch.d
     return (w * scale.to(dtype).unsqueeze(-1)).view(weight.shape)
 
 
+class _RowsRule(NamedTuple):
+    max_k: int
+    tile_bytes: int
+    ctas_per_sm: int
+    warps: int
+
+
+# one rows kernel rule per M = 1, 2, ...; larger M goes to the template
 # the rows kernel holds a whole BLOCK_N x K weight tile in registers and rereads x for every row, so it wins only at M <= 2 and M * K <= 8192
-_ROWS_MAX_M = 2
-_ROWS_MAX_MK = 8192
-_ROWS_TILE_BYTES = 4096
-_ROWS_WARPS = 8
+_ROWS_RULES = (_RowsRule(8192, 4096, 2, 8), _RowsRule(4096, 4096, 2, 8))
+# gfx1201, cold weights: the template pads M to 16, so the rows kernel takes up to 4 rows, and 2 to 4 rows run faster on bigger tiles with fewer warps
+_ROWS_RULES_GFX12 = (_RowsRule(8192, 4096, 2, 8),) + (_RowsRule(8192, 16384, 4, 4),) * 3
 # from here cuBLAS on a dequantized copy beats the template, whose scaled weight tile goes through shared memory; the cap bounds that copy
 _DEQUANT_MIN_M = 4096
 _DEQUANT_MAX_NK = 1 << 26
@@ -38,6 +46,11 @@ _DEQUANT_MAX_NK = 1 << 26
 @functools.cache
 def _pdl_supported() -> bool:
     return is_sm90_supported()
+
+
+@functools.cache
+def _rows_rules() -> tuple[_RowsRule, ...]:
+    return _ROWS_RULES_GFX12 if (get_rocm_gfx_arch() or "").startswith("gfx12") else _ROWS_RULES
 
 
 @triton.jit
@@ -68,22 +81,22 @@ def _int8_gemv_rows_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def _rows_block_n(N: int, K: int) -> int:
+def _rows_block_n(N: int, K: int, rule: _RowsRule) -> int:
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    bn = max(1, _ROWS_TILE_BYTES // triton.next_power_of_2(K))
-    while bn > 1 and triton.cdiv(N, bn) < 2 * sms:
+    bn = max(1, rule.tile_bytes // triton.next_power_of_2(K))
+    while bn > 1 and triton.cdiv(N, bn) < rule.ctas_per_sm * sms:
         bn //= 2
     return bn
 
 
-def _gemv_rows(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+def _gemv_rows(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype, rule: _RowsRule) -> torch.Tensor:
     M, K = a.shape
     N = weight.shape[0]
-    bn = _rows_block_n(N, K)
+    bn = _rows_block_n(N, K, rule)
     out = torch.empty((M, N), dtype=out_dtype, device=a.device)
     _int8_gemv_rows_kernel[(triton.cdiv(N, bn),)](
         a, weight, scale, out, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
-        M=M, K=K, BLOCK_N=bn, launch_pdl=_pdl_supported(), num_warps=_ROWS_WARPS,
+        M=M, K=K, BLOCK_N=bn, launch_pdl=_pdl_supported(), num_warps=rule.warps,
     )
     return out
 
@@ -234,8 +247,9 @@ def int8_group_linear(
     if M >= _DEQUANT_MIN_M and N * K <= _DEQUANT_MAX_NK:
         b = bias.to(x.dtype) if bias is not None else None
         return torch.nn.functional.linear(x2, int8_group_dequant(weight, scale, x.dtype), b).reshape(*lead, N)
-    if M <= _ROWS_MAX_M and M * K <= _ROWS_MAX_MK:
-        out = _gemv_rows(x2, weight, scale, x.dtype)
+    rules = _rows_rules()
+    if M <= len(rules) and K <= rules[M - 1].max_k:
+        out = _gemv_rows(x2, weight, scale, x.dtype, rules[M - 1])
     else:
         out = _gemm(x2, weight, scale, x.dtype, _gemm_config(M, N, K))
     out = out.reshape(*lead, N)
