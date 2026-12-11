@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import ClassVar, List
 
 import torch
-from freetoken.distributed import ParallelGroup, ShardSpec, get_parallel
+from freetoken.distributed import ParallelGroup, ShardPart, ShardSpec, get_parallel
 from freetoken.utils import div_even
 
 from .base import BaseOP
@@ -15,7 +15,7 @@ def _register_split(layer: BaseOP, axis: int, full_size: int, group: ParallelGro
     # split_layout raises for formats that cannot be split, and those still serve one GPU
     if group.size == 1:
         return
-    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or ((full_size, None),)).items():
+    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or (ShardPart(full_size),)).items():
         layer.register_shard(name, ShardSpec(dim, None if segments is None else parts))
     if axis == 1 and layer.bias is not None:
         layer.register_shard("bias", ShardSpec(once=True))
@@ -118,7 +118,7 @@ class LinearColParallelMerged(_LinearTPImpl):
         super().__init__(
             input_size, output_size, input_size, tp_output_size, has_bias,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
-            group=group, segments=tuple((size, None) for size in output_sizes),
+            group=group, segments=tuple(ShardPart(size) for size in output_sizes),
         )
 
 
@@ -146,7 +146,7 @@ class LinearColParallel(_LinearTPImpl):
         if num_heads is not None:
             local_heads = div_even(num_heads, group.size, allow_replicate=True)
             local_output_size = local_heads * div_even(output_size, num_heads)
-            segments = ((output_size, num_heads),)
+            segments = (ShardPart(output_size, max_ways=num_heads),)
         else:
             local_output_size = div_even(output_size, group.size)
         super().__init__(
@@ -183,7 +183,12 @@ class LinearQKVMerged(_LinearTPImpl):
             full_isize, full_osize, local_isize, local_osize, has_bias,
             output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
             quant_config=quant_config, prefix=prefix,
-            group=group, segments=((full_q, None), (full_kv, num_kv_heads), (full_kv, num_kv_heads)),
+            group=group,
+            segments=(
+                ShardPart(full_q),
+                ShardPart(full_kv, max_ways=num_kv_heads),
+                ShardPart(full_kv, max_ways=num_kv_heads),
+            ),
         )
 
 
