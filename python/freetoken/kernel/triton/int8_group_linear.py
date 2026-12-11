@@ -1,14 +1,14 @@
 """INT8 W8A16 dense linear with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``).
 
 ``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Three paths by the number of rows M:
-the rows kernel (M <= 2, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
-On gfx12 a split-K FMA GEMV takes 2 to 4 rows, and one row at K = 512, where the rows kernel is slower there.
+the rows kernel (M <= 2, M <= 4 on gfx12, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
 Every path rounds ``w * scale`` to x's dtype before the product.
 """
 
 from __future__ import annotations
 
 import functools
+from typing import NamedTuple
 
 import torch
 import triton
@@ -26,21 +26,31 @@ def int8_group_dequant(weight: torch.Tensor, scale: torch.Tensor, dtype: torch.d
     return (w * scale.to(dtype).unsqueeze(-1)).view(weight.shape)
 
 
+class _RowsRule(NamedTuple):
+    max_k: int
+    tile_bytes: int
+    ctas_per_sm: int
+    warps: int
+
+
+# one rows kernel rule per M = 1, 2, ...; larger M goes to the template
 # the rows kernel holds a whole BLOCK_N x K weight tile in registers and rereads x for every row, so it wins only at M <= 2 and M * K <= 8192
-_ROWS_MAX_M = 2
-_ROWS_MAX_MK = 8192
-_ROWS_TILE_BYTES = 4096
-_ROWS_WARPS = 8
+_ROWS_RULES = (_RowsRule(8192, 4096, 2, 8), _RowsRule(4096, 4096, 2, 8))
+# gfx1201, cold weights: the template pads M to 16, so the rows kernel takes up to 4 rows, and 2 to 4 rows run faster on bigger tiles with fewer warps
+_ROWS_RULES_GFX12 = (_RowsRule(8192, 4096, 2, 8),) + (_RowsRule(8192, 16384, 4, 4),) * 3
 # from here cuBLAS on a dequantized copy beats the template, whose scaled weight tile goes through shared memory; the cap bounds that copy
 _DEQUANT_MIN_M = 4096
 _DEQUANT_MAX_NK = 1 << 26
-# the gfx12 FMA GEMV: tuned on gfx1201 up to 4 rows; its K loads are unmasked, so K must be a multiple of its BLOCK_K (256 or 1024)
-_FMA_MAX_M = 4
 
 
 @functools.cache
 def _pdl_supported() -> bool:
     return is_sm90_supported()
+
+
+@functools.cache
+def _rows_rules() -> tuple[_RowsRule, ...]:
+    return _ROWS_RULES_GFX12 if (get_rocm_gfx_arch() or "").startswith("gfx12") else _ROWS_RULES
 
 
 @triton.jit
@@ -71,114 +81,22 @@ def _int8_gemv_rows_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
-def _rows_block_n(N: int, K: int) -> int:
+def _rows_block_n(N: int, K: int, rule: _RowsRule) -> int:
     sms = torch.cuda.get_device_properties(torch.cuda.current_device()).multi_processor_count
-    bn = max(1, _ROWS_TILE_BYTES // triton.next_power_of_2(K))
-    while bn > 1 and triton.cdiv(N, bn) < 2 * sms:
+    bn = max(1, rule.tile_bytes // triton.next_power_of_2(K))
+    while bn > 1 and triton.cdiv(N, bn) < rule.ctas_per_sm * sms:
         bn //= 2
     return bn
 
 
-def _gemv_rows(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
+def _gemv_rows(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype, rule: _RowsRule) -> torch.Tensor:
     M, K = a.shape
     N = weight.shape[0]
-    bn = _rows_block_n(N, K)
+    bn = _rows_block_n(N, K, rule)
     out = torch.empty((M, N), dtype=out_dtype, device=a.device)
     _int8_gemv_rows_kernel[(triton.cdiv(N, bn),)](
         a, weight, scale, out, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
-        M=M, K=K, BLOCK_N=bn, launch_pdl=_pdl_supported(), num_warps=_ROWS_WARPS,
-    )
-    return out
-
-
-@triton.jit
-def _int8_gemv_fma_kernel(
-    x_ptr, w_ptr, s_ptr, y_ptr, part_ptr, cnt_ptr, N, stride_xm, stride_wn, stride_sn, stride_ym,
-    M: tl.constexpr, K: tl.constexpr, BN: tl.constexpr, BK: tl.constexpr, ITERS: tl.constexpr, SPLIT: tl.constexpr,
-):
-    """BN output rows over the k-th of SPLIT slices of K for each of the M <= 4 rows of x; with SPLIT > 1 the last program of a column tile sums the fp32 partials."""
-    pid_n = tl.program_id(0)
-    pid_k = tl.program_id(1)
-    offs_n = pid_n * BN + tl.arange(0, BN)
-    n_mask = offs_n < N
-    rows = offs_n.to(tl.int64)[:, None]
-    offs_k = tl.arange(0, BK)
-    offs_g = tl.arange(0, BK // 32)
-    # one accumulator per row: a [M, BN] accumulator costs a layout conversion per row on gfx1201
-    acc0 = tl.zeros((BN,), dtype=tl.float32)
-    acc1 = tl.zeros((BN,), dtype=tl.float32)
-    acc2 = tl.zeros((BN,), dtype=tl.float32)
-    acc3 = tl.zeros((BN,), dtype=tl.float32)
-    for it in range(ITERS):
-        k0 = (pid_k * ITERS + it) * BK
-        w = tl.load(w_ptr + rows * stride_wn + k0 + offs_k[None, :], mask=n_mask[:, None], other=0)
-        sc = tl.load(s_ptr + rows * stride_sn + k0 // 32 + offs_g[None, :], mask=n_mask[:, None], other=0.0)
-        ws = tl.reshape(tl.reshape(w.to(tl.float32), (BN, BK // 32, 32)) * sc.to(tl.float32)[:, :, None], (BN, BK))
-        wf = ws.to(y_ptr.dtype.element_ty).to(tl.float32)
-        acc0 += tl.sum(wf * tl.load(x_ptr + k0 + offs_k).to(tl.float32)[None, :], axis=1)
-        if M > 1:
-            acc1 += tl.sum(wf * tl.load(x_ptr + stride_xm + k0 + offs_k).to(tl.float32)[None, :], axis=1)
-        if M > 2:
-            acc2 += tl.sum(wf * tl.load(x_ptr + 2 * stride_xm + k0 + offs_k).to(tl.float32)[None, :], axis=1)
-        if M > 3:
-            acc3 += tl.sum(wf * tl.load(x_ptr + 3 * stride_xm + k0 + offs_k).to(tl.float32)[None, :], axis=1)
-    if SPLIT == 1:
-        tl.store(y_ptr + offs_n, acc0.to(y_ptr.dtype.element_ty), mask=n_mask)
-        if M > 1:
-            tl.store(y_ptr + stride_ym + offs_n, acc1.to(y_ptr.dtype.element_ty), mask=n_mask)
-        if M > 2:
-            tl.store(y_ptr + 2 * stride_ym + offs_n, acc2.to(y_ptr.dtype.element_ty), mask=n_mask)
-        if M > 3:
-            tl.store(y_ptr + 3 * stride_ym + offs_n, acc3.to(y_ptr.dtype.element_ty), mask=n_mask)
-    else:
-        part = part_ptr + pid_k * M * N + offs_n
-        tl.store(part, acc0, mask=n_mask)
-        if M > 1:
-            tl.store(part + N, acc1, mask=n_mask)
-        if M > 2:
-            tl.store(part + 2 * N, acc2, mask=n_mask)
-        if M > 3:
-            tl.store(part + 3 * N, acc3, mask=n_mask)
-        tl.debug_barrier()
-        if tl.atomic_add(cnt_ptr + pid_n, 1, sem="acq_rel") == SPLIT - 1:
-            for m in tl.static_range(M):
-                total = tl.zeros((BN,), dtype=tl.float32)
-                for k in tl.static_range(SPLIT):
-                    total += tl.load(part_ptr + (k * M + m) * N + offs_n, mask=n_mask, other=0.0, cache_modifier=".cg")
-                tl.store(y_ptr + m * stride_ym + offs_n, total.to(y_ptr.dtype.element_ty), mask=n_mask)
-            tl.store(cnt_ptr + pid_n, 0)
-
-
-@functools.cache
-def _fma_enabled() -> bool:
-    return (get_rocm_gfx_arch() or "").startswith("gfx12")
-
-
-def _fma_config(N: int, K: int) -> tuple[int, int, int, int]:
-    """(BN, BK, SPLIT, num_warps), tuned with cold weights on gfx1201 (other warp counts hit 2-3x slower layouts); a long K is split until there are 256 programs."""
-    if K <= 512:
-        return 16, min(K, 256), 1, 2 if K <= 256 else 8
-    bn, bk, split = 4, 1024, 1
-    while triton.cdiv(N, bn) * split < 256 and (K // bk) % (2 * split) == 0:
-        split *= 2
-    return bn, bk, split, 2
-
-
-def _gemv_fma(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype) -> torch.Tensor:
-    M, K = a.shape
-    N = weight.shape[0]
-    bn, bk, split, warps = _fma_config(N, K)
-    iters = K // (bk * split)
-    assert iters * bk * split == K, (K, bk, split)
-    out = torch.empty((M, N), dtype=out_dtype, device=a.device)
-    part = torch.empty((split, M, N), dtype=torch.float32, device=a.device) if split > 1 else out
-    counters = out
-    if split > 1:
-        counters = _split_k_counters(a.device)
-        assert triton.cdiv(N, bn) <= counters.numel()
-    _int8_gemv_fma_kernel[(triton.cdiv(N, bn), split)](
-        a, weight, scale, out, part, counters, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
-        M=M, K=K, BN=bn, BK=bk, ITERS=iters, SPLIT=split, num_warps=warps,
+        M=M, K=K, BLOCK_N=bn, launch_pdl=_pdl_supported(), num_warps=rule.warps,
     )
     return out
 
@@ -260,9 +178,9 @@ def _split_k_counters(device: torch.device) -> torch.Tensor:
     counters = _COUNTERS.get(key)
     capturing = torch.cuda.is_current_stream_capturing()
     if counters is None:
-        # K is split only while the column tiles are fewer than 1.5x the SMs (see _gemm_config) or 256 (see _fma_config)
+        # K is split only while the column tiles are fewer than 1.5x the SMs (see _gemm_config)
         sms = torch.cuda.get_device_properties(device).multi_processor_count
-        counters = _COUNTERS[key] = torch.zeros(max(2 * sms, 256), dtype=torch.int32, device=device)
+        counters = _COUNTERS[key] = torch.zeros(2 * sms, dtype=torch.int32, device=device)
         if capturing:
             _ZERO_ON_USE.add(key)
     elif key in _ZERO_ON_USE:
@@ -329,10 +247,9 @@ def int8_group_linear(
     if M >= _DEQUANT_MIN_M and N * K <= _DEQUANT_MAX_NK:
         b = bias.to(x.dtype) if bias is not None else None
         return torch.nn.functional.linear(x2, int8_group_dequant(weight, scale, x.dtype), b).reshape(*lead, N)
-    if _fma_enabled() and (M > 1 or (M == 1 and K == 512)) and M <= _FMA_MAX_M and (K in (256, 512) or K % 1024 == 0):
-        out = _gemv_fma(x2, weight, scale, x.dtype)
-    elif M <= _ROWS_MAX_M and M * K <= _ROWS_MAX_MK:
-        out = _gemv_rows(x2, weight, scale, x.dtype)
+    rules = _rows_rules()
+    if M <= len(rules) and K <= rules[M - 1].max_k:
+        out = _gemv_rows(x2, weight, scale, x.dtype, rules[M - 1])
     else:
         out = _gemm(x2, weight, scale, x.dtype, _gemm_config(M, N, K))
     out = out.reshape(*lead, N)
