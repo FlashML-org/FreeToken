@@ -53,12 +53,22 @@ def _rows_rules() -> tuple[_RowsRule, ...]:
     return _ROWS_RULES_GFX12 if (get_rocm_gfx_arch() or "").startswith("gfx12") else _ROWS_RULES
 
 
+@functools.cache
+def _gfx120_wave_slots() -> int:
+    if not (get_rocm_gfx_arch() or "").startswith("gfx120"):
+        return 0
+    props = torch.cuda.get_device_properties(torch.cuda.current_device())
+    return props.multi_processor_count * (props.max_threads_per_multi_processor // props.warp_size)
+
+
 @triton.jit
 def _int8_gemv_rows_kernel(
     x_ptr, w_ptr, s_ptr, y_ptr, N, stride_xm, stride_wn, stride_sn, stride_ym,
     M: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr, launch_pdl: tl.constexpr,
 ):
     """One CTA owns BLOCK_N output rows over the whole K: the weight tile is loaded before the wait on the previous kernel."""
+    if not launch_pdl and tl.program_id(0) * BLOCK_N >= N:
+        return
     K_PAD: tl.constexpr = triton.next_power_of_2(K)
     G: tl.constexpr = K_PAD // 32
     offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -89,12 +99,31 @@ def _rows_block_n(N: int, K: int, rule: _RowsRule) -> int:
     return bn
 
 
+def _rows_grid(N: int, bn: int, warps: int) -> int:
+    grid = triton.cdiv(N, bn)
+    slots = _gfx120_wave_slots()
+    if slots == 0 or slots % warps != 0 or grid == 0:
+        return grid
+    # NOTE(jason-fxz): gfx1201 full-die dispatches stall ~10 us after wave completion when total waves land within max(16, 4 * warps) below a multiple of the wave slots; pad with early-returning blocks to move past it.
+    # https://github.com/ROCm/TheRock/issues/8634
+    # https://github.com/ROCm/TheRock/issues/9300
+    waves = grid * warps
+    k, past = divmod(waves, slots)
+    if past + max(16, 4 * warps) > slots:
+        k += 1
+        past -= slots
+    if k == 0:
+        return grid
+    want = min(256, 16 * k)
+    return grid if past >= want else grid + triton.cdiv(want - past, warps)
+
+
 def _gemv_rows(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_dtype: torch.dtype, rule: _RowsRule) -> torch.Tensor:
     M, K = a.shape
     N = weight.shape[0]
     bn = _rows_block_n(N, K, rule)
     out = torch.empty((M, N), dtype=out_dtype, device=a.device)
-    _int8_gemv_rows_kernel[(triton.cdiv(N, bn),)](
+    _int8_gemv_rows_kernel[(_rows_grid(N, bn, rule.warps),)](
         a, weight, scale, out, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
         M=M, K=K, BLOCK_N=bn, launch_pdl=_pdl_supported(), num_warps=rule.warps,
     )
