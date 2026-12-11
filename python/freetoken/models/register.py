@@ -401,6 +401,7 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         encoders=_QWEN_VL_ENCODERS,
         packed_modules_mapping=_QWEN4_EXP_PACKED,
         spec_drafts=_QWEN4_EXP_DRAFTS,
+        validate_parallel="validate_parallel",
     ),
     # Qwen4-35B-A3B (model_type qwen4_moe): the Qwen3.8-Flash-Next architecture at other sizes, with the same tensor names
     "Qwen4MoeForConditionalGeneration": ModelSpec(

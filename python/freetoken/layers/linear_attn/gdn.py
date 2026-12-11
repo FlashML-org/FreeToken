@@ -3,9 +3,12 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
+from freetoken.distributed import ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearRowParallel
+from freetoken.layers.linear import _LinearTPImpl
 from freetoken.layers.quantization import QuantConfig
+from freetoken.utils import div_even
 
 
 class _DepthwiseConv1d(BaseOP):
@@ -13,6 +16,21 @@ class _DepthwiseConv1d(BaseOP):
 
     def __init__(self, conv_dim: int, kernel: int):
         self.weight = torch.empty(conv_dim, 1, kernel)
+
+
+class _GDNInProj(_LinearTPImpl):
+    """Fused GDN input projection: the quant method sees one output part per checkpoint tensor, TP cuts each of ``segments`` by head."""
+
+    split_axis = 0
+
+    def __init__(self, input_size: int, output_sizes: list[int], segments: list[int], *, quant_config=None, prefix: str = ""):
+        group = get_parallel().tp
+        local_sizes = [div_even(rows, group.size) for rows in output_sizes]
+        super().__init__(
+            input_size, sum(output_sizes), input_size, sum(local_sizes), has_bias=False,
+            output_sizes=local_sizes, quant_config=quant_config, prefix=prefix,
+            group=group, segments=tuple((rows, True) for rows in segments),
+        )
 
 
 class GatedDeltaNet(BaseOP):
@@ -34,6 +52,10 @@ class GatedDeltaNet(BaseOP):
         *, quant_config: QuantConfig | None = None, prefix: str = "", out_heads_tiled: bool = False,
     ):
         self.layer_id = layer_id
+        tp = get_parallel().tp
+        full_key_dim, full_value_dim, full_v_heads = num_k_heads * head_k_dim, num_v_heads * head_v_dim, num_v_heads
+        num_k_heads = div_even(num_k_heads, tp.size)
+        num_v_heads = div_even(num_v_heads, tp.size)
         self._out_heads_tiled = out_heads_tiled
         # The fla chunk/decode kernels read+write the recurrent state and the per-chunk h as
         # [V, K] while the LinearStatePool declares it [K, V]; these coincide (and the
@@ -56,31 +78,38 @@ class GatedDeltaNet(BaseOP):
         )
 
         self._in_proj_split = [self.conv_dim, self.value_dim, num_v_heads, num_v_heads]
+        # q, k and v each split by head inside the one conv stream
+        qkv_segments = [full_key_dim, full_key_dim, full_value_dim]
+        full_conv_dim = sum(qkv_segments)
         if self._split_in_proj:
-            self.in_proj_qkvz = LinearColParallelMerged(
-                hidden_size, [self.conv_dim, self.value_dim], has_bias=False,
+            self.in_proj_qkvz = _GDNInProj(
+                hidden_size, [full_conv_dim, full_value_dim], [*qkv_segments, full_value_dim],
                 quant_config=quant_config, prefix=f"{prefix}.in_proj_qkvz",
             )
-            self.in_proj_ba = LinearColParallelMerged(
-                hidden_size, [num_v_heads, num_v_heads], has_bias=False,
+            self.in_proj_ba = _GDNInProj(
+                hidden_size, [full_v_heads, full_v_heads], [full_v_heads, full_v_heads],
                 quant_config=quant_config, prefix=f"{prefix}.in_proj_ba",
             )
         else:
             # Fused input projection (one GEMM instead of four): qkv | z | b | a.
-            self.in_proj = LinearColParallelMerged(
-                hidden_size, self._in_proj_split, has_bias=False,
+            self.in_proj = _GDNInProj(
+                hidden_size, [full_conv_dim, full_value_dim, full_v_heads, full_v_heads],
+                [*qkv_segments, full_value_dim, full_v_heads, full_v_heads],
                 quant_config=quant_config, prefix=f"{prefix}.in_proj",
             )
         self.conv1d = _DepthwiseConv1d(self.conv_dim, conv_kernel_size)
+        self.conv1d.register_shard("weight", ShardSpec(0, tuple((rows, True) for rows in qkv_segments)))
         # Recurrence-gating params kept in fp32 (exp/softplus is precision-sensitive,
         # and the fla kernel reads them as fp32) -- matches HF/sglang, and avoids a
         # per-call .float() upcast before the decode kernel. The weight loader exempts
         # *.A_log / *.dt_bias from the model-dtype downcast.
         self.dt_bias = torch.empty(num_v_heads, dtype=torch.float32)
         self.A_log = torch.empty(num_v_heads, dtype=torch.float32)
+        self.register_shard("dt_bias", ShardSpec(0))
+        self.register_shard("A_log", ShardSpec(0))
         self.norm = GatedRMSNorm(head_v_dim, eps=rms_norm_eps, activation=output_gate)
-        self.out_proj = LinearReplicated(
-            self.value_dim, hidden_size, has_bias=False,
+        self.out_proj = LinearRowParallel(
+            full_value_dim, hidden_size, has_bias=False,
             quant_config=quant_config, prefix=f"{prefix}.out_proj",
         )
 

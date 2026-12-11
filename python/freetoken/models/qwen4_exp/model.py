@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, List, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.distributed import get_parallel
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel
 from freetoken.utils import nvtx_annotate
@@ -64,6 +65,7 @@ class Qwen4ExpDecoderLayer(BaseOP):
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = "") -> None:
         self._layer_id = layer_id
+        self._tp = get_parallel().tp
         self._is_linear = config.is_linear_layer(layer_id)
         if self._is_linear:
             self.linear_attn = build_linear_mixer(config, layer_id, f"{prefix}.linear_attn")
@@ -101,7 +103,8 @@ class Qwen4ExpDecoderLayer(BaseOP):
         else:
             block_output = self.self_attn.forward(block_input, batch)
         hidden, block_input, inject = self.mlp_hyper_connection.mix(hidden, (block_output, inject))
-        return hidden, (self.mlp.forward_parts(block_input), inject)
+        output = self.mlp.forward(block_input) if self._tp.size > 1 else self.mlp.forward_parts(block_input)
+        return hidden, (output, inject)
 
     def combine(self, hidden: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
         """Apply the MoE combine that ``forward`` returns."""
