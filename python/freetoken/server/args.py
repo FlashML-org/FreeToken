@@ -699,7 +699,7 @@ def parse_args(
         help=(
             "How chat prompts become token ids. 'hf' renders the chat template; 'dsv4', 'dsv41' "
             "and 'qwen4' use that family's chat encoder. 'auto' picks the encoder for DeepSeek-V4, DeepSeek-V4.1 "
-            "and Qwen4 checkpoints (HF or GGUF), else hf."
+            "and Qwen4 checkpoints (HF or GGUF), else hf. An encoder of another family is rejected."
         ),
     )
     parser.add_argument(
@@ -1159,10 +1159,14 @@ def parse_args(
             os.path.basename(os.path.normpath(kwargs["model_path"])) or kwargs["model_path"]
         )
 
-    if kwargs["tokenizer_mode"] == "auto":
-        from freetoken.tokenizer.renderers import resolve_tokenizer_mode
+    from freetoken.tokenizer.renderers import resolve_tokenizer_mode
 
-        kwargs["tokenizer_mode"] = resolve_tokenizer_mode(kwargs["model_path"])
+    resolved_mode = resolve_tokenizer_mode(kwargs["model_path"])
+    if kwargs["tokenizer_mode"] == "auto":
+        kwargs["tokenizer_mode"] = resolved_mode
+    elif kwargs["tokenizer_mode"] not in ("hf", resolved_mode):
+        # another family's encoder would render prompts this checkpoint and its parsers do not speak
+        parser.error(f"--tokenizer-mode {kwargs['tokenizer_mode']} does not fit this checkpoint, which uses {resolved_mode}; use auto or hf")
 
     if kwargs["tool_call_parser"] == "auto":
         kwargs["tool_call_parser"] = _infer_tool_call_parser(kwargs["model_path"])

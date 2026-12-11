@@ -263,8 +263,9 @@ def resolve_sampling(
 def render_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize OpenAI-shaped message dicts for the renderer: content parts to text and
     image parts, tool-call arguments decoded from JSON. Text parts stay separate, since
-    the Qwen4 encoder tokenizes each one on its own; the Jinja and DSV4 renderers join
-    them. Raises ValueError on an unsupported content part. Shared by all adapters."""
+    the Qwen4 encoder tokenizes each one on its own and the DeepSeek encoders join them
+    with a blank line; the Jinja renderer joins them. Raises ValueError on an unsupported
+    content part. Shared by all adapters."""
     return [_render_message(m) for m in messages]
 
 

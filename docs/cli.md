@@ -126,7 +126,7 @@ On a Qwen3.8-Flash-Next or Qwen4 target, `dflash` hands the draft each tapped la
 | Flag | Default | Meaning |
 |---|---|---|
 | `--sampling-defaults` | model | Fill unspecified sampling params from the checkpoint's `generation_config.json` (`none` = framework defaults) |
-| `--tokenizer-mode` | auto | How chat prompts become token ids: `hf` (chat template), `dsv4`, `dsv41`, `qwen4` (that family's chat encoder); auto picks the encoder for DeepSeek-V4, DeepSeek-V4.1 and Qwen4 checkpoints |
+| `--tokenizer-mode` | auto | How chat prompts become token ids: `hf` (chat template), `dsv4`, `dsv41`, `qwen4` (that family's chat encoder); auto picks the encoder for DeepSeek-V4, DeepSeek-V4.1 and Qwen4 checkpoints; an encoder of another family is rejected |
 | `--tool-call-parser` | auto | Tool-call format; auto-inferred from the model family |
 | `--reasoning-parser` | auto | Splits chain-of-thought into `reasoning_content`; auto-inferred; `off` disables |
 | `--enable-cache-report` | off | Report prefix-cache hits in each response's usage block |

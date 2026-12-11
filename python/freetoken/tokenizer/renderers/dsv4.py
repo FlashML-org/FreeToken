@@ -42,7 +42,7 @@ def _explicit_thinking(kwargs: dict[str, Any], family: str) -> bool | None:
     states = set()
     mode = kwargs.get("thinking_mode")
     if mode is not None:
-        if mode not in _THINKING_MODES:
+        if not isinstance(mode, str) or mode not in _THINKING_MODES:
             raise ChatRenderError(f"unsupported thinking_mode {mode!r} for {family}; expected one of {sorted(_THINKING_MODES)}")
         states.add(_THINKING_MODES[mode])
     for key in ("thinking", "enable_thinking"):
