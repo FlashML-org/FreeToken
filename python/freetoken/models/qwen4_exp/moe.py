@@ -15,7 +15,7 @@ class Qwen4ExpMoE(Qwen3_5MoE):
     """Qwen3_5MoE with the shared-expert gate on triton instead of gemv + sigmoid + mul + add.
 
     Same weights, same state dict. The gate reduction stays ahead of the routed experts, which may write into ``hidden_states`` in place.
-    Inside a captured graph the shared expert runs on the aux stream beside the routed experts.
+    Inside a captured graph the shared expert runs on the aux stream beside the routed experts (serially on ROCm, see ``if_runs_in_parallel``).
     """
 
     def __init__(self, config: ModelConfig, layer_id: int | None = None, *, prefix: str = ""):
