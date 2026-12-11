@@ -77,6 +77,8 @@ class EnvClassSingleton:
     MAMBA_SSM_DTYPE = EnvStr("float32")
     # DFlash taps of Qwen3.8-Flash-Next / Qwen4 targets: 1 = via the next layer's attention mix, 0 = stream mean, unset = by model
     DFLASH_TAP_VIA_ATTN_MIX = EnvOption()
+    # aux-stream branches in captured graphs (shared expert, QSA indexer): 1 = parallel, 0 = serial, unset = serial on ROCm, parallel elsewhere
+    AUX_STREAM_PARALLEL = EnvOption()
 
     def __new__(cls):
         # single instance
