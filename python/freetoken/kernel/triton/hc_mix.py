@@ -233,7 +233,7 @@ def hc_mix(
     assert T <= MAX_TOKENS, (T, MAX_TOKENS)
     # gfx1201: the dot over tokens padded to 16 is about 2x slower than an FMA over the tokens padded to a power of two
     fma = _is_rocm()
-    tp = triton.next_power_of_2(T) if fma else MAX_TOKENS
+    tp = triton.next_power_of_2(max(T, 1)) if fma else MAX_TOKENS
     ds = down_scale if down_scale is not None else w_down
     wi = w_inject if w_inject is not None else w_down
     _hc_mix_down_kernel[(groups, split)](
