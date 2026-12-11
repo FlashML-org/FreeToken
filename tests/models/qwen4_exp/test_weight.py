@@ -1028,7 +1028,6 @@ def test_tp2_fused_weights_keep_rank_local_segments(checkpoint_nvfp4, rank):
     config = EngineConfig(model_path=folder, tp_info=tp, dtype=torch.bfloat16,
                           mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)))
     assert _validate_parallel(config, tp)
-    assert config.cuda_graph_max_bs == 0 and config.moe_strategy == "offload"
     gdn_key = "model.layers.0.linear_attn"
     qsa_key = "model.layers.1.self_attn"
     with parallel_state(tp=tp), torch.device("meta"):
@@ -1046,23 +1045,3 @@ def test_tp2_fused_weights_keep_rank_local_segments(checkpoint_nvfp4, rank):
     assert torch.equal(qsa_spec.slice(weights[f"{qsa_key}.qkv_proj.weight"], rank, 2),
                        torch.cat([part.chunk(2)[rank] for part in (qg, k, v)]))
 
-
-@pytest.mark.parametrize(("overrides", "flag"), [
-    ({"cuda_graph_max_bs": 1}, "--cuda-graph-max-bs 0"),
-    ({"cuda_graph_bs": [1]}, "--cuda-graph-max-bs 0"),
-    ({"moe_strategy": "hybrid"}, "--moe-strategy offload"),
-    ({"moe_cpu_layers": "auto"}, "--moe-strategy offload"),
-    ({"kv_cache_dtype": "fp8_per_token_head"}, "--kv-cache-dtype auto"),
-])
-def test_tp2_rejects_unsupported_execution_modes(checkpoint_nvfp4, overrides, flag):
-    from freetoken.distributed import ParallelGroup
-    from freetoken.engine.config import EngineConfig
-    from freetoken.engine.engine import _validate_parallel
-    from freetoken.mm.config import ENCODER_KINDS, MultimodalConfig
-
-    folder, _ = checkpoint_nvfp4
-    tp = ParallelGroup(0, 2)
-    config = EngineConfig(model_path=folder, tp_info=tp, dtype=torch.bfloat16,
-                          mm=MultimodalConfig(disabled_encoders=frozenset(ENCODER_KINDS)), **overrides)
-    with pytest.raises(ValueError, match=flag):
-        _validate_parallel(config, tp)

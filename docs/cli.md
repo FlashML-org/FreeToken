@@ -66,8 +66,6 @@ ft serve --model ... --gpu 1             # by nvidia-smi index -- the 5090
 ft serve --model ... --gpu GPU-9e8d7c6b  # the same card by UUID (a unique prefix is enough)
 ```
 
-Qwen3.8-Flash-Next with the original NVFP4 safetensors supports text-only TP2 offload in eager mode. On two Radeon AI PRO R9700 GPUs, use `--tp 2 --text-model-only --moe-strategy offload --dtype bfloat16 --kv-cache-dtype auto`. Decode graphs default to off for this model in TP2. The ROCm communication backend initializes RCCL on each rank before loading the model.
-
 ### KV cache & memory
 
 | Flag | Default | Meaning |
