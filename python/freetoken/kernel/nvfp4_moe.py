@@ -25,6 +25,7 @@ from freetoken.kernel.triton.nvfp4_fused_moe import (
     _prefill_nvfp4_moe_kernel,
 )
 from freetoken.utils import init_logger
+from freetoken.utils.arch import get_rocm_gfx_arch
 
 logger = init_logger(__name__)
 
@@ -44,9 +45,8 @@ _DECODE_MARLIN_TILES_GFX12 = ((8, 16, 4, 1), (8, 64, 2, 8))
 _DECODE_MARLIN_DEEPK_THRESHOLD = 2048
 
 
-@functools.lru_cache(maxsize=None)
-def _decode_marlin_tiles(device_index: int) -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]:
-    if is_rocm() and torch.cuda.get_device_properties(device_index).gcnArchName.startswith("gfx12"):
+def _decode_marlin_tiles() -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]:
+    if (get_rocm_gfx_arch() or "").startswith("gfx12"):
         return _DECODE_MARLIN_TILES_GFX12
     return _DECODE_MARLIN_TILES
 
@@ -117,7 +117,7 @@ def decode_gemm_marlin(
     packed_i32 = packed.view(torch.int32)  # [S, N, K // 8]
     scale = e4m3_kernel_view(scale)
     total_routes = M * top_k
-    block_n, block_kw, unroll, warps = _decode_marlin_tiles(c.device.index)[K >= _DECODE_MARLIN_DEEPK_THRESHOLD]
+    block_n, block_kw, unroll, warps = _decode_marlin_tiles()[K >= _DECODE_MARLIN_DEEPK_THRESHOLD]
     # int64 activation loads need contiguous 16-bit rows that start 16-byte aligned
     a_wide = (
         a.dtype in (torch.bfloat16, torch.float16)
