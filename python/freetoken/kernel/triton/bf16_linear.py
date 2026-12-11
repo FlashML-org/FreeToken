@@ -16,7 +16,7 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from freetoken.utils.arch import is_rocm, is_sm90_supported
+from freetoken.utils.arch import get_rocm_gfx_arch, is_rocm, is_sm90_supported
 
 # row limits from cold-L2 timings against cuBLAS on sm_86, sm_89 and sm_120 at M = 1..128, on real model shapes
 LINEAR_MAX_M = 128
@@ -28,6 +28,10 @@ QKV_MAX_M = 64
 # column tile of the 3-input kernel: its band bounds must be multiples of it
 QKV_BLOCK_N = 32
 MAX_SPLIT_TILES = 4096
+# gfx1201 against hipBLASLt, cold weights, N 64..10240 and K 64..8192: split-K wins up to one 16-row block of at most 640 programs that each loop over at most 256 of K
+GFX12_MAX_M = 16
+GFX12_MAX_PROGRAMS = 640
+GFX12_MAX_K_PER_PROGRAM = 256
 INT32_LIMIT = 2**31
 
 
@@ -49,12 +53,20 @@ def sm89_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> bo
     return 2 <= m <= 32 or k <= SHORT_K or fits_one_wave(m, cfg, programs, sms)
 
 
+def gfx12_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> bool:
+    return m <= GFX12_MAX_M and programs <= GFX12_MAX_PROGRAMS and cfg.k_per_split <= GFX12_MAX_K_PER_PROGRAM
+
+
+def is_gfx12() -> bool:
+    return (get_rocm_gfx_arch() or "").startswith("gfx12")
+
+
 @functools.cache
 def arch_rule(device_index: int):
     """Whether ``bf16_linear`` runs a call on Triton on this GPU, as a function of its shape; None where only torch is timed."""
     # NOTE: the kernels are plain Triton, but each rule comes from timings against cuBLAS on its own architecture
     if is_rocm():
-        return None
+        return gfx12_takes if is_gfx12() else None
     major, minor = torch.cuda.get_device_capability(device_index)
     if major == 12:
         return sm12x_takes
@@ -176,7 +188,12 @@ def max_split_k(block_m: int) -> int:
 def split_k_config(nb: int, n: int, k: int, sms: int, max_split: int) -> SplitKConfig:
     """Split K into about one wave of programs when that gives at least 3
     splits, preferring 16-column tiles; otherwise one 32-column tile over all
-    of K."""
+    of K. gfx12 always takes 16 columns and up to 16 splits of 64-wide K tiles."""
+    if is_gfx12():
+        # many small 2-warp programs keep gfx12 memory busier than one wave of large ones
+        k_tiles = triton.cdiv(k, 64)
+        tiles_per_split = triton.cdiv(k_tiles, 16)
+        return SplitKConfig(16, 64, triton.cdiv(k_tiles, tiles_per_split), tiles_per_split * 64, 2, 2)
     bk = min(128, max(16, triton.next_power_of_2(k)))
     k_tiles = triton.cdiv(k, bk)
     for bn in (16, 32):
@@ -349,6 +366,8 @@ def qkv_kernel_applies(xs: tuple[torch.Tensor, ...], weight: torch.Tensor, bound
         and weight.device == xq.device
         and all(b % QKV_BLOCK_N == 0 for b in bounds)
         and xq.is_cuda
+        # NOTE: the 3-input kernel is timed only on CUDA
+        and not is_rocm()
         and triton_path_enabled(xq.device.index)
     )
 
