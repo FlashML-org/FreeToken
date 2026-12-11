@@ -79,6 +79,9 @@ class EnvClassSingleton:
     DFLASH_TAP_VIA_ATTN_MIX = EnvOption()
     # aux-stream branches in captured graphs (shared expert, QSA indexer): 1 = parallel, 0 = serial, unset = serial on ROCm, parallel elsewhere
     AUX_STREAM_PARALLEL = EnvOption()
+    # Triton top-k / top-p sampling launch: cooperative | plain | single; unset = plain on ROCm, cooperative elsewhere.
+    # plain assumes one sampling process per GPU: two processes spinning on partial grids can hang each other.
+    SAMPLING_LAUNCH = EnvStr("")
 
     def __new__(cls):
         # single instance
