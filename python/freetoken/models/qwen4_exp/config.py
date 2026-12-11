@@ -281,12 +281,10 @@ def parse_config(hf_config: Any) -> ModelConfig:
 def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
     if tp.size == 1:
         return
-    if tp.size != 2 or model_config.model_type != "qwen4_exp":
-        raise ValueError("Qwen3.8 Flash Next tensor parallelism supports --tp 2")
     if model_config.is_multimodal:
-        raise ValueError("Qwen3.8 TP2 requires --text-model-only")
+        raise ValueError("Qwen3.8 tensor parallelism requires --text-model-only")
     if model_config.expert_quant != "nvfp4" or model_config.qwen4_args.gdn_out_heads_tiled:
-        raise ValueError("Qwen3.8 TP2 requires the original NVFP4 safetensors checkpoint")
+        raise ValueError("Qwen3.8 tensor parallelism requires the original NVFP4 safetensors checkpoint")
     if model_path is not None:
         validate_split_expert_checkpoint(model_path)
 
@@ -315,9 +313,9 @@ def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: 
             )
             for name in (*projections, "mlp.shared_expert.gate_up_proj", "mlp.shared_expert.down_proj"):
                 if quant.scheme_for(f"{prefix}.{name}") is not None:
-                    raise ValueError(f"Qwen3.8 TP2 requires unquantized {prefix}.{name}")
+                    raise ValueError(f"Qwen3.8 tensor parallelism requires unquantized {prefix}.{name}")
         if any(quant.scheme_for(name) is not None for name in ("model.embed_tokens", "lm_head")):
-            raise ValueError("Qwen3.8 TP2 requires unquantized embedding and LM head weights")
+            raise ValueError("Qwen3.8 tensor parallelism requires unquantized embedding and LM head weights")
 
 
 __all__ = ["PLE_CONV_STATE", "PLE_NGRAM_STATE", "Qwen4ExpArgs", "parse_config", "ple_slot_states", "validate_parallel"]
