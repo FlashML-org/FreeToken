@@ -1,4 +1,4 @@
-"""Hyper-connection mix of up to 16 decode tokens in two kernels, with the tokens padded to 16 for ``tl.dot``.
+"""Hyper-connection mix of up to ``MAX_TOKENS`` decode tokens in two kernels, with the tokens padded to 16 for ``tl.dot`` on CUDA.
 
 ``_hc_mix_down_kernel`` applies the pending combine, the grouped RMSNorm and the down projection (split-K, the last
 program of a row group reduces); ``_hc_mix_up_kernel`` runs the up projection and the sigmoid-gated stream mean.
