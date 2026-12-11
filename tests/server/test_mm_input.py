@@ -152,11 +152,12 @@ def test_image_token_budget_flags_land_in_the_multimodal_config():
             parse_args(["--model", "/models/anon", "--image-min-tokens", "2048", "--image-max-tokens", "1024"])
 
 
-def test_submit_generation_prepares_qwen4_requests(monkeypatch):
+@pytest.mark.parametrize("mode, parser", [("qwen4", "qwen4"), ("dsv4", "deepseekv32"), ("dsv41", "deepseekv32")])
+def test_submit_generation_prepares_encoder_requests(monkeypatch, mode, parser):
     # The renderer's prepare_request must run before images are collected and before the parsers read the kwargs
     from freetoken.core import SamplingParams
     from freetoken.server import generation
-    from freetoken.tokenizer.renderers.qwen4 import Qwen4Renderer
+    from freetoken.tokenizer.renderers import select_renderer_class
 
     async def resolve(refs, state):
         return [ref["data"].encode() for ref in refs]
@@ -172,17 +173,21 @@ def test_submit_generation_prepares_qwen4_requests(monkeypatch):
             {"type": "image", "freetoken_ref": {"kind": "url", "data": image}}]}
 
     calls = [{"id": cid, "type": "function", "function": {"name": "shot", "arguments": {}}} for cid in ("a", "b")]
+    # DSV4 folds a late system message into the tool results, which must not undo their order
+    late_system = [{"role": "system", "content": "note"}] if mode == "dsv4" else []
     spec = generation.GenSpec(
         messages=[{"role": "user", "content": "two screenshots"}, {"role": "assistant", "content": "", "tool_calls": calls},
-                  tool_result("b", "img-b"), tool_result("a", "img-a")],
+                  tool_result("b", "img-b"), *late_system, tool_result("a", "img-a")],
         sampling_params=SamplingParams(),
         chat_template_kwargs={"reasoning_effort": "off"},
     )
-    state = SimpleNamespace(renderer_class=Qwen4Renderer, new_user=lambda: 1, send_one=send_one,
-                            config=SimpleNamespace(reasoning_parser="qwen4"))
+    state = SimpleNamespace(renderer_class=select_renderer_class(mode), new_user=lambda: 1, send_one=send_one,
+                            config=SimpleNamespace(reasoning_parser=parser))
     asyncio.run(generation.submit_generation(spec, state))
 
     # The encoder renders tool results in call order, so the images must follow it
     assert sent[0].images == [b"img-a", b"img-b"]
+    # The tokenizer worker prepares the request again and must get the same messages
+    assert state.renderer_class.prepare_request(spec.messages, spec.chat_template_kwargs) == (spec.messages, spec.chat_template_kwargs)
     # Thinking is off in the prompt, so the answer is content, not reasoning
     assert generation._make_reasoning_parser(spec, state).parse_non_stream("5") == ("", "5")

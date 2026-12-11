@@ -158,8 +158,8 @@ unset on PCIe GPUs: wider grids add no bandwidth there.
   authoritative model args are read from there.
 - A DeepSeek-V4 GGUF takes image input from the Vision-Exp text file paired with its
   `deepseek4v` mmproj; the text-only 0731 release has no image token and refuses the
-  mmproj. ggml-org's Vision-Exp text GGUF ships a chat template that renders no image
-  placeholder; serve unsloth's release for image requests.
+  mmproj. DeepSeek-V4 and V4.1 GGUFs render prompts with the family's chat encoder, not the
+  chat template in the file.
 - A DeepSeek-V4.1 GGUF (llama.cpp's `deepseek41` layout, such as
   [unsloth/DeepSeek-V4.1-Flash-1017-GGUF](https://huggingface.co/unsloth/DeepSeek-V4.1-Flash-1017-GGUF))
   serves text; its `deepseek41v` mmproj and DSpark draft are not read. The Engram tables

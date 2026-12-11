@@ -49,7 +49,7 @@ class ServerArgs(SchedulerConfig):
     shell_mode: bool = False
     served_model_name: str | None = None
     tool_call_parser: str = "llama3"
-    # How chat prompts are rendered: "hf", "dsv4" or "qwen4" (see tokenizer/renderers); parse_args resolves "auto" once
+    # How chat prompts are rendered: "hf", "dsv4", "dsv41" or "qwen4" (see tokenizer/renderers); parse_args resolves "auto" once
     tokenizer_mode: str = "auto"
     # Reasoning parser that splits <think> reasoning from content for OpenAI
     # responses. None disables it (default for models without a reasoning protocol).
@@ -695,11 +695,11 @@ def parse_args(
         "--tokenizer-mode",
         type=str,
         default="auto",
-        choices=["auto", "hf", "dsv4", "qwen4"],
+        choices=["auto", "hf", "dsv4", "dsv41", "qwen4"],
         help=(
-            "How chat prompts become token ids. 'hf' renders the chat template (or the DeepSeek-V4 encoder "
-            "a checkpoint ships without one), 'dsv4' always uses the checkpoint's DeepSeek-V4 encoder, "
-            "'qwen4' uses the Qwen4 chat encoder. 'auto' picks qwen4 for Qwen4 checkpoints, else hf."
+            "How chat prompts become token ids. 'hf' renders the chat template; 'dsv4', 'dsv41' "
+            "and 'qwen4' use that family's chat encoder. 'auto' picks the encoder for DeepSeek-V4, DeepSeek-V4.1 "
+            "and Qwen4 checkpoints (HF or GGUF), else hf."
         ),
     )
     parser.add_argument(

@@ -21,6 +21,16 @@ class ChatRenderError(ValueError):
     """The request cannot be rendered for this model (a client error)."""
 
 
+def reject_encoder_kwargs(chat_template_kwargs: dict[str, Any], family: str) -> None:
+    """Reject the template kwargs a checkpoint encoder has no knob for."""
+    if chat_template_kwargs.get("chat_template") is not None:
+        raise ChatRenderError(f"{family} renders with its checkpoint encoder and accepts no chat_template")
+    if chat_template_kwargs.get("continue_final_message"):
+        raise ChatRenderError(f"{family} rendering does not support continue_final_message")
+    if chat_template_kwargs.get("add_generation_prompt") not in (None, True):
+        raise ChatRenderError(f"{family} rendering always adds the generation prompt")
+
+
 class ChatRenderer(ABC):
     """Turns a chat request (messages, tools, template kwargs, images) into the prompt the model was trained on."""
 

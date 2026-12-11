@@ -7,7 +7,7 @@ from tokenizers import Tokenizer
 from transformers import PreTrainedTokenizerBase
 
 from ..effort import EFFORT_SCALE
-from .base import ChatRenderError, ChatRenderer
+from .base import ChatRenderError, ChatRenderer, reject_encoder_kwargs
 from .qwen4_encoding import Qwen4ChatEncoder
 
 # Effort names clients send, onto the four the encoder accepts (SGLang's table)
@@ -66,12 +66,7 @@ class Qwen4Renderer(ChatRenderer):
         cls, messages: list[dict[str, Any]], chat_template_kwargs: dict[str, Any] | None
     ) -> tuple[list[dict[str, Any]], dict[str, Any]]:
         kwargs = dict(chat_template_kwargs or {})
-        if kwargs.get("chat_template") is not None:
-            raise ChatRenderError("Qwen4 renders with its checkpoint encoder and accepts no chat_template")
-        if kwargs.get("continue_final_message"):
-            raise ChatRenderError("Qwen4 rendering does not support continue_final_message")
-        if kwargs.get("add_generation_prompt") not in (None, True):
-            raise ChatRenderError("Qwen4 rendering always adds the generation prompt")
+        reject_encoder_kwargs(kwargs, "Qwen4")
         for key in ("enable_thinking", "preserve_thinking"):
             if kwargs.get(key) is not None and not isinstance(kwargs[key], bool):
                 raise ChatRenderError(f"unsupported {key} {kwargs[key]!r} for Qwen4; expected true or false")
