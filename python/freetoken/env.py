@@ -77,6 +77,8 @@ class EnvClassSingleton:
     MAMBA_SSM_DTYPE = EnvStr("float32")
     # DFlash taps of Qwen3.8-Flash-Next / Qwen4 targets: 1 = via the next layer's attention mix, 0 = stream mean, unset = by model
     DFLASH_TAP_VIA_ATTN_MIX = EnvOption()
+    # aux-stream branches in captured graphs (shared expert, QSA indexer): 1 = parallel, 0 = serial, unset = serial on ROCm, parallel elsewhere
+    AUX_STREAM_PARALLEL = EnvOption()
     # Triton top-k / top-p sampling launch: cooperative | plain | single; unset = plain on gfx12, cooperative elsewhere.
     # On gfx1201 (ROCm 10) the cooperative launch makes the decode graphs run up to 2x slower. plain assumes one
     # sampling process per GPU: two processes spinning on partial grids can hang each other.
