@@ -16,6 +16,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from freetoken.kernel.triton.hc_mix import MAX_TOKENS
 from freetoken.layers import BaseOP, LinearReplicated, iter_moe_layers
 from freetoken.models.config import ModelConfig
 from freetoken.models.qwen4_exp.config import parse_config
@@ -171,7 +172,7 @@ def int8_group(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         if shape[2] or int8 != "bf16_inject"  # without inject rows, bf16_inject is the all-int8 case
     ],
 )
-@pytest.mark.parametrize("tokens", [1, 5, 16])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 5, MAX_TOKENS])
 def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool, gated: bool, tokens: int, int8: str | None):
     from freetoken.kernel.triton.hc_mix import hc_mix
     from freetoken.kernel.triton.int8_group_linear import int8_group_dequant
@@ -230,10 +231,10 @@ def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool
 
 
 @requires_cuda
-@pytest.mark.parametrize("tokens", [1, 16, 17])
+@pytest.mark.parametrize("tokens", [1, MAX_TOKENS, MAX_TOKENS + 1])
 @pytest.mark.parametrize("weights", ["bf16", "int8", "int8_bf16_inject"])
 def test_hc_mix_on_cuda_matches_torch(tokens: int, weights: str):
-    """``GatedResidual.mix`` on CUDA (the fused kernels up to 16 rows, the unfused chain past them) equals the torch path.
+    """``GatedResidual.mix`` on CUDA (the fused kernels up to ``MAX_TOKENS`` rows, the unfused chain past them) equals the torch path.
 
     int8 runs int8-group down and up rows, the inject rows int8 in the padded fusion or bf16 apart, against the dequantized weights.
     """

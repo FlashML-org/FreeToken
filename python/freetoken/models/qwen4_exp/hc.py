@@ -1,7 +1,7 @@
 """Hyper-connection (gated residual) blocks for Qwen3.8-Flash-Next.
 
 Every layer reads and writes ``hc_count`` residual streams packed as ``R [T, hc_count*hidden]``
-(stream outer, hidden inner -- the checkpoint layout). On CUDA a decode mix of up to
+(stream outer, hidden inner -- the checkpoint layout). On CUDA and gfx12 a decode mix of up to
 ``hc_mix.MAX_TOKENS`` rows on bf16 or int8-group weights is two Triton kernels (``kernel/triton/hc_mix.py``); other mixes run the
 vendored vLLM Triton kernels (``kernel/triton/hc.py``: grouped_gemma_rmsnorm /
 hc_combine_norm / hc_silu / hc_gate_mix / hc_combine) around two GEMMs. The pure-torch chain stays
