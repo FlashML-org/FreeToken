@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from transformers import PreTrainedTokenizerBase
 
-from freetoken.utils import is_qwen4_checkpoint
+from freetoken.utils import cached_load_hf_config
 
 from .base import ChatRenderError, ChatRenderer, join_text_parts
 from .dsv4 import Dsv4Renderer, load_dsv4_encoder
@@ -13,9 +13,20 @@ from .qwen4 import Qwen4Renderer
 TOKENIZER_MODES = ("auto", "hf", "dsv4", "qwen4")
 
 
+# Registry architecture -> the mode auto picks; a Qwen4 GGUF gets its own architecture from its tokenizer (models/gguf/config.py)
+_ARCH_TO_MODE = {
+    "Qwen4MoeForConditionalGeneration": "qwen4",
+    "Qwen4MoeGGUFForCausalLM": "qwen4",
+}
+
+
 def resolve_tokenizer_mode(model_path: str) -> str:
     """The mode ``auto`` stands for."""
-    return "qwen4" if is_qwen4_checkpoint(model_path) else "hf"
+    try:
+        architectures = cached_load_hf_config(model_path).architectures or []
+    except Exception:  # noqa: BLE001 -- an unreadable checkpoint fails later with the loader's own error
+        return "hf"
+    return _ARCH_TO_MODE.get(architectures[0] if architectures else "", "hf")
 
 
 def select_renderer_class(tokenizer_mode: str) -> type[ChatRenderer]:

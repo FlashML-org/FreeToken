@@ -47,6 +47,11 @@ GGUF_ARCH_TO_REGISTRY: dict[str, str] = {
 GGUF_MMPROJ_TO_REGISTRY: dict[tuple[str, str], str] = {
     ("gemma4", "gemma4uv"): "Gemma4UnifiedGGUFForCausalLM",
 }
+# (GGUF architecture, tokenizer.ggml.pre) -> registry key, for GGUFs whose model is told apart only by its tokenizer:
+# llama.cpp writes qwen4exp for both Qwen4 and Qwen3.8-Flash-Next, and pre qwen4 for Qwen4's tokenizer (qwen35 for Qwen3.8)
+GGUF_TOKENIZER_TO_REGISTRY: dict[tuple[str, str], str] = {
+    ("qwen4exp", "qwen4"): "Qwen4MoeGGUFForCausalLM",
+}
 
 
 @dataclass
@@ -123,6 +128,7 @@ def build_gguf_shim(model_path: str) -> GgufConfigShim:
     names = gguf_tensor_names(model_path)
     warn_inline_vision(model_path, names)
     metadata = load_gguf_metadata(model_path)
+    registry_key = GGUF_TOKENIZER_TO_REGISTRY.get((arch, metadata.get("tokenizer.ggml.pre")), registry_key)
     if names:
         # No separate output projection -> embeddings are tied.
         tie_word_embeddings = "output.weight" not in names
@@ -183,6 +189,6 @@ def routed_expert_count(model_path: str, expert_count: Any, index: dict) -> int:
 
 
 __all__ = [
-    "GgufConfigShim", "GGUF_ARCH_TO_REGISTRY", "GGUF_MMPROJ_TO_REGISTRY", "build_gguf_shim",
+    "GgufConfigShim", "GGUF_ARCH_TO_REGISTRY", "GGUF_MMPROJ_TO_REGISTRY", "GGUF_TOKENIZER_TO_REGISTRY", "build_gguf_shim",
     "routed_expert_count", "uniform_swiglu_clamp",
 ]
