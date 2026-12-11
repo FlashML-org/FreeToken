@@ -47,10 +47,11 @@ def assert_matches(got, reference, out_dtype, kernel):
     assert (err <= tol).all(), (err - tol).max().item()
 
 
-# one case per path: split-K (N 128) or one K range (N 1056 / 2304 / 6552, the last past a whole column tile), one or several row blocks of 16 or 32, fp32 out, bias, past the row limit
+# one case per path: split-K (N 128) or one K range (N 1056 / 2304 / 6552, the last past a whole column tile), one or several row blocks of 16 or 32, fp32 out, bias, past the row limit; 640 x 2048 fills the gfx12 program limit
 @pytest.mark.parametrize("M,N,K,out_dtype,with_bias", [
     (1, 128, 2304, torch.bfloat16, False),
     (4, 128, 2304, torch.bfloat16, True),
+    (8, 640, 2048, torch.float32, False),
     (3, 6552, 2304, torch.bfloat16, True),
     (16, 2304, 3072, torch.float32, False),
     (17, 128, 2304, torch.float32, False),
@@ -66,9 +67,9 @@ def test_linear_matches_the_reference(M, N, K, out_dtype, with_bias):
     assert_matches(bf16_linear(x, w, bias, out_dtype=out_dtype), fp64_reference(x, w, bias), out_dtype, kernel)
 
 
-# Inkling 2 message gates: down [3, 64, 4608] (split-K over a batch), up [3, 4608, 64] with fp32 out
+# Inkling 2 message gates: down [3, 64, 4608] (split-K over a batch), up [3, 4608, 64] with fp32 out; K 2048 also runs split-K on gfx12
 @pytest.mark.parametrize("M", [4, 64, 129])
-@pytest.mark.parametrize("N,K,out_dtype", [(64, 4608, torch.bfloat16), (4608, 64, torch.float32)])
+@pytest.mark.parametrize("N,K,out_dtype", [(64, 4608, torch.bfloat16), (4608, 64, torch.float32), (64, 2048, torch.float32)])
 def test_batched_linear_matches_the_reference(M, N, K, out_dtype):
     x, w = make_operands(3, M, K, n=N, seed=M)
     kernel = split_k_block_m(x, w, None, M * N) > 0
@@ -78,7 +79,7 @@ def test_batched_linear_matches_the_reference(M, N, K, out_dtype):
 def test_split_k_is_deterministic_also_in_a_graph_on_another_stream():
     # several row blocks share the counters of one launch
     x, w = make_operands(48, 2304, n=128)
-    xb, wb = make_operands(3, 4, 4608, n=64, seed=1)
+    xb, wb = make_operands(3, 4, 2048, n=64, seed=1)
     want = bf16_linear(x, w, out_dtype=torch.float32)
     want_b = bf16_linear(xb, wb)
     for _ in range(3):
