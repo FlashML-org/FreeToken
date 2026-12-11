@@ -982,6 +982,8 @@ def test_dflash_tap_follows_the_model_the_gguf_vocabulary_names(tmp_path, monkey
     monkeypatch.setattr(ENV.DFLASH_TAP_VIA_ATTN_MIX, "value", env)
     kv = {**_g_metadata(nextn=False), "tokenizer.ggml.pre": pre}
     path = _g_write(tmp_path / "m.gguf", kv, _g_layout(_g_trunk(seed=17), merged=True, mix="bf16"))
+    # pre qwen4 also registers the file as Qwen4, which picks its renderer and parsers
+    assert cached_load_hf_config(path).architectures == ["Qwen4MoeGGUFForCausalLM" if pre == "qwen4" else "Qwen4ExpGGUFForCausalLM"]
     assert parse_gguf_config(cached_load_hf_config(path)).qwen4_args.dflash_tap_via_attn_mix is tap
 
 

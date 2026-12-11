@@ -40,11 +40,11 @@ class Qwen4SegmentTokenizer:
 
 
 def _encoder_effort(value: Any) -> str:
-    if isinstance(value, str) and value.lower() in _EFFORTS:
-        return _EFFORTS[value.lower()]
+    if isinstance(value, str) and value.strip().lower() in _EFFORTS:
+        return _EFFORTS[value.strip().lower()]
     if isinstance(value, (int, float)) and not isinstance(value, bool) and 0 <= value <= 0.99:
         # numbers take the nearest named level on the engine's effort scale, so 0.9 and "high" agree
-        return _EFFORTS[min(EFFORT_SCALE, key=lambda name: abs(EFFORT_SCALE[name] - value))]
+        return _EFFORTS[min(EFFORT_SCALE, key=lambda name: (abs(EFFORT_SCALE[name] - value), -EFFORT_SCALE[name]))]
     raise ChatRenderError(
         f"unsupported reasoning_effort {value!r} for Qwen4; expected one of {sorted(_EFFORTS)} or a number in [0, 0.99]"
     )
@@ -70,7 +70,7 @@ class Qwen4Renderer(ChatRenderer):
             raise ChatRenderError("Qwen4 renders with its checkpoint encoder and accepts no chat_template")
         if kwargs.get("continue_final_message"):
             raise ChatRenderError("Qwen4 rendering does not support continue_final_message")
-        if kwargs.get("add_generation_prompt", True) is not True:
+        if kwargs.get("add_generation_prompt") not in (None, True):
             raise ChatRenderError("Qwen4 rendering always adds the generation prompt")
         for key in ("enable_thinking", "preserve_thinking"):
             if kwargs.get(key) is not None and not isinstance(kwargs[key], bool):

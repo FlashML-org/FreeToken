@@ -322,7 +322,7 @@ def test_tokenize_manager_passes_chat_template_kwargs():
     manager = TokenizeManager(tokenizer)
     msg = TokenizeMsg(
         uid=1,
-        text=[{"role": "user", "content": "hello"}],
+        text=[{"role": "user", "content": [{"type": "text", "text": "hel"}, {"type": "text", "text": "lo"}]}],
         sampling_params=SamplingParams(),
         chat_template_kwargs={"enable_thinking": True},
     )
@@ -334,6 +334,8 @@ def test_tokenize_manager_passes_chat_template_kwargs():
         "add_generation_prompt": True,
         "enable_thinking": True,
     }
+    # text parts stay apart for the Qwen4 encoder; a Jinja template still gets one string
+    assert tokenizer.chat_template_messages == [{"role": "user", "content": "hello"}]
     assert input_ids.tolist() == [1, 2, 3]
 
 

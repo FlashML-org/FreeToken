@@ -51,9 +51,9 @@ class _Config:
         return self._data
 
 
-def _inferred(architecture: str, path: str = ANON_PATH) -> tuple[str, str | None]:
+def _inferred(architecture: str, path: str = ANON_PATH, model_type: str | None = None) -> tuple[str, str | None]:
     """(tool_call_parser, reasoning_parser) that `auto` picks for this architecture."""
-    config = _Config({"architectures": [architecture], "torch_dtype": "bfloat16"})
+    config = _Config({"architectures": [architecture], "torch_dtype": "bfloat16", **({"model_type": model_type} if model_type else {})})
     with patch("freetoken.utils.cached_load_hf_config", lambda _path: config):
         args, _run_shell = parse_args(["--model", path])
     return args.tool_call_parser, args.reasoning_parser
@@ -91,6 +91,9 @@ def test_qwen3_5_is_not_shadowed_by_the_generic_qwen_branch():
 
 def test_qwen4_takes_the_qwen4_parsers():
     assert _inferred("Qwen4MoeForConditionalGeneration") == ("qwen4", "qwen4")
+    # a Qwen4 GGUF shares the qwen4exp model_type with Qwen3.8-Flash-Next, which keeps the Qwen3 layout
+    assert _inferred("Qwen4MoeGGUFForCausalLM", model_type="qwen4exp") == ("qwen4", "qwen4")
+    assert _inferred("Qwen4ExpGGUFForCausalLM", model_type="qwen4exp") == ("qwen3_coder", "qwen3")
 
 
 def test_deepseek_v41_is_not_shadowed_by_the_v4_branch():

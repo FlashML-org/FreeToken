@@ -227,7 +227,10 @@ def convert_responses_to_genspec(
         for item in req.input:
             for m in _convert_input_item(item):
                 if m.get("role") == "system":
-                    system_texts.append(_text_of(m.get("content")))
+                    content = m.get("content")
+                    if isinstance(content, list) and any(p.get("type") == "image" for p in content):
+                        raise ValueError("input_image is not supported in system or developer messages")
+                    system_texts.append(_text_of(content))
                 else:
                     other.append(m)
         other = _merge_assistant_run(other)
@@ -367,14 +370,15 @@ def _input_content(content: Any) -> str | list[dict[str, Any]]:
                 raise ValueError("input_image without image_url is not supported")
             parts.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
             continue
-        if text := _input_text([part]):
-            parts.append({"type": "text", "text": text})
+        parts.append({"type": "text", "text": _input_text([part])})
     return _text_content(parts) if all(p["type"] == "text" for p in parts) else parts
 
 
 def _text_content(parts: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
-    """One text part reads as a plain string; several stay apart."""
-    return parts if len(parts) > 1 else (parts[0]["text"] if parts else "")
+    """One text part, or only empty ones, reads as a plain string; several stay apart."""
+    if len(parts) > 1 and any(p["text"] for p in parts):
+        return parts
+    return "".join(p["text"] for p in parts)
 
 
 def _text_of(content: Any) -> str:
