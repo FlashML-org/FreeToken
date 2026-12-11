@@ -57,7 +57,6 @@ def gfx12_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> b
     return m <= GFX12_MAX_M and programs <= GFX12_MAX_PROGRAMS and cfg.k_per_split <= GFX12_MAX_K_PER_PROGRAM
 
 
-@functools.cache
 def is_gfx12() -> bool:
     return (get_rocm_gfx_arch() or "").startswith("gfx12")
 
