@@ -25,6 +25,7 @@ from freetoken.kernel.triton.nvfp4_fused_moe import (
     _prefill_nvfp4_moe_kernel,
 )
 from freetoken.utils import init_logger
+from freetoken.utils.arch import get_rocm_gfx_arch
 
 logger = init_logger(__name__)
 
@@ -35,16 +36,19 @@ _DECODE_BLOCK_N = 64
 _DECODE_BLOCK_KB = 128
 _DECODE_WARPS = 4
 
-# Marlin-style decode: every K-loop load must keep the word tile's register layout, so BLOCK_N * BLOCK_KW <= 128 * num_warps and BLOCK_KW <= 32 at 4 warps.
+# Marlin-style decode tiles (BLOCK_N, BLOCK_KW, UNROLL, num_warps), for short K and for K >= _DECODE_MARLIN_DEEPK_THRESHOLD.
+# Every K-loop load must keep the word tile's register layout, so BLOCK_N * BLOCK_KW <= 128 * num_warps and BLOCK_KW <= 32 at 4 warps.
 # Long K (gate_up) uses the narrow N tile for more programs at M=1; short K (down) uses the wide one.
-_DECODE_MARLIN_BLOCK_N = 16
-_DECODE_MARLIN_BLOCK_KW = 16
-_DECODE_MARLIN_UNROLL = 2
-_DECODE_MARLIN_WARPS = 4
-_DECODE_MARLIN_DEEPK_BLOCK_N = 8
-_DECODE_MARLIN_DEEPK_BLOCK_KW = 32
-_DECODE_MARLIN_DEEPK_UNROLL = 2
+_DECODE_MARLIN_TILES = ((16, 16, 2, 4), (8, 32, 2, 4))
+# gfx12, tuned on gfx1201 with Qwen4 down (N x K = 2048 x 512) and gate_up (1024 x 2048): one warp drops the LDS exchange and barriers of every short-K loop trip
+_DECODE_MARLIN_TILES_GFX12 = ((8, 16, 4, 1), (8, 64, 2, 8))
 _DECODE_MARLIN_DEEPK_THRESHOLD = 2048
+
+
+def _decode_marlin_tiles() -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]:
+    if (get_rocm_gfx_arch() or "").startswith("gfx12"):
+        return _DECODE_MARLIN_TILES_GFX12
+    return _DECODE_MARLIN_TILES
 
 
 def _tl_dtype(dt: torch.dtype):
@@ -113,10 +117,7 @@ def decode_gemm_marlin(
     packed_i32 = packed.view(torch.int32)  # [S, N, K // 8]
     scale = e4m3_kernel_view(scale)
     total_routes = M * top_k
-    deep_k = K >= _DECODE_MARLIN_DEEPK_THRESHOLD
-    block_n = _DECODE_MARLIN_DEEPK_BLOCK_N if deep_k else _DECODE_MARLIN_BLOCK_N
-    block_kw = _DECODE_MARLIN_DEEPK_BLOCK_KW if deep_k else _DECODE_MARLIN_BLOCK_KW
-    unroll = _DECODE_MARLIN_DEEPK_UNROLL if deep_k else _DECODE_MARLIN_UNROLL
+    block_n, block_kw, unroll, warps = _decode_marlin_tiles()[K >= _DECODE_MARLIN_DEEPK_THRESHOLD]
     # int64 activation loads need contiguous 16-bit rows that start 16-byte aligned
     a_wide = (
         a.dtype in (torch.bfloat16, torch.float16)
@@ -141,7 +142,7 @@ def decode_gemm_marlin(
         A_WIDE=a_wide,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
         compute_type=_tl_dtype(c.dtype),
-        num_warps=_DECODE_MARLIN_WARPS,
+        num_warps=warps,
     )
 
 
