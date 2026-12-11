@@ -42,11 +42,8 @@ class Qwen4ExpMoE(Qwen3_5MoE):
         def routed():
             # in parallel the experts get their own copy: they may write into their input while the shared branch reads x
             y = x.clone() if if_runs_in_parallel(self._aux_stream) else x
-            router_logits = self.gate.forward(y)
-            if self._tp.size == 1:
-                return self.experts.forward(hidden_states=y, router_logits=router_logits)
             weights, ids = fused_topk(
-                hidden_states=y, gating_output=router_logits,
+                hidden_states=y, gating_output=self.gate.forward(y),
                 topk=self.experts.top_k, renormalize=self.experts.renormalize,
             )
             return self.experts.routed_forward(y, weights, ids, reduce=False)
