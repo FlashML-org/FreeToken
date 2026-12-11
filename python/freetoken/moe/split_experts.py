@@ -138,7 +138,13 @@ class SplitExperts:
         logger.info_rank0(f"expert banks: {'parallel' if parallel else 'serial'} read, each rank its share of the MoE layers")
 
         def read(layers):
-            return iter_expert_pieces(config.model_path, config.model_config, method.kind, layers=layers, parallel=parallel)
+            try:
+                return iter_expert_pieces(config.model_path, config.model_config, method.kind, layers=layers, parallel=parallel)
+            except NotImplementedError as exc:
+                if not parallel:
+                    raise
+                logger.warning_rank0(f"parallel reader unavailable ({exc}); falling back to serial read")
+                return iter_expert_pieces(config.model_path, config.model_config, method.kind, layers=layers, parallel=False)
 
         return load_placed_expert_banks(
             self.placement, self.rank, method, None if config.use_dummy_weight else read,

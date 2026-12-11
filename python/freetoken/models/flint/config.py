@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 from dataclasses import replace
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from freetoken.models.blocks import validate_gqa_parallel
 from freetoken.models.config import (
     FullAttentionGroupConfig,
     ModelConfig,
@@ -10,6 +11,9 @@ from freetoken.models.config import (
     SWAAttentionGroupConfig,
     detect_expert_quant,
 )
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 def parse_config(hf: Any) -> ModelConfig:
@@ -64,3 +68,12 @@ def parse_config(hf: Any) -> ModelConfig:
             ),
         ),
     )
+
+
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate Flint's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    if tp.size == 1:
+        return
+    shared = model_config.shared_expert_intermediate_size
+    extra = {f"the {shared}-wide shared expert": shared % tp.size == 0} if shared > 0 else None
+    validate_gqa_parallel(tp, model_config, model_path, extra_splits=extra)

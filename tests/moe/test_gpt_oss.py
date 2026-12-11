@@ -52,12 +52,10 @@ def _tiny_config():
 @pytest.fixture
 def tp1(monkeypatch):
     import freetoken.layers.moe as moe_mod
-    import freetoken.models.gpt_oss.weight as gpt_weight
     from freetoken.distributed import DistributedInfo
 
     tp_info = DistributedInfo(rank=0, size=1)
     monkeypatch.setattr(moe_mod, "get_tp_info", lambda: tp_info)
-    monkeypatch.setattr(gpt_weight, "get_tp_info", lambda: tp_info)
     return tp_info
 
 

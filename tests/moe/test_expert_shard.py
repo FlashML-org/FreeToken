@@ -140,26 +140,6 @@ def test_piece_shards_sum_to_the_full_expert(interleaved):
     torch.testing.assert_close(total, mlp(pieces, i), rtol=1e-4, atol=1e-3)
 
 
-def test_gptoss_piece_rules_agree_with_its_tp_reader():
-    """gpt-oss's own TP reader (``_source_slices``) and the generic interleaved piece rules pick the same bytes."""
-    from freetoken.distributed import DistributedInfo
-    from freetoken.models.gpt_oss.weight import _source_slices
-
-    i, tp = 512, 2
-    pieces = _gptoss(torch.Generator().manual_seed(2), i)
-    slicing = FORMATS["gptoss"][0](i).expert_slicing()
-    sources = {"gate_up": "gate_up_proj_blocks", "gate_up_scale": "gate_up_proj_scales", "gate_up_bias": "gate_up_proj_bias",
-               "down": "down_proj_blocks", "down_scale": "down_proj_scales", "down_bias": "down_proj_bias"}
-    for rank, view in enumerate(Interval.split(i, tp, align=slicing.alignment)):
-        slices = _source_slices(SimpleNamespace(moe_intermediate_size=i), DistributedInfo(rank=rank, size=tp))
-        ours = slicing.slice_pieces(pieces, view)
-        for role, source in sources.items():
-            theirs = pieces[role][slices[source][1]]
-            if role == "down_bias" and rank:
-                theirs = torch.zeros_like(theirs)  # what its piece reader substitutes off rank 0
-            assert torch.equal(ours[role], theirs), (rank, role)
-
-
 @pytest.mark.parametrize("make_method, alignment", [
     (FORMATS["ds_mxfp4"][0], 256),  # the decode kernel's K tile (and the 128 W4A8 activation block)
     (FORMATS["nvfp4"][0], 16),
@@ -662,3 +642,32 @@ def test_expert_tp_layer_over_two_gpus_matches_one_gpu(is_prefill, tmp_path):
             h = gate_up[e] @ x[t].float()
             ref[t] += w[t, k] * (down[e] @ (F.silu(h[:512]) * h[512:]))
     torch.testing.assert_close(y0, ref, rtol=2e-2, atol=2e-2 * float(ref.abs().max()))
+
+
+def test_split_experts_load_banks_falls_back_to_serial_reader(monkeypatch):
+    from freetoken.moe import expert_banks, expert_pieces, shared_banks
+    from freetoken.moe.split_experts import SplitExperts
+
+    calls = []
+
+    def fake_iter(model_path, model_config, kind, *, layers=None, parallel=False):
+        calls.append((tuple(layers), parallel))
+        if parallel:
+            raise NotImplementedError("no iter_weights_parallel")
+        return iter([("ok", layers)])
+
+    monkeypatch.setattr(expert_banks, "_PARALLEL_READER_SUPPORTED", True)
+    monkeypatch.setattr(expert_banks, "_host_ram_fits_parallel", lambda *a, **kw: True)
+    monkeypatch.setattr(expert_pieces, "iter_expert_pieces", fake_iter)
+    monkeypatch.setattr(shared_banks, "load_placed_expert_banks", lambda placement, rank, method, read, **kw: list(read((0,))))
+
+    cfg = SimpleNamespace(
+        expert_load="auto",
+        use_dummy_weight=False,
+        model_path="/tmp/unused",
+        tp_info=SimpleNamespace(size=2),
+        model_config=SimpleNamespace(num_experts=4, num_moe_layers=1),
+    )
+    out = SplitExperts(SimpleNamespace(), rank=0).load_banks(cfg, SimpleNamespace(kind="none"), torch.device("cpu"))
+    assert out == [("ok", (0,))]
+    assert calls == [((0,), True), ((0,), False)]

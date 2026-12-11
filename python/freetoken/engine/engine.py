@@ -563,6 +563,8 @@ class Engine:
         self._baseline_free = free_min  # rebuild baseline: cross-rank MIN, deterministic across ranks
         logger.info_rank0(f"Free memory before loading model: {mem_GB(init_free_memory)}")
 
+        # before the placement's meta-device build, whose attention layers make their rotary tables
+        set_rope_device(self.device)
         # the routed experts split across the TP ranks, their input all-reduced by attention
         self.split_experts = (
             self._place_experts(config)
@@ -571,7 +573,6 @@ class Engine:
         )
 
         # ======================= Model initialization ========================
-        set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
         self._load_weights(config)

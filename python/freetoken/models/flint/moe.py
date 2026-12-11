@@ -4,6 +4,7 @@ from dataclasses import replace
 
 import torch
 
+from freetoken.distributed import get_parallel
 from freetoken.kernel.triton.moe_router import fused_topk_sigmoid
 from freetoken.layers import BaseOP, LinearReplicated, make_moe_layer
 from freetoken.models.blocks import GatedMLP
@@ -33,5 +34,6 @@ class FlintMoE(BaseOP):
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         weights, ids = self._route(x)
         # Some routed kernels overwrite their input; the shared branch needs it first.
-        shared = self.shared_expert.forward(x)
-        return self.experts.routed_forward(x, weights, ids) + shared
+        shared = self.shared_expert.forward(x, reduce=False)
+        routed = self.experts.routed_forward(x, weights, ids, reduce=False)
+        return get_parallel().tp.all_reduce(routed + shared)
