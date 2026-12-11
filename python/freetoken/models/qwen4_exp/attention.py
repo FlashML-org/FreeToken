@@ -153,6 +153,7 @@ class Qwen4ExpAttention(BaseOP):
         self.head_dim = config.head_dim
         self.qo_attn_dim = self.num_q * self.head_dim
         self.kv_attn_dim = self.num_kv * self.head_dim
+        self._qkv_split = [self.qo_attn_dim * 2, self.kv_attn_dim, self.kv_attn_dim]
         full_q = config.num_qo_heads * self.head_dim
         full_kv = config.num_kv_heads * self.head_dim
         self.qkv_proj = LinearColParallelMerged(
