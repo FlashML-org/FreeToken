@@ -57,7 +57,6 @@ def build_linear_mixer(config: ModelConfig, layer_id: int, prefix: str) -> BaseO
         quant_config=config.quant,
         prefix=prefix,
         out_heads_tiled=config.qwen4_args.gdn_out_heads_tiled,
-        group=get_parallel().tp,
     )
 
 
