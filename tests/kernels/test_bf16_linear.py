@@ -50,6 +50,7 @@ def assert_matches(got, reference, out_dtype, kernel):
 # one case per path: split-K (N 128) or one K range (N 1056 / 2304 / 6552, the last past a whole column tile), one or several row blocks of 16 or 32, fp32 out, bias, past the row limit
 @pytest.mark.parametrize("M,N,K,out_dtype,with_bias", [
     (1, 128, 2304, torch.bfloat16, False),
+    (4, 128, 2304, torch.bfloat16, True),
     (3, 6552, 2304, torch.bfloat16, True),
     (16, 2304, 3072, torch.float32, False),
     (17, 128, 2304, torch.float32, False),
