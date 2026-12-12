@@ -54,7 +54,7 @@ class _StreamRule(NamedTuple):
 
 
 # one streaming kernel rule per M = 1, 2, ...: BLOCK_K = min(K, max_block_k), BLOCK_N = elems // BLOCK_K rows per program
-# with 5+ rows, outputs of N >= _STREAM_WIDE_N take 16 rows per program: they share each x chunk, so x is read 16x less
+# with 5+ rows, outputs of N >= _STREAM_WIDE_N (vocab projections) run faster on 16 rows x 256 of K per program with 8 warps
 _STREAM_WIDE_N = 1 << 16
 _T1024 = _StreamTile(1024, 1024, 2)
 _T512 = _StreamTile(512, 512, 2)
