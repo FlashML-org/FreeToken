@@ -47,7 +47,7 @@ def assert_matches(got, reference, out_dtype, kernel):
     assert (err <= tol).all(), (err - tol).max().item()
 
 
-# one case per path: split-K (N 128) or one K range (N 1056 / 2304 / 6552, the last past a whole column tile), one or several row blocks of 16 or 32, fp32 out, bias, past the row limit; 640 x 2048 fills the gfx12 program limit
+# one case per path: split-K (N 128) or one K range (N 1056 / 2304 / 6552, the last past a whole column tile), one or several row blocks of 16 or 32, fp32 out, bias, past the row limit; 640 x 2048 fills the gfx11 / gfx12 program limit
 @pytest.mark.parametrize("M,N,K,out_dtype,with_bias", [
     (1, 128, 2304, torch.bfloat16, False),
     (4, 128, 2304, torch.bfloat16, True),
@@ -67,7 +67,7 @@ def test_linear_matches_the_reference(M, N, K, out_dtype, with_bias):
     assert_matches(bf16_linear(x, w, bias, out_dtype=out_dtype), fp64_reference(x, w, bias), out_dtype, kernel)
 
 
-# Inkling 2 message gates: down [3, 64, 4608] (split-K over a batch), up [3, 4608, 64] with fp32 out; K 2048 also runs split-K on gfx12
+# Inkling 2 message gates: down [3, 64, 4608] (split-K over a batch), up [3, 4608, 64] with fp32 out; K 2048 also runs split-K on gfx11 / gfx12
 @pytest.mark.parametrize("M", [4, 64, 129])
 @pytest.mark.parametrize("N,K,out_dtype", [(64, 4608, torch.bfloat16), (4608, 64, torch.float32), (64, 2048, torch.float32)])
 def test_batched_linear_matches_the_reference(M, N, K, out_dtype):
