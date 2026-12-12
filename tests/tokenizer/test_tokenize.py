@@ -448,6 +448,41 @@ def test_dsv41_encoder_gets_image_sources_before_and_after_fetch(tmp_path, mode)
     assert messages == stripped
 
 
+@pytest.mark.parametrize("policy", ["fold", "preserve"])
+def test_dsv41_images_follow_tool_results_joined_by_a_moved_system_message(tmp_path, policy):
+    from freetoken.mm.media import collect_image_refs
+    from freetoken.server.generation import _prepare_request
+
+    def image(name):
+        return {"type": "image", "freetoken_ref": {"kind": "url", "data": f"https://example.com/{name}.png"}}
+
+    def result(call_id, text):
+        return {"role": "tool", "tool_call_id": call_id, "content": [{"type": "text", "text": text}, image(text)]}
+
+    calls = [{"id": i, "type": "function", "function": {"name": "read", "arguments": "{}"}} for i in ("a", "b")]
+    messages = [
+        {"role": "system", "content": "stable"},
+        {"role": "user", "content": "look"},
+        {"role": "assistant", "content": "", "tool_calls": calls},
+        result("b", "second"),
+        {"role": "system", "content": "note"},
+        result("a", "first"),
+    ]
+    state = SimpleNamespace(renderer_class=Dsv41Renderer)
+    messages, kwargs = _prepare_request(messages, {}, state)
+    images = [f"{r['data'][20:-4]} bytes".encode() for r in collect_image_refs(messages)]
+    tokenizer = FakeDsv4Tokenizer(tmp_path)
+    manager = TokenizeManager(tokenizer, tokenizer_mode="dsv41")
+    seen = []
+    manager.mm_processor = SimpleNamespace(apply=lambda ids, imgs: seen.append(imgs) or SimpleNamespace(
+        input_ids=ids, mm_items=[], mrope_positions=None, mrope_delta=None))
+    manager.tokenize([TokenizeMsg(uid=1, text=messages, sampling_params=SamplingParams(), chat_template_kwargs=kwargs,
+                                  images=images, inline_system_policy=policy)])
+    # the encoders render tool results in call order
+    assert tokenizer.prompt.index("first") < tokenizer.prompt.index("second")
+    assert seen == [[b"first bytes", b"second bytes"]]
+
+
 @pytest.mark.parametrize("arch, model_type, renderer", [
     ("DeepseekV4ForCausalLM", "dsv4", Dsv4Renderer),
     ("DeepseekV41ForCausalLM", "dsv41", Dsv41Renderer),
