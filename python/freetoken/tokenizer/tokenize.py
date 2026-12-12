@@ -3,7 +3,7 @@ from __future__ import annotations
 import json
 import threading
 from copy import deepcopy
-from typing import TYPE_CHECKING, Any, List
+from typing import TYPE_CHECKING, Any, Callable, List
 
 import torch
 from freetoken.message import TokenizeMsg, UserMsg
@@ -49,16 +49,17 @@ class TokenizeManager:
         results: List[UserMsg] = []
         # TODO: batch tokenization
         for msg in msgs:
+            images = msg.images
             if isinstance(msg.text, list):
-                messages, kwargs = self._chat_inputs(msg)
-                ids = self.renderer.render_ids(messages, msg.tools, kwargs, images=msg.images)
+                messages, kwargs, images = self._chat_inputs(msg)
+                ids = self.renderer.render_ids(messages, msg.tools, kwargs, images=images)
             else:
                 ids = self.tokenizer.encode(msg.text)
             input_ids = torch.tensor(ids, dtype=torch.int32)
-            if msg.images:
+            if images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
-                mm = self.mm_processor.apply(input_ids, msg.images)
+                mm = self.mm_processor.apply(input_ids, images)
                 results.append(
                     UserMsg(
                         uid=msg.uid,
@@ -83,10 +84,11 @@ class TokenizeManager:
         resolve it identically."""
         if not isinstance(msg.text, list):
             return msg.text
-        messages, kwargs = self._chat_inputs(msg)
-        return self.renderer.render_text(messages, msg.tools, kwargs, images=msg.images)
+        messages, kwargs, images = self._chat_inputs(msg)
+        return self.renderer.render_text(messages, msg.tools, kwargs, images=images)
 
-    def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any]]:
+    def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any], list[bytes] | None]:
+        images = msg.images
         if self.renderer.resolves_effort:
             messages, kwargs = self.renderer.prepare_request(msg.text, msg.chat_template_kwargs)
         else:
@@ -102,7 +104,11 @@ class TokenizeManager:
                 if mode == "auto":
                     mode = self.inline_system_mode(msg.tools, kwargs)
                 messages = normalize_inline_system(messages, mode)
-        return messages, kwargs
+                # A system message moved past tool results can join runs that prepare_request orders by call, so order them again
+                messages, images = reorder_with_images(
+                    messages, images, lambda m: self.renderer.prepare_request(m, msg.chat_template_kwargs)[0]
+                )
+        return messages, kwargs, images
 
     def inline_system_mode(self, tools: list[dict] | None, kwargs: dict[str, Any]) -> str:
         key = json.dumps([tools, kwargs], sort_keys=True)
@@ -179,3 +185,31 @@ class TokenizeManager:
             sanitized["reasoning_effort"] = mapped
         return sanitized
 
+
+def reorder_with_images(
+    messages: list[dict[str, Any]],
+    images: list[bytes] | None,
+    reorder: Callable[[list[dict[str, Any]]], list[dict[str, Any]]],
+) -> tuple[list[dict[str, Any]], list[bytes] | None]:
+    """``reorder(messages)``, with ``images`` permuted to stay with the image parts they fill."""
+    parts = image_parts(messages)
+    if not images or len(parts) != len(images):
+        return reorder(messages), images
+    tag = "freetoken_image_index"
+    for k, part in enumerate(parts):
+        part[tag] = k
+    try:
+        messages = reorder(messages)
+        order = [part.pop(tag) for part in image_parts(messages)]
+    finally:
+        for part in parts:
+            part.pop(tag, None)
+    return messages, [images[k] for k in order]
+
+
+def image_parts(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    return [
+        part
+        for message in messages if isinstance(message.get("content"), list)
+        for part in message["content"] if isinstance(part, dict) and part.get("type") == "image"
+    ]

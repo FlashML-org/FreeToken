@@ -50,6 +50,12 @@ class _Config:
     def to_dict(self) -> dict:
         return self._data
 
+    def __getattr__(self, name: str):
+        try:
+            return self._data[name]
+        except KeyError:
+            raise AttributeError(name) from None
+
 
 def _inferred(architecture: str, path: str = ANON_PATH, model_type: str | None = None) -> tuple[str, str | None]:
     """(tool_call_parser, reasoning_parser) that `auto` picks for this architecture."""
@@ -110,6 +116,17 @@ def test_an_explicit_choice_beats_inference():
         pinned, _ = parse_args(["--model", ANON_PATH, "--reasoning-parser", "qwen3"])
     assert off.reasoning_parser is None
     assert pinned.reasoning_parser == "qwen3"
+
+
+def test_an_explicit_tokenizer_mode_must_fit_the_checkpoint():
+    # another family's encoder would render prompts the checkpoint and its parsers do not speak
+    config = _Config({"architectures": ["DeepseekV41ForCausalLM"], "torch_dtype": "bfloat16"})
+    with patch("freetoken.utils.cached_load_hf_config", lambda _path: config), \
+            patch("freetoken.tokenizer.renderers.cached_load_hf_config", lambda _path: config):
+        assert parse_args(["--model", ANON_PATH, "--tokenizer-mode", "dsv41"])[0].tokenizer_mode == "dsv41"
+        assert parse_args(["--model", ANON_PATH, "--tokenizer-mode", "hf"])[0].tokenizer_mode == "hf"
+        with pytest.raises(SystemExit):
+            parse_args(["--model", ANON_PATH, "--tokenizer-mode", "dsv4"])
 
 
 def test_flint_uses_optional_reasoning_and_xml_tool_calls():

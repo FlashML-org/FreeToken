@@ -263,8 +263,9 @@ def resolve_sampling(
 def render_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """Normalize OpenAI-shaped message dicts for the renderer: content parts to text and
     image parts, tool-call arguments decoded from JSON. Text parts stay separate, since
-    the Qwen4 encoder tokenizes each one on its own; the Jinja and DSV4 renderers join
-    them. Raises ValueError on an unsupported content part. Shared by all adapters."""
+    the Qwen4 encoder tokenizes each one on its own and the DeepSeek encoders join them
+    with a blank line; the Jinja renderer joins them. Raises ValueError on an unsupported
+    content part. Shared by all adapters."""
     return [_render_message(m) for m in messages]
 
 
@@ -468,7 +469,11 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     reasoning parser configured. ``force_reasoning`` matches the encode-side
     thinking mode so chat-mode content is never mislabeled as reasoning."""
     parser_name = getattr(state.config, "reasoning_parser", None)
-    if parser_name in ("qwen3", "qwen4"):
+    renderer_class = getattr(state, "renderer_class", None)
+    if renderer_class is not None and renderer_class.resolves_effort:
+        # prepare_request already settled enable_thinking, and the prompt was built from it
+        force_reasoning = (spec.chat_template_kwargs or {}).get("enable_thinking") is not False
+    elif parser_name in ("qwen3", "qwen4"):
         # The qwen3 / qwen4 chat template opens an implicit <think> (thinking on) unless
         # enable_thinking is explicitly false, so the model emits only the closing
         # </think>. Mirror that default here, else the chain-of-thought leaks into content.

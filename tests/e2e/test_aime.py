@@ -44,10 +44,10 @@ from pathlib import Path
 
 import pytest
 import torch
-from transformers import AutoTokenizer
 
 from freetoken.core import SamplingParams
 from freetoken.llm import LLM
+from freetoken.utils import load_tokenizer
 
 pytestmark = pytest.mark.needs_weights
 
@@ -160,14 +160,15 @@ def recommended_sampling(model_dir: Path) -> tuple[SamplingParams, int]:
     return sp, n_samples
 
 
-def format_chat(tokenizer, messages: list[dict]) -> str:
-    """The thinking-mode prompt: the checkpoint's chat template, or DeepSeek-V4's encoder module."""
-    from freetoken.tokenizer.renderers.dsv4 import Dsv4Renderer, load_dsv4_encoder
+def format_chat(tokenizer, model_path: Path, messages: list[dict]) -> str:
+    """The thinking-mode prompt as ft serve renders it: the checkpoint's chat encoder (Qwen4, DeepSeek-V4 / V4.1) or its chat template."""
+    from freetoken.tokenizer.renderers import JinjaRenderer, resolve_tokenizer_mode, select_renderer
 
-    encoder = load_dsv4_encoder(tokenizer)
-    if encoder is not None:
-        return Dsv4Renderer(tokenizer, encoder).render_text(messages, None, {"enable_thinking": True})
-    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+    renderer = select_renderer(tokenizer, resolve_tokenizer_mode(str(model_path)))
+    if isinstance(renderer, JinjaRenderer):
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+    messages, kwargs = renderer.prepare_request(messages, {"enable_thinking": True})
+    return renderer.render_text(messages, None, kwargs)
 
 
 def build_llm(model_path: Path) -> LLM:
@@ -258,7 +259,8 @@ def test_aime():
     except ValueError as e:
         pytest.fail(f"FREETOKEN_AIME_REQ={req_value!r}: {e}")
 
-    tokenizer = AutoTokenizer.from_pretrained(str(model_path), trust_remote_code=True)
+    # the server's loader: it reads GGUF tokenizers and Qwen4's tokenizer-compat/
+    tokenizer = load_tokenizer(str(model_path))
     # Build the engine once and reuse it across every selected problem.
     llm = build_llm(model_path)
     sampling, n_samples = recommended_sampling(model_path)
@@ -269,7 +271,7 @@ def test_aime():
     for idx in selected:
         row = rows[idx]
         prompt, expected = row["prompt"], str(row["answer"])
-        formatted_prompt = format_chat(tokenizer, [{"role": "user", "content": prompt}])
+        formatted_prompt = format_chat(tokenizer, model_path, [{"role": "user", "content": prompt}])
         # Decode at the model's recommended params and check pass@N: the expected answer must
         # appear in at least one of N samples (single greedy/sampled runs are brittle -- see
         # recommended_sampling docstring).
