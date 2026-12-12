@@ -32,6 +32,8 @@ MAX_SPLIT_TILES = 4096
 GFX12_MAX_M = 16
 GFX12_MAX_PROGRAMS = 640
 GFX12_MAX_K_PER_PROGRAM = 256
+# gfx1100 against hipBLASLt, cold weights, N 64..2048 and K 256..8192: the gfx12 config and limits win from 1024 of K, hipBLASLt below it
+GFX11_MIN_K = 1024
 INT32_LIMIT = 2**31
 
 
@@ -57,6 +59,14 @@ def gfx12_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> b
     return m <= GFX12_MAX_M and programs <= GFX12_MAX_PROGRAMS and cfg.k_per_split <= GFX12_MAX_K_PER_PROGRAM
 
 
+def gfx11_takes(m: int, k: int, cfg: SplitKConfig, programs: int, sms: int) -> bool:
+    return k >= GFX11_MIN_K and gfx12_takes(m, k, cfg, programs, sms)
+
+
+def is_gfx11() -> bool:
+    return (get_rocm_gfx_arch() or "").startswith("gfx11")
+
+
 def is_gfx12() -> bool:
     return (get_rocm_gfx_arch() or "").startswith("gfx12")
 
@@ -66,7 +76,9 @@ def arch_rule(device_index: int):
     """Whether ``bf16_linear`` runs a call on Triton on this GPU, as a function of its shape; None where only torch is timed."""
     # NOTE: the kernels are plain Triton, but each rule comes from timings against cuBLAS on its own architecture
     if is_rocm():
-        return gfx12_takes if is_gfx12() else None
+        if is_gfx12():
+            return gfx12_takes
+        return gfx11_takes if is_gfx11() else None
     major, minor = torch.cuda.get_device_capability(device_index)
     if major == 12:
         return sm12x_takes
@@ -188,9 +200,9 @@ def max_split_k(block_m: int) -> int:
 def split_k_config(nb: int, n: int, k: int, sms: int, max_split: int) -> SplitKConfig:
     """Split K into about one wave of programs when that gives at least 3
     splits, preferring 16-column tiles; otherwise one 32-column tile over all
-    of K. gfx12 always takes 16 columns and up to 16 splits of 64-wide K tiles."""
-    if is_gfx12():
-        # many small 2-warp programs keep gfx12 memory busier than one wave of large ones
+    of K. gfx11 and gfx12 always take 16 columns and up to 16 splits of 64-wide K tiles."""
+    if is_gfx11() or is_gfx12():
+        # many small 2-warp programs keep gfx11 and gfx12 memory busier than one wave of large ones
         k_tiles = triton.cdiv(k, 64)
         tiles_per_split = triton.cdiv(k_tiles, 16)
         return SplitKConfig(16, 64, triton.cdiv(k_tiles, tiles_per_split), tiles_per_split * 64, 2, 2)
