@@ -156,10 +156,18 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 tuple(group.rotary_config.mrope_section), group.rotary_config.mrope_layout
             ).to(self.device)
 
+        from freetoken.kernel.triton.e4m3_compat import FORCE_EMU
         from freetoken.kernel.triton.qsa import FUSED_KV_FORMATS
 
         self.kv_format = self.kvcache.kv_format.name
         assert self.kv_format in FUSED_KV_FORMATS, f"qsa_prepare cannot store {self.kv_format} K/V"
+        self._try_hip_decode = None
+        if torch.version.hip and self.device.type == "cuda" and self.kv_format == "fp8_per_token_head" and not FORCE_EMU:
+            props = torch.cuda.get_device_properties(self.device)
+            if getattr(props, "gcnArchName", "").partition(":")[0] == "gfx1100":
+                from freetoken.kernel.qsa_rocm import try_gfx1100_decode
+
+                self._try_hip_decode = try_gfx1100_decode
         self._block_topk_kernel = _resolve_block_topk()
         # decode staging (static buffers under CUDA graphs; eager decode snapshots per step)
         self._graph: dict[str, torch.Tensor] = {}
@@ -376,6 +384,10 @@ class QSASparseAttnBackend(BaseAttnBackend):
         from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
 
         md = batch.attn_metadata
+        if self._try_hip_decode is not None and md.is_decode and md.rows_per_req == 1 and q.shape[:1] == (4,):
+            out = self._try_hip_decode(q, indices, self.kvcache, layer_id, md, batch.positions)
+            if out is not None:
+                return out
         return qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),

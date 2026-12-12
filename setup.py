@@ -76,6 +76,7 @@ def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
 
 
 IS_ROCM = _is_rocm()
+HOST_SOURCE_DIRS = ("host", "jit", "jit/rocm") if IS_ROCM else ("host", "jit")
 
 if IS_ROCM:
     runtime_include_dirs, runtime_library_dirs, runtime_lib = _rocm_paths()
@@ -287,7 +288,7 @@ setup(
         Extension(
             name="freetoken.kernel._host",
             sources=[
-                *sorted(str(p.relative_to(ROOT)) for d in ("host", "jit") for p in (ROOT / "python/freetoken/kernel/csrc" / d).glob("*.cpp")),
+                *sorted(str(p.relative_to(ROOT)) for d in HOST_SOURCE_DIRS for p in (ROOT / "python/freetoken/kernel/csrc" / d).glob("*.cpp")),
             ],
             include_dirs=[KERNEL_INCLUDE, tvm_ffi.libinfo.find_include_path(), tvm_ffi.libinfo.find_dlpack_include_path(), *runtime_include_dirs],
             library_dirs=[str(Path(tvm_ffi.libinfo.find_libtvm_ffi()).parent), *runtime_library_dirs],
