@@ -23,6 +23,16 @@ logger = init_logger(__name__)
 MAMBA_SSM_CACHE_DTYPES = ("float32", "bfloat16", "float16")
 
 
+# a rest this short past a whole prefill chunk joins the last chunk (scheduler/prefill.py) instead of costing a forward
+# of its own; at most 1/128 of the chunk, so the longest forward and its working memory grow by under 0.8%
+PREFILL_TAIL_MAX = 63
+
+
+def prefill_tail(chunk: int) -> int:
+    """Tokens past a prefill chunk of ``chunk`` tokens (--max-prefill-length) that a prompt's last chunk takes with it."""
+    return max(0, min(PREFILL_TAIL_MAX, chunk // 128))
+
+
 @dataclass(frozen=True)
 class EngineConfig:
     model_path: str
