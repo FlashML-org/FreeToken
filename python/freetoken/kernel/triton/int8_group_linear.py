@@ -1,8 +1,9 @@
 """INT8 W8A16 dense linear with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``).
 
-``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Three paths by the number of rows M:
-the rows kernel (M <= 2, M <= 4 on gfx12, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
-Every path rounds ``w * scale`` to x's dtype before the product.
+``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Paths by the number of rows M:
+on gfx11 / gfx120 with bf16 ``x`` and M <= 8 the streaming kernel (dot2 on the raw int8 values, scale times each 8-element partial sum),
+else the rows kernel (M <= 2, M <= 4 on gfx12, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
+Every path but the streaming kernel rounds ``w * scale`` to x's dtype before the product.
 """
 
 from __future__ import annotations
@@ -38,6 +39,49 @@ class _RowsRule(NamedTuple):
 _ROWS_RULES = (_RowsRule(8192, 4096, 2, 8), _RowsRule(4096, 4096, 2, 8))
 # gfx1201, cold weights: the template pads M to 16, so the rows kernel takes up to 4 rows, and 2 to 4 rows run faster on bigger tiles with fewer warps
 _ROWS_RULES_GFX12 = (_RowsRule(8192, 4096, 2, 8),) + (_RowsRule(8192, 16384, 4, 4),) * 3
+
+
+class _StreamTile(NamedTuple):
+    elems: int
+    max_block_k: int
+    warps: int
+
+
+class _StreamRule(NamedTuple):
+    tile: _StreamTile
+    wide: _StreamTile
+    min_k: int
+
+
+# one streaming kernel rule per M = 1, 2, ...: BLOCK_K is the largest power of two dividing K, capped at max_block_k; BLOCK_N = max(1, elems // BLOCK_K) rows per program
+# with 5+ rows, outputs of N >= _STREAM_WIDE_N (vocab projections) run faster on 16 rows x 256 of K per program with 8 warps
+_STREAM_WIDE_N = 1 << 16
+_T1024 = _StreamTile(1024, 1024, 2)
+_T512 = _StreamTile(512, 512, 2)
+_WIDE = _StreamTile(4096, 256, 8)
+# gfx1201, cold weights: the template is faster for K 256 from 6 rows and K 512 from 7 rows
+_STREAM_RULES_GFX120 = (
+    _StreamRule(_T1024, _T1024, 256),
+    _StreamRule(_T1024, _T1024, 256),
+    _StreamRule(_T1024, _T1024, 256),
+    _StreamRule(_T1024, _T1024, 256),
+    _StreamRule(_T1024, _WIDE, 256),
+    _StreamRule(_T1024, _WIDE, 512),
+    _StreamRule(_T512, _WIDE, 1024),
+    _StreamRule(_T512, _WIDE, 1024),
+)
+# gfx1100, cold weights
+_STREAM_RULES_GFX11 = (
+    _StreamRule(_StreamTile(1024, 2048, 2), _StreamTile(1024, 2048, 2), 256),
+    _StreamRule(_StreamTile(1024, 2048, 4), _StreamTile(1024, 2048, 4), 256),
+    _StreamRule(_StreamTile(512, 1024, 2), _StreamTile(512, 1024, 2), 256),
+    _StreamRule(_StreamTile(512, 1024, 2), _StreamTile(512, 1024, 2), 256),
+    _StreamRule(_StreamTile(512, 1024, 2), _WIDE, 256),
+    _StreamRule(_StreamTile(512, 1024, 2), _WIDE, 256),
+    _StreamRule(_StreamTile(512, 1024, 2), _WIDE, 256),
+    _StreamRule(_StreamTile(512, 1024, 2), _WIDE, 256),
+)
+
 # from here cuBLAS on a dequantized copy beats the template, whose scaled weight tile goes through shared memory; the cap bounds that copy
 _DEQUANT_MIN_M = 4096
 _DEQUANT_MAX_NK = 1 << 26
@@ -51,6 +95,16 @@ def _pdl_supported() -> bool:
 @functools.cache
 def _rows_rules() -> tuple[_RowsRule, ...]:
     return _ROWS_RULES_GFX12 if (get_rocm_gfx_arch() or "").startswith("gfx12") else _ROWS_RULES
+
+
+@functools.cache
+def _stream_rules() -> tuple[_StreamRule, ...]:
+    arch = get_rocm_gfx_arch() or ""
+    if arch.startswith("gfx120"):
+        return _STREAM_RULES_GFX120
+    if arch.startswith("gfx11"):
+        return _STREAM_RULES_GFX11
+    return ()
 
 
 @functools.cache
@@ -126,6 +180,128 @@ def _gemv_rows(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, out_d
     _int8_gemv_rows_kernel[(_rows_grid(N, bn, rule.warps),)](
         a, weight, scale, out, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
         M=M, K=K, BLOCK_N=bn, launch_pdl=_pdl_supported(), num_warps=rule.warps,
+    )
+    return out
+
+
+@triton.jit
+def _dot2(w, x, acc):
+    return tl.inline_asm_elementwise("v_dot2_f32_bf16 $0, $1, $2, $3", "=v,v,v,v", [w, x, acc], dtype=tl.float32, is_pure=True, pack=1)
+
+
+@triton.jit
+def _split4(v, BLOCK_N: tl.constexpr, G: tl.constexpr):
+    a, b = tl.split(tl.reshape(v, (BLOCK_N, G, 2, 2)))
+    a0, a1 = tl.split(a)
+    b0, b1 = tl.split(b)
+    return a0, a1, b0, b1
+
+
+@triton.jit
+def _dot8(w, x, acc, scale):
+    w0, w1, w2, w3 = w
+    x0, x1, x2, x3 = x
+    p = _dot2(w0, x0, tl.zeros_like(scale))
+    p = _dot2(w1, x1, p)
+    p = _dot2(w2, x2, p)
+    p = _dot2(w3, x3, p)
+    return acc + p * scale
+
+
+@triton.jit
+def _int8_gemv_stream_kernel(
+    x_ptr, w_ptr, s_ptr, y_ptr, N, stride_xm, stride_wn, stride_sn, stride_ym,
+    M: tl.constexpr, K: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """BLOCK_N output rows per program over all of K, BLOCK_K at a time, for up to 8 rows of x: v_dot2_f32_bf16 on bf16 pairs of the raw int8 values, scale times each 8-element sum.
+
+    Weights load as int16 pairs and x as bf16x2 words in the same [BLOCK_N, BLOCK_K / 8, 4] shape, so both dot2 operands come out in one register layout with no shuffle through shared memory.
+    """
+    if tl.program_id(0) * BLOCK_N >= N:
+        return
+    G: tl.constexpr = BLOCK_K // 8
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < N
+    rows = offs_n.to(tl.int64)[:, None, None]
+    offs_j = tl.arange(0, G)
+    pairs = offs_j[None, :, None] * 4 + tl.arange(0, 4)[None, None, :]
+    # x takes the weight tile's [BLOCK_N, G, 4] shape on purpose; the caller keeps both strides even
+    x_pairs = pairs + rows * 0
+    wi = w_ptr.to(tl.pointer_type(tl.int16))
+    xi = x_ptr.to(tl.pointer_type(tl.uint32))
+    a0 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a1 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a2 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a3 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a4 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a5 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a6 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    a7 = tl.zeros((BLOCK_N, G), dtype=tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        w = tl.load(wi + rows * (stride_wn // 2) + k0 // 2 + pairs, mask=n_mask[:, None, None], other=0, cache_modifier=".cs").to(tl.int32)
+        lo = ((w << 24) >> 24).to(tl.float32).to(tl.uint32, bitcast=True)
+        hi = (w >> 8).to(tl.float32).to(tl.uint32, bitcast=True)
+        wp = _split4((lo >> 16) | (hi & 0xFFFF0000), BLOCK_N, G)
+        scale = tl.load(s_ptr + offs_n.to(tl.int64)[:, None] * stride_sn + k0 // 32 + offs_j[None, :] // 4, mask=n_mask[:, None], other=0.0).to(tl.float32)
+        a0 = _dot8(wp, _split4(tl.load(xi + k0 // 2 + x_pairs), BLOCK_N, G), a0, scale)
+        if M > 1:
+            a1 = _dot8(wp, _split4(tl.load(xi + stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a1, scale)
+        if M > 2:
+            a2 = _dot8(wp, _split4(tl.load(xi + 2 * stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a2, scale)
+        if M > 3:
+            a3 = _dot8(wp, _split4(tl.load(xi + 3 * stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a3, scale)
+        if M > 4:
+            a4 = _dot8(wp, _split4(tl.load(xi + 4 * stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a4, scale)
+        if M > 5:
+            a5 = _dot8(wp, _split4(tl.load(xi + 5 * stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a5, scale)
+        if M > 6:
+            a6 = _dot8(wp, _split4(tl.load(xi + 6 * stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a6, scale)
+        if M > 7:
+            a7 = _dot8(wp, _split4(tl.load(xi + 7 * stride_xm // 2 + k0 // 2 + x_pairs), BLOCK_N, G), a7, scale)
+    out_t = y_ptr.dtype.element_ty
+    tl.store(y_ptr + offs_n, tl.sum(a0, axis=1).to(out_t), mask=n_mask)
+    if M > 1:
+        tl.store(y_ptr + stride_ym + offs_n, tl.sum(a1, axis=1).to(out_t), mask=n_mask)
+    if M > 2:
+        tl.store(y_ptr + 2 * stride_ym + offs_n, tl.sum(a2, axis=1).to(out_t), mask=n_mask)
+    if M > 3:
+        tl.store(y_ptr + 3 * stride_ym + offs_n, tl.sum(a3, axis=1).to(out_t), mask=n_mask)
+    if M > 4:
+        tl.store(y_ptr + 4 * stride_ym + offs_n, tl.sum(a4, axis=1).to(out_t), mask=n_mask)
+    if M > 5:
+        tl.store(y_ptr + 5 * stride_ym + offs_n, tl.sum(a5, axis=1).to(out_t), mask=n_mask)
+    if M > 6:
+        tl.store(y_ptr + 6 * stride_ym + offs_n, tl.sum(a6, axis=1).to(out_t), mask=n_mask)
+    if M > 7:
+        tl.store(y_ptr + 7 * stride_ym + offs_n, tl.sum(a7, axis=1).to(out_t), mask=n_mask)
+
+
+def _stream_config(a: torch.Tensor, weight: torch.Tensor) -> tuple[int, int, int] | None:
+    """(BLOCK_N, BLOCK_K, num_warps) of the streaming kernel, or None when it does not take this call."""
+    M, K = a.shape
+    N = weight.shape[0]
+    rules = _stream_rules()
+    if not 1 <= M <= len(rules) or a.dtype != torch.bfloat16 or K < rules[M - 1].min_k:
+        return None
+    # weights load as int16 pairs and x as 4-byte words
+    if weight.stride(0) % 2 or weight.data_ptr() % 2 or a.stride(0) % 2 or a.data_ptr() % 4:
+        return None
+    rule = rules[M - 1]
+    tile = rule.wide if N >= _STREAM_WIDE_N else rule.tile
+    bk = min(tile.max_block_k, K & -K)
+    if bk < 256:
+        return None
+    return max(1, tile.elems // bk), bk, tile.warps
+
+
+def _gemv_stream(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, cfg: tuple[int, int, int]) -> torch.Tensor:
+    M, K = a.shape
+    N = weight.shape[0]
+    bn, bk, warps = cfg
+    out = torch.empty((M, N), dtype=a.dtype, device=a.device)
+    _int8_gemv_stream_kernel[(_rows_grid(N, bn, warps),)](
+        a, weight, scale, out, N, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
+        M=M, K=K, BLOCK_N=bn, BLOCK_K=bk, num_warps=warps,
     )
     return out
 
@@ -277,7 +453,10 @@ def int8_group_linear(
         b = bias.to(x.dtype) if bias is not None else None
         return torch.nn.functional.linear(x2, int8_group_dequant(weight, scale, x.dtype), b).reshape(*lead, N)
     rules = _rows_rules()
-    if M <= len(rules) and K <= rules[M - 1].max_k:
+    stream = _stream_config(x2, weight)
+    if stream is not None:
+        out = _gemv_stream(x2, weight, scale, stream)
+    elif M <= len(rules) and K <= rules[M - 1].max_k:
         out = _gemv_rows(x2, weight, scale, x.dtype, rules[M - 1])
     else:
         out = _gemm(x2, weight, scale, x.dtype, _gemm_config(M, N, K))
