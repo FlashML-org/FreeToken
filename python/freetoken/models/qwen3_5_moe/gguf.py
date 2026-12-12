@@ -1,6 +1,7 @@
 """Qwen3.5 / 3.6 / 3.8 dense and MoE from a llama.cpp ``qwen35`` / ``qwen35moe`` GGUF: config from the GGUF metadata, tensor names, and the converter's transforms undone.
 
 The llama.cpp converter (conversion/qwen.py) stores ``A_log`` as ``-exp(A_log)``, the squeezed conv kernels, and the GDN value heads in tiled order (k-head minor). Its zero-centred norms are stored as ``w + 1``; the loader subtracts the 1 in fp32 and the norms add it back in fp32 at runtime. Row reorders are undone on the packed bytes; ``ssm_out`` keeps its tiled columns and the GDN layer permutes its input instead.
+Dense files from a current converter store the GDN matrices that read the same input as one tensor (``_MERGED``); older files keep them split, and both load.
 """
 
 from __future__ import annotations
@@ -54,13 +55,23 @@ _TOP_LEAVES: dict[str, tuple[str, ...]] = {
 _LAYER_RE = re.compile(r"^model\.language_model\.layers\.(\d+)\.(.+)$")
 # the MTP draft's layer reads the block after the trunk: the same leaves under mtp.layers.0
 _MTP_LAYER_RE = re.compile(r"^mtp\.layers\.0\.(.+)$")
+# llama.cpp _SHARED_INPUT_MERGES: merged tensor -> its two parts, concatenated along output rows
+_MERGED: dict[str, tuple[str, str]] = {
+    "attn_qkv_gate": ("attn_qkv", "attn_gate"),
+    "ssm_beta_alpha": ("ssm_beta", "ssm_alpha"),
+}
+_MERGED_INTO = {part: merged for merged, parts in _MERGED.items() for part in parts}
 
 
 def _block_tensors(blk: str, leaf: str, tensors: dict[str, int]) -> tuple[str, ...]:
-    """The GGUF tensors (without ``.weight``) of one block's module leaf; stacked experts fuse gate|up when the file stores them fused."""
+    """The GGUF tensors (without ``.weight``) of one block's module leaf, naming the merged tensor when the file has it; stacked experts fuse gate|up when the file stores them fused."""
     if leaf in ("mlp.experts.0.gate_proj", "mlp.experts.0.up_proj") and f"{blk}.ffn_gate_up_exps.weight" in tensors:
         return (f"{blk}.ffn_gate_up_exps",)
-    return tuple(f"{blk}.{t}" for t in _LAYER_LEAVES.get(leaf, ()))
+    names = []
+    for part in _LAYER_LEAVES.get(leaf, ()):
+        merged = _MERGED_INTO.get(part)
+        names.append(f"{blk}.{merged}" if merged and f"{blk}.{merged}.weight" in tensors else f"{blk}.{part}")
+    return tuple(names)
 
 
 def _nextn_blk(tensors: dict[str, int]) -> str | None:
@@ -163,9 +174,25 @@ def _untile(t: torch.Tensor, num_k_heads: int, head_dim: int, dim: int = 0) -> t
     return t.index_select(dim, idx)
 
 
+def _pair(t, tensors, blk: str, first: str, rows: tuple[int, int]) -> tuple[GgufTensorInfo, torch.Tensor, GgufTensorInfo, torch.Tensor]:
+    """``first`` and the leaf merged after it: (info, rows) of each, sliced from the merged tensor when the file has one.
+
+    A ggml row is quantized on its own, so a row slice of the packed bytes is exact."""
+    merged = _MERGED_INTO[first]
+    if f"{blk}.{merged}.weight" not in tensors:
+        a, b = t(f"{blk}.{first}"), t(f"{blk}.{_MERGED[merged][1]}")
+        return a, matrix(a), b, matrix(b)
+    info = t(f"{blk}.{merged}")
+    packed = matrix(info)
+    if packed.shape[0] != sum(rows):
+        raise ValueError(f"{info.name}: {packed.shape[0]} rows, expected {rows[0]} + {rows[1]}")
+    return info, packed[: rows[0]], info, packed[rows[0] :]
+
+
 def _iter_block(
     t,
     norm,
+    tensors,
     blk: str,
     pre: str,
     config: ModelConfig,
@@ -179,13 +206,13 @@ def _iter_block(
         g = config.linear_attention_group()
         la = f"{pre}.linear_attn"
         nk, dk = g.num_key_heads, g.key_head_dim
-        qkv, gate = t(f"{blk}.attn_qkv"), t(f"{blk}.attn_gate")
-        qkv_rows = matrix(qkv)
         v_start = 2 * nk * dk
+        v_rows = g.num_value_heads * g.value_head_dim
+        qkv, qkv_rows, gate, z_rows = _pair(t, tensors, blk, "attn_qkv", (v_start + v_rows, v_rows))
         qkv_rows = torch.cat([qkv_rows[:v_start], _untile(qkv_rows[v_start:], nk, g.value_head_dim)])
-        z_rows = _untile(matrix(gate), nk, g.value_head_dim)
-        beta_info, alpha_info = t(f"{blk}.ssm_beta"), t(f"{blk}.ssm_alpha")
-        beta, alpha = (_untile(matrix(i), nk, 1) for i in (beta_info, alpha_info))
+        z_rows = _untile(z_rows, nk, g.value_head_dim)
+        beta_info, beta, alpha_info, alpha = _pair(t, tensors, blk, "ssm_beta", (g.num_value_heads, g.num_value_heads))
+        beta, alpha = _untile(beta, nk, 1), _untile(alpha, nk, 1)
         if is_quantized(qkv.ggml_type) or is_quantized(gate.ggml_type):
             yield from fused(f"{la}.in_proj_qkvz", [qkv, gate], [qkv_rows, z_rows], hidden)
             yield from fused(f"{la}.in_proj_ba", [beta_info, alpha_info], [beta, alpha], hidden)
@@ -251,7 +278,7 @@ def iter_gguf_weights(
     yield "model.norm.weight", norm("output_norm")
 
     for layer in range(config.num_layers):
-        yield from _iter_block(t, norm, f"blk.{layer}", f"model.layers.{layer}", config, layer)
+        yield from _iter_block(t, norm, index, f"blk.{layer}", f"model.layers.{layer}", config, layer)
 
     if vision:
         yield from iter_mmproj_weights(find_mmproj(model_path))
@@ -301,7 +328,7 @@ def iter_nextn_weights(model_path: str, config: ModelConfig) -> Iterator[tuple[s
     yield "pre_fc_norm_hidden.weight", norm(f"{blk}.nextn.hnorm")
     yield "norm.weight", norm(f"{blk}.nextn.shared_head_norm")
     # the draft's one layer is full attention, whatever the trunk mixes around it
-    yield from _iter_block(t, norm, blk, "layers.0", config, 0)
+    yield from _iter_block(t, norm, index, blk, "layers.0", config, 0)
 
 
 def nextn_expert_banks(model_path: str, device: torch.device) -> "ExpertBanks":
