@@ -21,7 +21,7 @@ from freetoken.layers.linear import (
     LinearReplicated,
     LinearRowParallel,
 )
-from freetoken.layers.lora import load_peft_lora
+from freetoken.layers.lora import load_peft_lora, validate_peft_lora_config
 from freetoken.models.register import ModelSpec
 from freetoken.utils import torch_dtype
 
@@ -315,6 +315,11 @@ def test_lora_validation_errors(tmp_path):
         ({"fan_in_fan_out": True}, NotImplementedError),
         ({"bias": "all"}, NotImplementedError),
         ({"modules_to_save": ["lm_head"]}, NotImplementedError),
+        ({"lora_bias": True}, NotImplementedError),
+        ({"target_parameters": ["model.layers.0.mlp.experts.down_proj"]}, NotImplementedError),
+        ({"alora_invocation_tokens": [1]}, NotImplementedError),
+        ({"use_qalora": True}, NotImplementedError),
+        ({"trainable_token_indices": [0]}, NotImplementedError),
     ]:
         _write_peft_adapter(
             tmp_path,
@@ -326,6 +331,29 @@ def test_lora_validation_errors(tmp_path):
         )
         with pytest.raises(exc):
             load_peft_lora(model, str(tmp_path), _dummy_spec(), dtype=torch.bfloat16, device=torch.device("cpu"))
+
+    with pytest.raises(NotImplementedError, match="target_parameters"):
+        validate_peft_lora_config(str(tmp_path))
+
+    _write_peft_adapter(
+        tmp_path,
+        {
+            "base_model.model.model.embed_tokens.lora_embedding_A.weight": torch.zeros(4, 16),
+            "base_model.model.model.embed_tokens.lora_embedding_B.weight": torch.zeros(16, 4),
+        },
+    )
+    with pytest.raises(NotImplementedError, match="Embedding LoRA"):
+        load_peft_lora(model, str(tmp_path), _dummy_spec(), dtype=torch.bfloat16, device=torch.device("cpu"))
+
+    _write_peft_adapter(
+        tmp_path,
+        {
+            "base_model.model.model.layers.0.mlp.experts.lora_A.weight": torch.zeros(4, 16),
+            "base_model.model.model.layers.0.mlp.experts.lora_B.weight": torch.zeros(16, 4),
+        },
+    )
+    with pytest.raises(NotImplementedError, match="Routed MoE expert LoRAs"):
+        load_peft_lora(model, str(tmp_path), _dummy_spec(), dtype=torch.bfloat16, device=torch.device("cpu"))
 
     with pytest.raises(ValueError, match="lora_path must not be empty"):
         EngineConfig(model_path="dummy", tp_info=DistributedInfo(0, 1), dtype=torch.bfloat16, lora_path="")

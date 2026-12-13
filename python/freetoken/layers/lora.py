@@ -107,10 +107,35 @@ def _validate_adapter_config(cfg: dict) -> None:
         raise NotImplementedError("fan_in_fan_out=True LoRA adapters are not supported")
     if cfg.get("bias", "none") != "none":
         raise NotImplementedError(f"LoRA bias={cfg.get('bias')!r} is not supported")
+    if cfg.get("lora_bias"):
+        raise NotImplementedError("LoRA bias (lora_bias=True) is not supported")
     if cfg.get("modules_to_save"):
         raise NotImplementedError(
             f"modules_to_save={cfg.get('modules_to_save')!r} is not supported"
         )
+    if target_params := cfg.get("target_parameters"):
+        sample = target_params[0] if isinstance(target_params, list) else target_params
+        raise NotImplementedError(
+            f"LoRA target_parameters (e.g. routed MoE expert weights {sample!r}) are not supported yet"
+        )
+    if cfg.get("alora_invocation_tokens") is not None:
+        raise NotImplementedError("aLoRA (alora_invocation_tokens) is not supported")
+    if cfg.get("use_qalora"):
+        raise NotImplementedError("QA-LoRA (use_qalora=True) is not supported")
+    if cfg.get("trainable_token_indices") is not None:
+        raise NotImplementedError("trainable_token_indices is not supported")
+
+
+def validate_peft_lora_config(lora_path: str) -> tuple[str, dict]:
+    """Resolve and validate a PEFT LoRA directory before loading base weights."""
+    lora_dir = _resolve_lora_dir(lora_path)
+    with open(os.path.join(lora_dir, "adapter_config.json"), encoding="utf-8") as fh:
+        cfg = json.load(fh)
+    _validate_adapter_config(cfg)
+    weights_file = os.path.join(lora_dir, "adapter_model.safetensors")
+    if not os.path.isfile(weights_file):
+        raise FileNotFoundError(f"Expected {weights_file} in {lora_dir}")
+    return lora_dir, cfg
 
 
 def _pattern_value(pattern: dict, mod_name: str, default: float | int):
@@ -261,14 +286,8 @@ def load_peft_lora(
     tp_size: int = 1,
 ) -> LoRALoadInfo:
     """Load a PEFT LoRA checkpoint onto matching linear ops on ``model``."""
-    lora_dir = _resolve_lora_dir(lora_path)
-    with open(os.path.join(lora_dir, "adapter_config.json"), encoding="utf-8") as fh:
-        cfg = json.load(fh)
-    _validate_adapter_config(cfg)
-
+    lora_dir, cfg = validate_peft_lora_config(lora_path)
     weights_file = os.path.join(lora_dir, "adapter_model.safetensors")
-    if not os.path.isfile(weights_file):
-        raise FileNotFoundError(f"Expected {weights_file} in {lora_dir}")
 
     raw_weights = safetensors.torch.load_file(weights_file, device="cpu")
     if not raw_weights:
@@ -279,6 +298,8 @@ def load_peft_lora(
         key = raw_key.removeprefix("base_model.model.")
         m = _LORA_KEY_RE.match(key)
         if m is None:
+            if ".lora_embedding_A." in key or ".lora_embedding_B." in key:
+                raise NotImplementedError(f"Embedding LoRA ({raw_key!r}) is not supported")
             raise ValueError(f"Unsupported LoRA weight key: {raw_key!r}")
         pairs.setdefault(m.group("mod"), {})[m.group("kind")] = tensor
 
@@ -335,6 +356,10 @@ def load_peft_lora(
         per_op.setdefault(id(spec.op), (spec.op, []))[1].append((sl, a_dev))
 
     if unmapped:
+        if any(m.endswith(".experts") or ".experts." in m for m in unmapped):
+            raise NotImplementedError(
+                f"Routed MoE expert LoRAs are not supported yet (unmapped: {unmapped[:4]})"
+            )
         raise ValueError(
             f"Unmapped LoRA modules ({len(unmapped)}) for {type(model).__name__}: {unmapped[:8]}"
         )
@@ -360,4 +385,4 @@ def load_peft_lora(
     )
 
 
-__all__ = ["LoRALoadInfo", "LoRAOp", "load_peft_lora"]
+__all__ = ["LoRALoadInfo", "LoRAOp", "load_peft_lora", "validate_peft_lora_config"]

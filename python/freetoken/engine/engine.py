@@ -574,6 +574,11 @@ class Engine:
         set_rope_device(self.device)
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
+        if config.lora_path is not None:
+            from freetoken.layers.lora import validate_peft_lora_config
+
+            with _weight_load_context():
+                validate_peft_lora_config(config.lora_path)
         self._load_weights(config)
         if config.lora_path is not None:
             from freetoken.layers.lora import load_peft_lora
