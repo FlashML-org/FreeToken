@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+import math
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from typing import TYPE_CHECKING, Any, List, Mapping
@@ -138,6 +139,8 @@ class EngineConfig:
     num_token_override: int | None = None
     # Runtime knobs of the multimodal path; the architecture side (vision_config, mrope) lives in ModelConfig.
     mm: MultimodalConfig = field(default_factory=MultimodalConfig)
+    lora_path: str | None = None
+    lora_scale: float = 1.0
 
     @property
     def kv_format(self) -> KVFormat:
@@ -148,6 +151,10 @@ class EngineConfig:
         return getattr(torch, self.mamba_ssm_cache_dtype)
 
     def __post_init__(self):
+        if self.lora_path == "":
+            raise ValueError("lora_path must not be empty; omit --lora-path to disable LoRA")
+        if math.isnan(self.lora_scale) or math.isinf(self.lora_scale):
+            raise ValueError(f"lora_scale must be finite, got {self.lora_scale}")
         object.__setattr__(self, "indexer_kv_dtype", float_dtype_name(self.indexer_kv_dtype))
         ssm_dtype = self.mamba_ssm_cache_dtype if self.mamba_ssm_cache_dtype is not None else str(ENV.MAMBA_SSM_DTYPE).strip() or "float32"
         object.__setattr__(self, "mamba_ssm_cache_dtype", float_dtype_name(ssm_dtype))
