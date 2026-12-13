@@ -88,6 +88,12 @@ def _load_nvml():
     return None
 
 
+def _nvml_init(lib) -> bool:
+    """Initialize NVML, preferring nvmlInit_v2 (lazy per-GPU init) over legacy v1."""
+    init = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+    return init is not None and init() == 0
+
+
 def _nvml_uuids() -> "list[str] | None":
     """Full GPU UUIDs in physical (nvidia-smi) order, or None when NVML is unavailable.
 
@@ -101,7 +107,7 @@ def _nvml_uuids() -> "list[str] | None":
     if lib is None:
         return None
     try:
-        if lib.nvmlInit() != 0:
+        if not _nvml_init(lib):
             return None
         try:
             count = ctypes.c_int()
@@ -137,7 +143,7 @@ def is_full_nvlink(uuids: Sequence[str | None]) -> bool:
     # nvmlGpuP2PCapsIndex_t::NVML_P2P_CAPS_INDEX_NVLINK == 2, NVML_P2P_STATUS_OK == 0
     nvlink_cap = ctypes.c_uint(2)
     try:
-        if lib.nvmlInit() != 0:
+        if not _nvml_init(lib):
             return False
         try:
             handles = []
