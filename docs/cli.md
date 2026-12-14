@@ -254,6 +254,14 @@ Measures host-RAM vs PCIe bandwidth with the real cpu/offload MoE kernels and wr
 row per MoE layer kind, which `ft serve --moe-strategy hybrid --moe-hybrid-max-fetch -1` reads
 to split each layer's misses.
 
+For an experimental runtime adjustment, set `FREETOKEN_HYBRID_ADAPTIVE=1` with
+`--moe-strategy hybrid --moe-hybrid-max-fetch -1`. If a CPU job is still running
+when the GPU reaches the merge, the next split for that layer and decode width
+fetches as many misses as the cache can hold. Repeated late jobs extend the delay
+between retries up to 32 eligible splits. This adds a GPU kernel per eligible
+layer and can increase PCIe traffic. It applies only to overlapped TP1 BF16
+decode with kernel IO and pinned experts. Explicit caps keep their usual behavior.
+
 - One profile per GPU, at `~/.cache/freetoken/benchbw/<gpu-uuid>.json`; a profile from other
   hardware or another profile version is ignored.
 - A row's key is the layer's CPU format and options, expert shape, top_k and CPU worker

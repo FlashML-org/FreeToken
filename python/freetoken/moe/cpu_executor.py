@@ -793,13 +793,17 @@ class CpuMoeExecutor:
             self._ext.submit_with_cuda_stream(stream, layer_id, bs)
         return (bs, out, False)
 
-    def decode_sync(self, pending: tuple, add_to: torch.Tensor | None = None) -> torch.Tensor:
+    def decode_sync(
+        self, pending: tuple, add_to: torch.Tensor | None = None, backoff: torch.Tensor | None = None
+    ) -> torch.Tensor:
         """Issue the CPU-pool sync + the H2D result copy for a prior :meth:`decode_submit`,
         and return the GPU output tensor. With flag-sync the wait is a front-end stream
         memop on done (set by the CPU coordinator); otherwise a cudaLaunchHostFunc.
         With ``add_to``, return ``add_to`` + the CPU output; the kernel path adds in place into ``add_to``."""
         bs, out, kernel_io = pending
         stream = torch.cuda.current_stream().cuda_stream
+        if kernel_io and backoff is not None:
+            self._ext.flag_observe(stream, backoff.data_ptr())
         if self._flag_sync:
             # Front-end WAIT(done >= 1): blocks this stream's later nodes without
             # occupying an SM, so GPU utilization stays truthful during the CPU window.
