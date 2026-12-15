@@ -453,3 +453,187 @@ def _rccl_engine_rank(rank, rendezvous):
 @pytest.mark.skipif(torch.version.hip is None or torch.cuda.device_count() < 2, reason="needs two ROCm GPUs")
 def test_engine_routes_gpu_and_cpu_collectives_on_rocm(tmp_path):
     torch.multiprocessing.spawn(_rccl_engine_rank, args=(f"file://{tmp_path}/rdzv",), nprocs=2)
+
+
+def test_is_full_nvlink(monkeypatch):
+    from freetoken import gpu_select
+
+    assert gpu_select.is_full_nvlink(["GPU-0"]) is True
+    assert gpu_select.is_full_nvlink(["GPU-0", None]) is False
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-0"]) is False
+
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: None)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1"]) is False
+
+    class _FakeNVML:
+        def __init__(self, p2p_map, *, init_rc=0, uuid_rc=0, p2p_rc=0, use_v2=True):
+            self.p2p_map = p2p_map
+            self.init_rc = init_rc
+            self.uuid_rc = uuid_rc
+            self.p2p_rc = p2p_rc
+            self.shutdown_calls = 0
+            self.init_v2_calls = 0
+            self.init_v1_calls = 0
+            if use_v2:
+                self.nvmlInit_v2 = self._init_v2
+
+        def _init_v2(self):
+            self.init_v2_calls += 1
+            return self.init_rc
+
+        def nvmlInit(self):
+            self.init_v1_calls += 1
+            return self.init_rc
+
+        def nvmlShutdown(self):
+            self.shutdown_calls += 1
+            return 0
+
+        def nvmlDeviceGetHandleByUUID(self, uuid_ptr, out_ptr):
+            if self.uuid_rc != 0:
+                return self.uuid_rc
+            idx = int(uuid_ptr.value.decode().split("-")[-1]) + 1
+            out_ptr._obj.value = idx
+            return 0
+
+        def nvmlDeviceGetP2PStatus(self, h1, h2, cap, status_ptr):
+            assert cap.value == 2
+            if self.p2p_rc != 0:
+                return self.p2p_rc
+            status_ptr._obj.value = self.p2p_map[(h1.value, h2.value)]
+            return 0
+
+    full = _FakeNVML({(1, 2): 0, (1, 3): 0, (2, 3): 0})
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: full)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1", "GPU-2"]) is True
+    assert full.init_v2_calls == 1 and full.init_v1_calls == 0
+    assert full.shutdown_calls == 1
+
+    v1_only = _FakeNVML({(1, 2): 0}, use_v2=False)
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: v1_only)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1"]) is True
+    assert v1_only.init_v1_calls == 1 and v1_only.shutdown_calls == 1
+
+    partial = _FakeNVML({(1, 2): 0, (1, 3): 5, (2, 3): 0})
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: partial)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1", "GPU-2"]) is False
+    assert partial.shutdown_calls == 1
+
+    init_fail = _FakeNVML({(1, 2): 0}, init_rc=1)
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: init_fail)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1"]) is False
+    assert init_fail.shutdown_calls == 0
+
+    bad_uuid = _FakeNVML({(1, 2): 0}, uuid_rc=6)
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: bad_uuid)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1"]) is False
+    assert bad_uuid.shutdown_calls == 1
+
+    p2p_err = _FakeNVML({(1, 2): 0}, p2p_rc=3)
+    monkeypatch.setattr(gpu_select, "_load_nvml", lambda: p2p_err)
+    assert gpu_select.is_full_nvlink(["GPU-0", "GPU-1"]) is False
+    assert p2p_err.shutdown_calls == 1
+
+
+@pytest.mark.parametrize(
+    "nvlink,override,max_buf,expected_bytes",
+    [
+        (False, None, 1024**3, 0),
+        (True, None, 1024**3, 4096),
+        (False, True, 1024**3, 4096),
+        (True, False, 1024**3, 0),
+        (True, None, 0, 0),
+    ],
+)
+def test_init_pynccl_symmetric_window_gating(monkeypatch, nvlink, override, max_buf, expected_bytes):
+    from freetoken import gpu_select
+    from freetoken.env import ENV
+    from freetoken.kernel import pynccl
+
+    captured = []
+
+    class _FakeWrapper:
+        def __init__(self, rank, size, max_bytes, uid):
+            captured.append((rank, size, max_bytes, uid))
+
+    fake_host = SimpleNamespace(load_nccl=lambda: None, create_nccl_uid=lambda: b"uid")
+    monkeypatch.setattr(pynccl, "_get_pynccl_wrapper_cls", lambda: _FakeWrapper)
+    monkeypatch.setattr(pynccl, "host", lambda: fake_host)
+    monkeypatch.setattr(ENV.PYNCCL_SYMMETRIC, "value", override)
+    monkeypatch.setattr(ENV.PYNCCL_MAX_BUFFER_SIZE, "value", max_buf)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(gpu_select, "gpu_identity", lambda idx: {"uuid": f"GPU-{idx}"})
+    monkeypatch.setattr(gpu_select, "is_full_nvlink", lambda uuids: nvlink)
+
+    gather_calls = 0
+
+    def _fake_all_gather(out, obj, group=None):
+        nonlocal gather_calls
+        gather_calls += 1
+        out[:] = ["GPU-0", "GPU-1"]
+
+    bcast_state = {}
+
+    def _fake_bcast(payload, src=0, group=None):
+        if payload[0] is not None:
+            bcast_state["payload"] = list(payload)
+        else:
+            payload[:] = bcast_state["payload"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", _fake_bcast)
+
+    pynccl.init_pynccl(tp_rank=0, tp_size=2, tp_cpu_group=None, max_size_bytes=4096)
+    pynccl.init_pynccl(tp_rank=1, tp_size=2, tp_cpu_group=None, max_size_bytes=4096)
+    assert gather_calls == 2
+    assert captured == [(0, 2, expected_bytes, b"uid"), (1, 2, expected_bytes, b"uid")]
+
+
+def test_init_pynccl_broadcasts_rank0_effective_size_even_with_per_rank_mismatch(monkeypatch):
+    from freetoken import gpu_select
+    from freetoken.env import ENV
+    from freetoken.kernel import pynccl
+
+    captured = []
+
+    class _FakeWrapper:
+        def __init__(self, rank, size, max_bytes, uid):
+            captured.append((rank, size, max_bytes, uid))
+
+    fake_host = SimpleNamespace(load_nccl=lambda: None, create_nccl_uid=lambda: b"uid")
+    monkeypatch.setattr(pynccl, "_get_pynccl_wrapper_cls", lambda: _FakeWrapper)
+    monkeypatch.setattr(pynccl, "host", lambda: fake_host)
+    monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
+    monkeypatch.setattr(gpu_select, "gpu_identity", lambda idx: {"uuid": f"GPU-{idx}"})
+    monkeypatch.setattr(gpu_select, "is_full_nvlink", lambda uuids: False)
+
+    gather_calls = 0
+
+    def _fake_all_gather(out, obj, group=None):
+        nonlocal gather_calls
+        gather_calls += 1
+        out[:] = ["GPU-0", "GPU-1"]
+
+    bcast_state = {}
+
+    def _fake_bcast(payload, src=0, group=None):
+        if payload[0] is not None:
+            bcast_state["payload"] = list(payload)
+        else:
+            payload[:] = bcast_state["payload"]
+
+    monkeypatch.setattr(torch.distributed, "all_gather_object", _fake_all_gather)
+    monkeypatch.setattr(torch.distributed, "broadcast_object_list", _fake_bcast)
+
+    # Rank 0 forces symmetric on with 4096 bytes; rank 1 has MAX_BUFFER_SIZE=0 and no override.
+    # Both ranks must still enter all_gather_object and receive rank 0's final effective size.
+    monkeypatch.setattr(ENV.PYNCCL_SYMMETRIC, "value", True)
+    monkeypatch.setattr(ENV.PYNCCL_MAX_BUFFER_SIZE, "value", 1024**3)
+    pynccl.init_pynccl(tp_rank=0, tp_size=2, tp_cpu_group=None, max_size_bytes=4096)
+
+    monkeypatch.setattr(ENV.PYNCCL_SYMMETRIC, "value", None)
+    monkeypatch.setattr(ENV.PYNCCL_MAX_BUFFER_SIZE, "value", 0)
+    pynccl.init_pynccl(tp_rank=1, tp_size=2, tp_cpu_group=None, max_size_bytes=4096)
+
+    assert gather_calls == 2
+    assert captured == [(0, 2, 4096, b"uid"), (1, 2, 4096, b"uid")]

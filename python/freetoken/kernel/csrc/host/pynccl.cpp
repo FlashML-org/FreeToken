@@ -120,16 +120,21 @@ public:
     NCCL_CHECK(nccl().CommInitRank(&comm, m_world_size, id, m_rank));
     m_comm = {comm, [](ncclComm_t c) { nccl().CommDestroy(c); }};
 
-    void *buf;
-    NCCL_CHECK(nccl().MemAlloc(&buf, max_bytes));
-    m_sym_mem = {buf, [](void *p) { nccl().MemFree(p); }};
+    // Skip symmetric-window registration when max_bytes == 0 (e.g. non-NVLink PCIe),
+    // keeping ncclAllReduce on NCCL's topology-aware transport selection instead of
+    // forcing symmetric P2P kernels across a congested PCIe host bridge.
+    if (m_max_bytes > 0) {
+      void *buf;
+      NCCL_CHECK(nccl().MemAlloc(&buf, m_max_bytes));
+      m_sym_mem = {buf, [](void *p) { nccl().MemFree(p); }};
 
-    ncclWindow_t win;
-    NCCL_CHECK(nccl().CommWindowRegister(comm, buf, max_bytes, &win,
-                                        NCCL_WIN_COLL_SYMMETRIC));
-    m_win = {win, [comm = m_comm](ncclWindow_t w) {
-               return NCCL_CHECK(nccl().CommWindowDeregister(comm.get(), w));
-             }};
+      ncclWindow_t win;
+      NCCL_CHECK(nccl().CommWindowRegister(comm, buf, m_max_bytes, &win,
+                                          NCCL_WIN_COLL_SYMMETRIC));
+      m_win = {win, [comm = m_comm](ncclWindow_t w) {
+                 return NCCL_CHECK(nccl().CommWindowDeregister(comm.get(), w));
+               }};
+    }
   }
 
   auto all_reduce(tvm::ffi::TensorView t, std::string op) const -> void {
@@ -144,7 +149,7 @@ public:
     const auto reduce_op = kNCCLReduceOPMap.at(op);
     const auto stream = LaunchKernel::resolve_device(t.device());
 
-    if (size_bytes <= m_max_bytes) { // use internal buffer
+    if (m_max_bytes > 0 && size_bytes <= m_max_bytes) { // use internal buffer
       const auto buf_ptr = m_sym_mem.get();
       const auto need_memcpy = (buf_ptr != data_ptr);
       if (need_memcpy) {
