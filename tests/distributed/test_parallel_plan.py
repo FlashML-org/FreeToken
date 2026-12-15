@@ -210,6 +210,29 @@ def test_col_parallel_merged_slices_each_segment_and_kda_private_subclass():
         assert torch.equal(sharded["weight"], want)
 
 
+def test_gdn_registers_shard_parts_at_tp1_and_tp2():
+    from freetoken.layers.linear_attn import GatedDeltaNet
+
+    with parallel_state(tp=SINGLE_GROUP), torch.device("meta"):
+        gdn_tp1 = GatedDeltaNet(
+            hidden_size=32, num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8,
+            conv_kernel_size=4, rms_norm_eps=1e-6, layer_id=0,
+        )
+    tp1_specs = collect_shard_specs(gdn_tp1)
+    assert tp1_specs["conv1d.weight"] == ShardSpec(0, (ShardPart(16), ShardPart(16), ShardPart(32)))
+
+    with parallel_state(tp=ParallelGroup(0, 2)), torch.device("meta"):
+        gdn_tp2 = GatedDeltaNet(
+            hidden_size=32, num_k_heads=2, num_v_heads=4, head_k_dim=8, head_v_dim=8,
+            conv_kernel_size=4, rms_norm_eps=1e-6, layer_id=0,
+        )
+    tp2_specs = collect_shard_specs(gdn_tp2)
+    assert tp2_specs["conv1d.weight"] == ShardSpec(0, (ShardPart(16), ShardPart(16), ShardPart(32)))
+    assert tp2_specs["in_proj.weight"] == ShardSpec(
+        0, (ShardPart(16), ShardPart(16), ShardPart(32), ShardPart(32), ShardPart(4), ShardPart(4))
+    )
+
+
 def test_shard_weights_respects_per_layer_group():
     """A layer built on a size-1 group stays whole when the rest of the model is cut across TP."""
     class _MixedGroups(BaseOP):

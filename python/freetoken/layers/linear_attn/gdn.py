@@ -3,7 +3,7 @@ from __future__ import annotations
 import torch
 import torch.nn.functional as F
 from freetoken.core import get_global_ctx
-from freetoken.distributed import ShardSpec, get_parallel
+from freetoken.distributed import ShardPart, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen, causal_conv1d_verify
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearRowParallel
 from freetoken.layers.linear import _LinearTPImpl
@@ -29,7 +29,7 @@ class _GDNInProj(_LinearTPImpl):
         super().__init__(
             input_size, sum(output_sizes), input_size, sum(local_sizes), has_bias=False,
             output_sizes=local_sizes, quant_config=quant_config, prefix=prefix,
-            group=group, segments=tuple((rows, True) for rows in segments),
+            group=group, segments=tuple(ShardPart(rows) for rows in segments),
         )
 
 
@@ -98,7 +98,7 @@ class GatedDeltaNet(BaseOP):
                 quant_config=quant_config, prefix=f"{prefix}.in_proj",
             )
         self.conv1d = _DepthwiseConv1d(self.conv_dim, conv_kernel_size)
-        self.conv1d.register_shard("weight", ShardSpec(0, tuple((rows, True) for rows in qkv_segments)))
+        self.conv1d.register_shard("weight", ShardSpec(0, tuple(ShardPart(rows) for rows in qkv_segments)))
         # Recurrence-gating params kept in fp32 (exp/softplus is precision-sensitive,
         # and the fla kernel reads them as fp32) -- matches HF/sglang, and avoids a
         # per-call .float() upcast before the decode kernel. The weight loader exempts
