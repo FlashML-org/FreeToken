@@ -54,7 +54,7 @@ a server on another machine (`--server URL`).
 ## Use a coding agent
 
 ```bash
-ft launch claude   # claude / codex / dsh / hermes / openclaw / opencode
+ft launch claude   # claude / codex / dsh / freehand / hermes / openclaw / opencode / ouroboros
 ```
 
 Writes that agent's provider config, installs its CLI if missing, and starts it
