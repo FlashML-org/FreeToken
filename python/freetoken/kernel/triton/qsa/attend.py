@@ -9,8 +9,9 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.attention import _use_gfx11_f16_reader
 from freetoken.kernel.triton.bf16_linear import pdl_enabled
-from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_scale_args, kv_tile, kv_tile_fp4
+from freetoken.kernel.triton.kv_rows import _kv_tile_gfx11_f16, kv_row_scale, kv_scale_args, kv_tile, kv_tile_fp4
 from freetoken.kvcache.format import NONE, KVFormat
 
 
@@ -58,6 +59,7 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
     KV_FMT: tl.constexpr,
     USE_PDL: tl.constexpr,
     BOUNDED: tl.constexpr,
+    F16_KV: tl.constexpr,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
     row = tl.program_id(0).to(tl.int64)
@@ -80,6 +82,9 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
         mask=head_offsets[:, None] < GROUP_SIZE,
         other=0.0,
     )
+
+    if F16_KV:
+        query = query.to(tl.float16)
 
     max_value = tl.full((BLOCK_M,), -1.0e20, dtype=tl.float32)
     normalizer = tl.zeros((BLOCK_M,), dtype=tl.float32)
@@ -157,6 +162,23 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 valid,
                 HEAD_DIM,
             )
+        elif F16_KV:
+            keys = _kv_tile_gfx11_f16(
+                k_cache_ptr
+                + safe_page[None, :] * stride_k_block
+                + page_offset[None, :] * stride_k_token
+                + kv_head * stride_k_head
+                + dim_offsets[:, None],
+                valid[None, :],
+            )
+            values = _kv_tile_gfx11_f16(
+                v_cache_ptr
+                + safe_page[:, None] * stride_v_block
+                + page_offset[:, None] * stride_v_token
+                + kv_head * stride_v_head
+                + dim_offsets[None, :],
+                valid[:, None],
+            )
         else:
             keys = kv_tile(
                 k_cache_ptr
@@ -177,8 +199,8 @@ def _qsa_sparse_paged_gqa_splitk_kernel(
                 KV_FMT,
             )
         scale_rows = safe_page * PAGE_SIZE + page_offset
-        key_scales = kv_row_scale(k_scale_ptr + scale_rows * stride_k_scale + kv_head, valid, KV_FMT)
-        value_scales = kv_row_scale(v_scale_ptr + scale_rows * stride_v_scale + kv_head, valid, KV_FMT)
+        key_scales = kv_row_scale(k_scale_ptr + scale_rows * stride_k_scale + kv_head, valid, KV_FMT, F16_KV)
+        value_scales = kv_row_scale(v_scale_ptr + scale_rows * stride_v_scale + kv_head, valid, KV_FMT, F16_KV)
         scores = tl.dot(query, keys)
         # Scaling scores avoids re-quantizing a scaled query to BF16.
         scores *= softmax_scale_log2
@@ -394,6 +416,7 @@ def qsa_sparse_paged_attention(
             device=q.device,
         )
 
+    f16_kv = _use_gfx11_f16_reader(kv_format)
     partial_grid = (q.shape[0], k_cache.shape[2], num_splits)
     pdl = pdl_enabled()
     positions_arg = positions if positions is not None else token_to_req
@@ -440,8 +463,10 @@ def qsa_sparse_paged_attention(
         KV_FMT=kv_format.name,
         USE_PDL=pdl,
         BOUNDED=positions is not None,
+        F16_KV=f16_kv,
         num_warps=partial_warps,
-        num_stages=2,
+        # the pipeliner cannot predicate the gfx11 tile's asm pin
+        num_stages=1 if f16_kv else 2,
         **({"launch_pdl": True} if pdl else {}),
     )
     if num_splits == 1:
