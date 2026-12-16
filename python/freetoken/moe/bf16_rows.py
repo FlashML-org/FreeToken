@@ -5,7 +5,6 @@ from functools import cache
 import torch
 
 from freetoken.kernel import jit
-from freetoken.kernel.pinned import alloc_pinned_tensor
 
 
 @cache
@@ -28,23 +27,33 @@ def _encode(x: torch.Tensor, pack):
 
 class PackedExperts:
     def __init__(self, sources, device):
-        self.workspace = {}
-        self.tables = {}
-        for role in ("gate_up", "down"):
-            bank = sources[role]
-            e, n, k = bank[0].shape
-            pack, expand, gemv = _kernels(n, k, role == "down")
-            self.workspace[role] = torch.empty((e, n, k), dtype=torch.bfloat16, device=device)
-            self.tables[role] = []
-            for i, source in enumerate(bank):
-                rows, extra = _encode(source.to(device), pack)
-                bank[i] = alloc_pinned_tensor(*rows.shape, dtype=rows.dtype).copy_(rows)
-                self.tables[role].append((extra, expand, gemv))
+        self.workspace = {role: torch.empty_like(bank[0], device=device) for role, bank in sources.items()}
+        self.tables = {role: [] for role in sources}
+        self.fixed_bytes = sum(t.nbytes for t in self.workspace.values())
 
-    @property
-    def fixed_bytes(self):
-        workspace = sum(t.nbytes for t in self.workspace.values())
-        return workspace + sum(t.nbytes for bank in self.tables.values() for t, _, _ in bank)
+    def pack(self, sources, budget):
+        # HostBank keeps registered mmaps alive. Reuse their storage instead of pinning a second model.
+        changed = []
+        for role, bank in sources.items():
+            buf = self.workspace[role]
+            _, n, k = buf.shape
+            pack, expand, gemv = _kernels(n, k, role == "down")
+            for i, source in enumerate(bank):
+                rows, extra = _encode(buf.copy_(source), pack)
+                self.fixed_bytes += extra.nbytes
+                if self.fixed_bytes >= budget:
+                    # Too many exceptions. Restore every overwritten bank before the regular loader resumes.
+                    for name, j, original in changed:
+                        table, restore, _ = self.tables[name][j]
+                        tmp = self.workspace[name]
+                        restore(sources[name][j].to(tmp.device), table, tmp)
+                        sources[name][j] = original.copy_(tmp)
+                    return False
+                changed.append((role, i, source))
+                dest = source.view(torch.int32).flatten()[:rows.numel()].view_as(rows)
+                bank[i] = dest.copy_(rows)
+                self.tables[role].append((extra, expand, gemv))
+        return True
 
     def prefill(self, layer_id, tensors):
         for role, out in self.workspace.items():
@@ -74,15 +83,21 @@ class PackedExperts:
         return out
 
 
-def pack_experts(banks, device):
+def pack_experts(banks, device, slots):
     if (banks.quant_format != "bf16" or banks.layer_formats is not None or banks.row_tail_bytes
             or set(banks.sources) != {"gate_up", "down"} or torch.version.hip or device.type != "cuda"
             or torch.cuda.get_device_capability(device)[0] < 8):
         return None
     for bank in banks.sources.values():
-        if any(w.dtype != torch.bfloat16 or w.shape != bank[0].shape or not w.is_contiguous() for w in bank):
+        if any(w.dtype != torch.bfloat16 or w.device.type != "cpu" or not w.is_pinned() or w.shape != bank[0].shape
+               or not w.is_contiguous() or w.storage_offset() % 2 or w.data_ptr() % 4 for w in bank):
             return None
         e, n, k = bank[0].shape
         if n % 16 or k % 64 or e > 65535 or n * k >= 2**31 or e * n * k // 8 >= 2**31:
             return None
-    return PackedExperts(banks.sources, device)
+    # Every 256 BF16 values shrink from 128 to 97 words. Keep the original slot count affordable.
+    saved = slots * sum(bank[0][0].numel() // 256 * 31 * 4 for bank in banks.sources.values())
+    if saved <= sum(bank[0].nbytes for bank in banks.sources.values()):
+        return None
+    packed = PackedExperts(banks.sources, device)
+    return packed if packed.pack(banks.sources, saved) else None

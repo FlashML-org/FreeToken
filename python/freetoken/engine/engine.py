@@ -979,16 +979,19 @@ class Engine:
         from freetoken.engine.cache_budget import expert_bytes_per_slot, layer_bank_bytes, layer_slot_bytes
 
         packed = None
-        if (os.getenv("FREETOKEN_PACK_BF16_EXPERTS") == "1" and config.moe_cache_auto
+        if (os.getenv("FREETOKEN_PACK_BF16_EXPERTS") == "1" and config.moe_cache_mem is None
                 and config.tp_info.size == 1 and not self.split_experts and config.moe_cache_scope == "unified"
                 and config.dtype == torch.bfloat16 and not config.use_dummy_weight and method is not None
+                and method.kind is QuantKind.NONE and config.speculative_algorithm is None
                 and not method.cfg.apply_router_weight_on_input and not method.cfg.has_bias
                 and layer_methods is None and not cpu_layer_ids and decode_target == "gpu" and staging is None):
             from freetoken.moe.bf16_rows import pack_experts
 
-            packed = pack_experts(banks, self.device)
+            slots = self._resolve_auto_moe_cache_size(config, banks, method)[0] if config.moe_cache_auto else config.moe_cache_size
+            packed = pack_experts(banks, self.device, slots)
             if packed is not None:
                 self._weights_bytes += packed.fixed_bytes
+                logger.info_rank0(f"Packed BF16 expert rows, workspace and correction tables {mem_GB(packed.fixed_bytes)}")
 
         source_runs, slot_sources = self.split_experts.slot_rows(config, method, banks) if self.split_experts else (None, banks.sources)
         self._moe_layer_slot_bytes = layer_slot_bytes(slot_sources)
