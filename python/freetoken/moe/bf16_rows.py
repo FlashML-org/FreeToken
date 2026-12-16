@@ -73,7 +73,10 @@ class PackedExperts:
             gemv(tensors[role], extra, a, slots, weights, out)
             return out
 
-        proj = project("gate_up", x.contiguous())
+        # The GEMV reads uint4 vectors. A contiguous slice can still have a misaligned offset.
+        if not x.is_contiguous() or x.data_ptr() % 16:
+            x = x.clone(memory_format=torch.contiguous_format)
+        proj = project("gate_up", x)
         width = proj.shape[-1] // 2
         mid = x.new_empty((slots.numel(), width))
         gated_act_and_mul(layer.activation, proj.view(-1, 2 * width), mid,
