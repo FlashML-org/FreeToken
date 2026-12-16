@@ -28,7 +28,7 @@ import torch
 import triton
 import triton.language as tl
 
-from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_tile
+from freetoken.kernel.triton.kv_rows import kv_row_scale, kv_tile_staged
 from freetoken.kvcache.format import NONE, KVFormat
 
 BLOCK_H = 16
@@ -65,12 +65,16 @@ def _glm_dsa_sparse_kernel(
     offs_v = tl.arange(0, D_V)
 
     q_base = q_ptr + pid_b * stride_qb + pid_m * stride_qm + offs_h[:, None] * stride_qh
-    q_v = tl.load(q_base + offs_v[None, :] * stride_qd, mask=h_mask[:, None], other=0.0).to(tl.float32)
+    q_v = tl.load(q_base + offs_v[None, :] * stride_qd, mask=h_mask[:, None], other=0.0)
+    if KV_FMT != "none":
+        q_v = q_v.to(tl.bfloat16)
     if HAS_ROPE:
         # NoPE checkpoints (glm5_next) have D_R == 0: tl.arange needs a non-empty
         # span, so the whole rope half is compiled out on the constexpr.
         offs_r = tl.arange(0, D_R)
-        q_r = tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0).to(tl.float32)
+        q_r = tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0)
+        if KV_FMT != "none":
+            q_r = q_r.to(tl.bfloat16)
 
     m_i = tl.full((BLOCK_H,), -float("inf"), dtype=tl.float32)
     l_i = tl.zeros((BLOCK_H,), dtype=tl.float32)
@@ -88,12 +92,12 @@ def _glm_dsa_sparse_kernel(
         valid = idxs >= 0
         kv_base = pool_ptr + idxs[:, None].to(KV_OFFSET_DTYPE) * stride_pn
         scale_base = scale_ptr + idxs * stride_ps
-        kv_v = kv_tile(kv_base + offs_v[None, :] * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
+        kv_v = kv_tile_staged(kv_base + offs_v[None, :] * stride_pd, valid[:, None], KV_FMT)
         scale_v = kv_row_scale(scale_base, valid, KV_FMT)
 
         scores = tl.dot(q_v, tl.trans(kv_v)) * scale_v[None, :]
         if HAS_ROPE:
-            kv_r = kv_tile(kv_base + (D_V + offs_r[None, :]) * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
+            kv_r = kv_tile_staged(kv_base + (D_V + offs_r[None, :]) * stride_pd, valid[:, None], KV_FMT)
             scores += tl.dot(q_r, tl.trans(kv_r)) * kv_row_scale(scale_base + 1, valid, KV_FMT)[None, :]
         scores = scores * scale
         scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -253,10 +257,14 @@ def _glm_dsa_splitk_kernel(
 
     if split_end > split_start:
         q_base = q_ptr + pid_b * stride_qb + pid_m * stride_qm + offs_h[:, None] * stride_qh
-        q_v = tl.load(q_base + offs_v[None, :] * stride_qd, mask=h_mask[:, None], other=0.0).to(tl.float32)
+        q_v = tl.load(q_base + offs_v[None, :] * stride_qd, mask=h_mask[:, None], other=0.0)
+        if KV_FMT != "none":
+            q_v = q_v.to(tl.bfloat16)
         if HAS_ROPE:
             offs_r = tl.arange(0, D_R)
-            q_r = tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0).to(tl.float32)
+            q_r = tl.load(q_base + (D_V + offs_r[None, :]) * stride_qd, mask=h_mask[:, None], other=0.0)
+            if KV_FMT != "none":
+                q_r = q_r.to(tl.bfloat16)
         idx_base = idx_ptr + pid_b * stride_ib + pid_m * stride_im
 
         for start in range(split_start, split_end, BLOCK_T):
@@ -266,12 +274,12 @@ def _glm_dsa_splitk_kernel(
             valid = idxs >= 0
             kv_base = pool_ptr + idxs[:, None].to(KV_OFFSET_DTYPE) * stride_pn
             scale_base = scale_ptr + idxs * stride_ps
-            kv_v = kv_tile(kv_base + offs_v[None, :] * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
+            kv_v = kv_tile_staged(kv_base + offs_v[None, :] * stride_pd, valid[:, None], KV_FMT)
             scale_v = kv_row_scale(scale_base, valid, KV_FMT)
 
             scores = tl.dot(q_v, tl.trans(kv_v)) * scale_v[None, :]
             if HAS_ROPE:
-                kv_r = kv_tile(kv_base + (D_V + offs_r[None, :]) * stride_pd, valid[:, None], KV_FMT).to(tl.float32)
+                kv_r = kv_tile_staged(kv_base + (D_V + offs_r[None, :]) * stride_pd, valid[:, None], KV_FMT)
                 scores += tl.dot(q_r, tl.trans(kv_r)) * kv_row_scale(scale_base + 1, valid, KV_FMT)[None, :]
             scores = scores * scale
             scores = tl.where(valid[None, :], scores, -float("inf"))
@@ -390,8 +398,7 @@ def glm_dsa_sparse_attn(
         scale_arg, stride_ps = scale, scale.stride(0)
     else:
         scale_arg, stride_ps = q, 0
-    # the decode arms raise register use; this tile compiles without spills on sm_80 to sm_120
-    block_t, num_warps = (16, 8) if kv_format.quantized else (BLOCK_T, 4)
+    block_t, num_warps = BLOCK_T, 4
     idx = topk_idxs.contiguous().to(torch.int32)
     offset_dtype = tl.int32 if pool_2d.shape[0] * pool_2d.stride(0) < 1 << 31 else tl.int64
     broadcast_m = idx.shape[1] == 1 and m > 1
