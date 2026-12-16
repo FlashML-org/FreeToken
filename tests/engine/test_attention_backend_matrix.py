@@ -76,6 +76,7 @@ def _model_config(kind):
         # Qwen3.8-Flash-Next shape: hybrid-linear + one FULL-family group whose index keys
         # are compressed index_ratio:1 -> QSA.
         mc.has_linear_attention = True
+        mc.qwen4_args = SimpleNamespace(index_budget=2048)
         specs = (_spec("full", AttnType.QSA, index_head_dim=128, index_ratio=4),)
     elif kind == "linear_hybrid":
         mc.has_linear_attention = True
@@ -260,6 +261,38 @@ def test_legal_explicit_combinations_pass(monkeypatch, kind, backend):
     config = _config(kind, attention_backend=backend)
     _adjust_config(config)
     assert config.attention_backend == backend
+
+
+@pytest.mark.parametrize("backend", ["auto", "qsa_sparse"])
+def test_host_placement_serves_qsa_through_the_host_backend(monkeypatch, backend):
+    # qsa_sparse would serve a host-placed pool too, reading every selected page over PCIe on every step
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config("qsa", attention_backend=backend, kv_placement="host", num_token_override=262144)
+    _adjust_config(config)
+    assert (config.attention_backend, config.page_size) == ("qsa_sparse_host", 64)
+    # --moe-cache-auto must keep room for every page's index keys, which stay on the device
+    assert config.kv_reserve_tokens == 262144
+
+
+@pytest.mark.parametrize(
+    "kind, overrides, match",
+    [
+        ("full", dict(kv_placement="host", num_token_override=4096), "QSA sparse pool only"),
+        ("bsa", dict(kv_placement="host", num_token_override=4096), "QSA sparse pool only"),
+        # sized from free VRAM at index-key cost per page, the pool would pin ~30x that in host memory
+        ("qsa", dict(kv_placement="host"), "--num-tokens or --num-pages"),
+        ("qsa", dict(attention_backend="qsa_sparse_host"), "--kv-placement host only"),
+    ],
+)
+def test_kv_placement_rejected_at_config_time(monkeypatch, kind, overrides, match):
+    from freetoken.engine.engine import _adjust_config
+
+    _patch_env(monkeypatch)
+    config = _config(kind, **overrides)
+    with pytest.raises(ValueError, match=match):
+        _adjust_config(config)
 
 
 @pytest.mark.parametrize("kind", ["mla", "dsa"])

@@ -5,6 +5,9 @@ slab is a 1/index_ratio shadow of the K/V pages with the scratch rows behind it,
 scratch are fixed (concurrency-sized) and priced apart from the per-token slider, and the K/V
 slabs cover the sparse layers only. The PLE conv history rides the GDN slots, so it must
 follow every slot operation and show up in the state-pool byte account.
+
+Host placement moves the K/V and scale slabs into pinned host memory behind a CUDA alias: stores
+must land there byte for byte, and kv_cost must price exactly the device memory left behind.
 """
 
 from __future__ import annotations
@@ -15,11 +18,19 @@ import pytest
 import torch
 
 from freetoken.attention import AttnType
-from freetoken.kvcache.base import spec_kv_bytes_per_token
+from freetoken.kvcache.base import spec_index_bytes_per_token, spec_kv_bytes_per_token, spec_kv_slab_bytes_per_token
+from freetoken.kvcache.format import FP4_E4M3_B16, FP8_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, NONE
+from freetoken.kvcache.qsa_host_tier import FIRST_STEP
 from freetoken.kvcache.qsa_pool import QSAKVCache
 from freetoken.models.config import KVCacheGroupSpec
 
 DEV = torch.device("cpu")
+needs_cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="the host alias needs CUDA")
+
+# A host-placed pool's device tiers: 150 hot tokens round up to 3 pages, a 2-page window, a 16-row fold.
+QO_HEADS = 4
+HOST = dict(placement="host", hot_tokens=150, stage_tokens=128, num_qo_heads=QO_HEADS, max_forward_rows=16)
+HOST_CONFIG = dict(kv_placement="host", kv_hot_tokens=150, kv_stage_tokens=128, max_forward_len=16)
 
 # Qwen3.8-Flash-Next: 48 layers, every 4th is QSA; 2 kv heads x 256, indexer 128 wide, ratio 4.
 FULL_LAYER_IDS = tuple(range(3, 48, 4))
@@ -37,7 +48,7 @@ def _tp(monkeypatch):
     )
 
 
-def _pool(num_pages=4, page_size=64, index_ratio=4, num_req_slots=4, ring_capacity=None):
+def _pool(num_pages=4, page_size=64, index_ratio=4, num_req_slots=4, ring_capacity=None, device=DEV, **kwargs):
     return QSAKVCache(
         num_kv_heads=2,
         num_layers=8,
@@ -45,13 +56,14 @@ def _pool(num_pages=4, page_size=64, index_ratio=4, num_req_slots=4, ring_capaci
         num_pages=num_pages,
         page_size=page_size,
         dtype=torch.bfloat16,
-        device=DEV,
+        device=device,
         index_head_dim=32,
         num_index_layers=4,
         index_ratio=index_ratio,
         num_req_slots=num_req_slots,
         ring_capacity=ring_capacity,
         layer_ids=(1, 3, 5, 7),
+        **kwargs,
     )
 
 
@@ -70,8 +82,11 @@ def _spec(*, index_ratio=4, attn_type=AttnType.QSA, num_kv_heads=2, head_dim=64,
     )
 
 
-def _config(spec, *, page_size=64, max_running_req=3):
-    mc = SimpleNamespace(num_layers=8, has_swa_attention=False, has_linear_attention=True, model_is_mrope=False)
+def _config(spec, *, page_size=64, max_running_req=3, **fields):
+    mc = SimpleNamespace(
+        num_layers=8, has_swa_attention=False, has_linear_attention=True, model_is_mrope=False,
+        dsv4_args=None, num_qo_heads=QO_HEADS,
+    )
     mc.kv_cache_group_specs = lambda: (spec,)
     return SimpleNamespace(
         model_config=mc,
@@ -79,6 +94,7 @@ def _config(spec, *, page_size=64, max_running_req=3):
         dtype=torch.bfloat16,
         tp_info=SimpleNamespace(size=1),
         max_running_req=max_running_req,
+        **fields,
     )
 
 
@@ -146,9 +162,16 @@ def test_shadow_row_is_shared_by_a_whole_group():
     assert pool.cmp_k_cache(1)[16].abs().sum().item() == 0.0
 
 
-def test_rebuild_resizes_every_tier_and_keeps_identity():
-    pool = _pool(num_pages=4)
+@pytest.mark.parametrize("placement", ["device", pytest.param("host", marks=needs_cuda)])
+def test_rebuild_resizes_every_tier_and_keeps_identity(placement):
+    host = placement == "host"
+    pool = _pool(num_pages=4, **(dict(device=torch.device("cuda"), **HOST) if host else {}))
     ident = id(pool)
+    if host:
+        tier = pool.host_tier
+        for table in (tier.tagword, tier.used, tier.claimcnt, tier.count, tier.stats, tier.step):
+            table.fill_(9)
+        hot_dst = tier.hot_dst_ptrs.clone()
     pool.rebuild(16)
     assert id(pool) == ident
     assert pool.k_cache(1).shape == (16, 64, 2, 64)
@@ -157,6 +180,18 @@ def test_rebuild_resizes_every_tier_and_keeps_identity():
     assert pool.pending_ring(3).shape == (4, pool.ring_capacity, 32)
     assert pool._kv_buffer.shape[1] == 4  # sparse-layer slabs survive the resize
     pool.k_cache(7)
+    if host:
+        # same tier, empty hot cache, descriptors on the new host slabs; the device hot cache stays put
+        assert pool.host_tier is tier and tier.num_pool_pages == 16
+        assert pool.host_bytes == 2 * 4 * 16 * 64 * 2 * 64 * 2
+        for table in (tier.tagword, tier.used, tier.claimcnt, tier.count, tier.stats):
+            assert not table.any()
+        assert tier.step.item() == FIRST_STEP
+        layers = (1, 3, 5, 7)
+        assert tier.host_src_ptrs.tolist() == [
+            [pool.k_cache(layer).data_ptr(), pool.v_cache(layer).data_ptr()] for layer in layers
+        ]
+        assert torch.equal(tier.hot_dst_ptrs, hot_dst)
 
 
 # ------------------------------------------------------------------------------ budgeting
@@ -183,17 +218,77 @@ def test_kv_cost_prices_ring_and_scratch_as_fixed():
     assert page_tokens == 64 and min_reserve == 0
     row = 32 * 4 * 2
     assert fixed == 4 * row * (QSAKVCache.ring_capacity_for(4) + 1)
+    # host placement takes the K/V slab out of the per-token price and adds its device tiers as fixed
+    host_page, host_fixed, _, _ = QSAKVCache.kv_cost(_config(spec, max_running_req=3, **HOST_CONFIG))
+    assert host_page == spec_index_bytes_per_token(spec, config) * 64
+    assert host_fixed > fixed
 
 
-def test_unit_bytes_matches_the_cost_model():
+@pytest.mark.parametrize("placement", ["device", pytest.param("host", marks=needs_cuda)])
+def test_unit_bytes_matches_the_cost_model(placement):
+    host = placement == "host"
     spec = _spec()
-    config = _config(spec)
-    pool = _pool()
+    config = _config(spec, **(HOST_CONFIG if host else {}))
+    pool = _pool(**(dict(device=torch.device("cuda"), **HOST) if host else {}))
     kv_bytes, swa_bytes = pool.unit_bytes()
     assert swa_bytes == 0
-    # the scratch rows and the ring must NOT inflate the per-token slider
-    assert kv_bytes == spec_kv_bytes_per_token(spec, config)
+    # the scratch rows and the ring must NOT inflate the per-token slider; host K/V costs no VRAM
+    per_token = spec_index_bytes_per_token if host else spec_kv_bytes_per_token
+    assert kv_bytes == per_token(spec, config)
     assert kv_bytes * 64 == QSAKVCache.kv_cost(config)[0]
+
+
+@needs_cuda
+@pytest.mark.parametrize("kv_format", [NONE, INT8_PER_TOKEN_HEAD, FP4_E4M3_B16], ids=lambda f: f.name)
+@pytest.mark.parametrize("placement", ["device", "host"])
+def test_kv_cost_is_the_device_memory_the_pool_takes(placement, kv_format):
+    import gc
+
+    from freetoken.kvcache import create_kv_pool
+
+    config = _config(_spec(), kv_format=kv_format, **(HOST_CONFIG if placement == "host" else {}))
+    per_page, fixed, _, _ = QSAKVCache.kv_cost(config)
+    gc.collect()
+    torch.cuda.synchronize()
+    before = torch.cuda.memory_allocated()
+    pool = create_kv_pool(config, num_pages=7, device=torch.device("cuda"), dtype=torch.bfloat16)
+    torch.cuda.synchronize()
+    taken = torch.cuda.memory_allocated() - before
+    expected = per_page * 8 + fixed  # + 1 dummy page
+    # the caching allocator rounds each of the pool's ~20 tensors up to 512 bytes
+    assert expected <= taken < expected + 512 * 32, (taken, expected)
+    if placement == "host":
+        # the K/V the device arm prices per token moved to pinned memory, and the tiers follow the config
+        assert pool.host_bytes == spec_kv_slab_bytes_per_token(_spec(), config, kv_format) * 64 * 8
+        assert (pool.host_tier.hot_pages, pool.host_tier.stage_pages) == (3, 2)
+
+
+@needs_cuda
+@pytest.mark.parametrize("kv_format", [NONE, FP8_PER_TOKEN_HEAD, INT8_PER_TOKEN_HEAD, FP4_E4M3_B16], ids=lambda f: f.name)
+def test_host_store_writes_the_device_bytes_into_pinned_memory(kv_format):
+    cuda = torch.device("cuda")
+    device_pool = _pool(device=cuda, kv_format=kv_format)
+    host_pool = _pool(device=cuda, kv_format=kv_format, **HOST)
+    gen = torch.Generator(device=cuda).manual_seed(0)
+    out_loc = torch.randperm(4 * 64, device=cuda, generator=gen)[:100].to(torch.int32)
+    for layer in (3, 7):
+        k, v = (torch.randn(100, 2 * 64, device=cuda, dtype=torch.bfloat16, generator=gen) for _ in range(2))
+        for pool in (device_pool, host_pool):
+            pool.store_kv(k, v, out_loc, layer)
+    torch.cuda.synchronize()
+    # read the pinned tensors from the CPU side: no copy through the alias
+    host = host_pool._host_slabs
+    assert host["kv"].device.type == "cpu" and host["kv"].count_nonzero() > 0
+    assert torch.equal(host["kv"], device_pool._kv_buffer.cpu())
+    if kv_format.quantized:
+        assert host["scale"].count_nonzero() > 0
+        assert torch.equal(host["scale"], device_pool._scale_buffer.cpu())
+    else:
+        assert "scale" not in host
+    assert host_pool.host_bytes == sum(t.nbytes for t in host.values())
+    assert host_pool.host_bytes == device_pool._kv_buffer.nbytes + (
+        device_pool._scale_buffer.nbytes if kv_format.quantized else 0
+    )
 
 
 def test_resolve_pool_class_and_factory():
@@ -217,3 +312,20 @@ def test_resolve_pool_class_and_factory():
 
     with pytest.raises(ValueError, match="num_req_slots"):
         create_kvcache_pool(mc, num_pages=4, page_size=64, dtype=torch.bfloat16, device=DEV)
+
+    # only the sparse pool takes host placement; a dense pool is refused before it allocates
+    from freetoken.kvcache import check_kv_placement
+
+    check_kv_placement(mc, "host")
+    dense = SimpleNamespace(
+        model_is_mrope=False, num_layers=8, kv_layer_count=8, has_swa_attention=False,
+        has_linear_attention=False, num_kv_heads=2, head_dim=64, dsv4_args=None,
+    )
+    dense.kv_cache_group_specs = lambda: (
+        _spec(attn_type=AttnType.FULL, index_ratio=1, index_head_dim=0, num_index_layers=0),
+    )
+    check_kv_placement(dense, "device")
+    with pytest.raises(ValueError, match="QSA sparse pool only"):
+        create_kvcache_pool(dense, num_pages=4, page_size=64, dtype=torch.bfloat16, device=DEV, placement="host")
+    with pytest.raises(ValueError, match="unknown KV placement"):
+        check_kv_placement(mc, "disk")

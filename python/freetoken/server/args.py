@@ -198,6 +198,17 @@ def parse_args(
             raise argparse.ArgumentTypeError("must be >= 1")
         return n
 
+    def _tokens_or_auto(value: str) -> int | None:
+        if value == "auto":
+            return None
+        try:
+            n = int(value)
+        except ValueError as exc:
+            raise argparse.ArgumentTypeError("must be a token count or auto") from exc
+        if n < 0:
+            raise argparse.ArgumentTypeError("must be >= 0")
+        return n
+
     def _lazy_gpu_arg(value: str) -> tuple[str, ...]:
         from freetoken.gpu_select import gpu_arg
 
@@ -545,6 +556,33 @@ def parse_args(
         default=ServerArgs.indexer_kv_dtype,
         choices=["auto", "bfloat16", "fp8"],
         help="Storage dtype of the sparse-attention indexer key cache; 'auto' keeps the compute dtype. bf16 is accepted for bfloat16.",
+    )
+
+    parser.add_argument(
+        "--kv-placement",
+        choices=["device", "host"],
+        default=ServerArgs.kv_placement,
+        help="Where the paged K and V live. 'host' keeps them in pinned host memory, which the GPU reads in place over "
+        "PCIe, and leaves the indexer key cache on the GPU; QSA sparse-attention models only (Qwen3.8-Flash-Next, "
+        "Qwen4-35B-A3B). Needs --num-tokens or --num-pages, and raises --kv-reserve-tokens to that capacity.",
+    )
+
+    parser.add_argument(
+        "--kv-hot-tokens",
+        type=_tokens_or_auto,
+        default=ServerArgs.kv_hot_tokens,
+        help="With --kv-placement host: tokens of each sparse layer's pages a decode step reads from a GPU cache "
+        "instead of host memory; 0 reads every page from host memory. auto: 8 x the indexer budget (16384 tokens, "
+        "256 pages), at most the KV capacity.",
+    )
+
+    parser.add_argument(
+        "--kv-stage-tokens",
+        type=_tokens_or_auto,
+        default=ServerArgs.kv_stage_tokens,
+        help="With --kv-placement host: GPU window a prefill chunk copies the pages it selected into, one layer at a "
+        "time; more pages than that take several passes. 0 reads them from host memory in place. auto: "
+        "min(131072, KV capacity).",
     )
 
     parser.add_argument(
