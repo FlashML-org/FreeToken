@@ -5,11 +5,8 @@ from typing import Iterator
 import safetensors
 import torch
 from freetoken.distributed import get_tp_info
-from freetoken.models.loader import MergeRule, iter_merged_tensors, iter_weight_files, shard_tensor
-from freetoken.utils import cached_load_hf_config
+from freetoken.models.loader import MergeRule, iter_merged_tensors, iter_weight_files
 from tqdm import tqdm
-
-from .config import parse_config
 
 _MERGE_RULES = {
     ".q_proj": MergeRule(".qkv_proj", "q", ("q", "k", "v")),
@@ -30,31 +27,18 @@ def iter_weights(
     if not include_non_moe:
         return
 
-    config = parse_config(cached_load_hf_config(model_path))
-    tp_info = get_tp_info()
-
-    def sharded_tensors() -> Iterator[tuple[str, torch.Tensor]]:
+    def tensors() -> Iterator[tuple[str, torch.Tensor]]:
         for file in tqdm(
             iter_weight_files(model_path),
             desc="Loading weights",
-            disable=not tp_info.is_primary(),
+            disable=not get_tp_info().is_primary(),
         ):
             with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
                 for raw_name in f.keys():
-                    name = raw_name.removeprefix("language_model.")
-                    raw = f.get_tensor(raw_name)
-                    tensor = shard_tensor(
-                        name,
-                        raw,
-                        rank=tp_info.rank,
-                        world_size=tp_info.size,
-                        num_kv_heads=config.num_kv_heads,
-                    )
-                    del raw
-                    yield name, tensor
+                    yield raw_name.removeprefix("language_model."), f.get_tensor(raw_name)
 
     yield from iter_merged_tensors(
-        sharded_tensors(),
+        tensors(),
         _MERGE_RULES,
         model_name="mistral",
     )

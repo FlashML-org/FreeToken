@@ -13,7 +13,6 @@ from freetoken.models.loader import (
     iter_merged_tensors,
     iter_stacked_experts,
     iter_weight_files,
-    shard_tensor,
 )
 from freetoken.models.nvfp4_banks import Nvfp4ExpertSourceSpec
 from freetoken.models.register import get_model_spec
@@ -211,13 +210,11 @@ def iter_weights(
     config = parse_config(hf_config)
 
     if config.expert_quant == "none":
-        tp_info = get_tp_info()
-
-        def sharded_tensors() -> Iterator[tuple[str, torch.Tensor]]:
+        def tensors() -> Iterator[tuple[str, torch.Tensor]]:
             for file in tqdm(
                 iter_weight_files(model_path),
                 desc="Loading weights",
-                disable=not tp_info.is_primary(),
+                disable=not get_tp_info().is_primary(),
             ):
                 with safetensors.safe_open(file, framework="pt", device=str(device)) as f:
                     for raw_name in f.keys():
@@ -227,20 +224,10 @@ def iter_weights(
                             continue
                         if not is_expert and not include_non_moe:
                             continue
-
-                        raw = f.get_tensor(raw_name)
-                        tensor = shard_tensor(
-                            name,
-                            raw,
-                            rank=tp_info.rank,
-                            world_size=tp_info.size,
-                            num_kv_heads=config.num_kv_heads,
-                        )
-                        del raw
-                        yield name, tensor
+                        yield name, f.get_tensor(raw_name)
 
         merged = iter_merged_tensors(
-            sharded_tensors(),
+            tensors(),
             _MERGE_RULES,
             model_name="qwen3_moe",
         )
@@ -252,8 +239,6 @@ def iter_weights(
         )
         return
 
-    if get_tp_info().size > 1:
-        raise NotImplementedError("qwen3_moe quantized weight loading supports TP=1 only")
     if not include_non_moe:
         return
     reader = _DenseReader(get_quant_config(), get_model_spec(hf_config.architectures[0]))
@@ -296,7 +281,6 @@ def iter_weights_parallel(
     from freetoken.models.weight import iter_expert_tensors_parallel
 
     config = parse_config(cached_load_hf_config(model_path))
-    tp_info = get_tp_info()
 
     def _is_expert(raw_name: str) -> bool:
         return _EXPERT_PATTERN.match(raw_name.removeprefix("language_model.")) is not None
@@ -305,12 +289,7 @@ def iter_weights_parallel(
         for raw_name, raw in iter_expert_tensors_parallel(
             model_path, _is_expert, workers=workers, chunk=chunk
         ):
-            name = raw_name.removeprefix("language_model.")
-            tensor = shard_tensor(
-                name, raw, rank=tp_info.rank, world_size=tp_info.size,
-                num_kv_heads=config.num_kv_heads,
-            )
-            yield name, tensor
+            yield raw_name.removeprefix("language_model."), raw
 
     merged = iter_merged_tensors(raw_experts(), _MERGE_RULES, model_name="qwen3_moe")
     yield from iter_stacked_experts(

@@ -27,7 +27,7 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.distributed import ShardSpec, get_parallel
+from freetoken.distributed import ShardPart, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
 from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearRowParallel
 from freetoken.layers.linear import _LinearTPImpl
@@ -52,10 +52,10 @@ assert [n.removesuffix("_proj") for n, _, _ in KDA_IN_PROJ[: len(KDA_CONV)]] == 
 ]
 
 
-def kda_segments(table, num_heads: int, head_dim: int) -> tuple[tuple[int, bool], ...]:
-    """(rows, split by head) of each segment of a fused KDA projection over ``num_heads`` heads."""
+def kda_segments(table, num_heads: int, head_dim: int) -> Segments:
+    """``ShardPart``s of a fused KDA projection over ``num_heads`` heads."""
     rows = {"proj": num_heads * head_dim, "heads": num_heads, "head_dim": head_dim}
-    return tuple((rows[kind], split) for _, kind, split in table)
+    return tuple(ShardPart(rows[kind], max_ways=None if split else 1) for _, kind, split in table)
 
 
 class _KdaInProjLinear(_LinearTPImpl):
@@ -72,9 +72,9 @@ class _KdaInProjLinear(_LinearTPImpl):
         prefix: str = "",
     ):
         group = get_parallel().tp
-        tp_output_sizes = [div_even(rows, group.size) if split else rows for rows, split in segments]
+        tp_output_sizes = [div_even(part.size, part.ways_for(group.size)) for part in segments]
         super().__init__(
-            input_size, sum(rows for rows, _ in segments), input_size, sum(tp_output_sizes), has_bias=False,
+            input_size, sum(part.size for part in segments), input_size, sum(tp_output_sizes), has_bias=False,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
             group=group, segments=segments,
         )
@@ -102,7 +102,7 @@ class Glm5NextKDA(BaseOP):
         self.num_heads = args.linear_num_heads // tp.size
         self.head_dim = args.linear_head_dim
         self.proj_size = self.num_heads * self.head_dim  # H * D
-        self.conv_dim = sum(rows for rows, _ in kda_segments(KDA_CONV, self.num_heads, self.head_dim))  # merged q|k|v stream
+        self.conv_dim = sum(part.size for part in kda_segments(KDA_CONV, self.num_heads, self.head_dim))  # merged q|k|v stream
         self.conv_kernel_size = args.linear_conv_kernel_dim
         self.lower_bound = args.linear_lower_bound
         self.scale = self.head_dim**-0.5
@@ -110,7 +110,7 @@ class Glm5NextKDA(BaseOP):
         p, h, d = self.proj_size, self.num_heads, self.head_dim
         full_in_proj = kda_segments(KDA_IN_PROJ, args.linear_num_heads, d)
         # one fused input GEMM over q|k|v|b|f_a|g_a (KDA_IN_PROJ): this rank's heads of q|k|v|b, the whole f_a|g_a
-        self._in_proj_split = [rows for rows, _ in kda_segments(KDA_IN_PROJ, h, d)]
+        self._in_proj_split = [part.size for part in kda_segments(KDA_IN_PROJ, h, d)]
         # the forward reads q|k|v as the one conv stream, then b, f_a, g_a
         self._stream_split = [self.conv_dim, *self._in_proj_split[len(KDA_CONV):]]
         self.in_proj = _KdaInProjLinear(

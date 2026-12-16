@@ -3,7 +3,7 @@ from __future__ import annotations
 from typing import ClassVar, List
 
 import torch
-from freetoken.distributed import ParallelGroup, ShardSpec, get_parallel
+from freetoken.distributed import ParallelGroup, ShardPart, ShardSpec, get_parallel
 from freetoken.utils import div_even
 
 from .base import BaseOP
@@ -15,8 +15,10 @@ def _register_split(layer: BaseOP, axis: int, full_size: int, group: ParallelGro
     # split_layout raises for formats that cannot be split, and those still serve one GPU
     if group.size == 1:
         return
-    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or ((full_size, True),)).items():
+    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or (ShardPart(full_size),)).items():
         layer.register_shard(name, ShardSpec(dim, None if segments is None else parts))
+    if axis == 1 and layer.bias is not None:
+        layer.register_shard("bias", ShardSpec(once=True))
 
 
 class _LinearTPImpl(BaseOP):
@@ -116,12 +118,15 @@ class LinearColParallelMerged(_LinearTPImpl):
         super().__init__(
             input_size, output_size, input_size, tp_output_size, has_bias,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
-            group=group, segments=tuple((size, True) for size in output_sizes),
+            group=group, segments=tuple(ShardPart(size) for size in output_sizes),
         )
 
 
 class LinearColParallel(_LinearTPImpl):
-    """Single column-parallel linear projection sharded evenly along output rows (axis 0)."""
+    """Single column-parallel linear projection sharded along output rows (axis 0).
+
+    When ``num_heads`` is given, shards by head (replicating one head per rank when ``num_heads < group.size``).
+    """
 
     split_axis = 0
 
@@ -131,19 +136,28 @@ class LinearColParallel(_LinearTPImpl):
         output_size: int,
         has_bias: bool,
         *,
+        num_heads: int | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
         group: ParallelGroup | None = None,
     ):
         group = group or get_parallel().tp
-        local_output_size = div_even(output_size, group.size)
+        segments: Segments | None = None
+        if num_heads is not None:
+            local_heads = div_even(num_heads, group.size, allow_replicate=True)
+            local_output_size = local_heads * div_even(output_size, num_heads)
+            segments = (ShardPart(output_size, max_ways=num_heads),)
+        else:
+            local_output_size = div_even(output_size, group.size)
         super().__init__(
             input_size, output_size, input_size, local_output_size, has_bias,
-            quant_config=quant_config, prefix=prefix, group=group,
+            quant_config=quant_config, prefix=prefix, group=group, segments=segments,
         )
 
 
 class LinearQKVMerged(_LinearTPImpl):
+    split_axis = 0
+
     def __init__(
         self,
         hidden_size: int,
@@ -154,19 +168,27 @@ class LinearQKVMerged(_LinearTPImpl):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
     ):
-        tp_size = get_parallel().tp.size
+        group = group or get_parallel().tp
 
-        local_num_qo = div_even(num_qo_heads, tp_size)
-        local_num_kv = div_even(num_kv_heads, tp_size, allow_replicate=True)
+        local_num_qo = div_even(num_qo_heads, group.size)
+        local_num_kv = div_even(num_kv_heads, group.size, allow_replicate=True)
+        full_q, full_kv = num_qo_heads * head_dim, num_kv_heads * head_dim
         full_isize = hidden_size
-        full_osize = (num_qo_heads + 2 * num_kv_heads) * head_dim
+        full_osize = full_q + 2 * full_kv
         local_isize = hidden_size
         local_osize = (local_num_qo + 2 * local_num_kv) * head_dim
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
             output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
             quant_config=quant_config, prefix=prefix,
+            group=group,
+            segments=(
+                ShardPart(full_q),
+                ShardPart(full_kv, max_ways=num_kv_heads),
+                ShardPart(full_kv, max_ways=num_kv_heads),
+            ),
         )
 
 
