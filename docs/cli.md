@@ -205,7 +205,7 @@ ft ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json
 ## ft launch
 
 ```bash
-ft launch {claude,codex,dsh,hermes,openclaw,opencode} [options] [-- <agent args>]
+ft launch {claude,codex,dsh,hermes,openclaw,opencode,pi} [options] [-- <agent args>]
 ```
 
 Discovers the served model via `/v1/models`, writes the agent's provider
@@ -213,9 +213,15 @@ config, installs the agent CLI if missing, then launches it. Cloud API keys
 (`ANTHROPIC_API_KEY`, `OPENAI_API_KEY`, …) are cleared from the child
 environment so the agent cannot silently fall back to a paid endpoint.
 When `/v1/stats` reports `image` among `model.input_modalities`, the written
-config declares the model image-capable, which Codex, OpenCode, OpenClaw and
-dsh require before their image tools and attachments send anything; Claude
+config declares the model image-capable, which Codex, OpenCode, OpenClaw, dsh
+and Pi require before their image tools and attachments send anything; Claude
 Code and Hermes need no declaration.
+
+For Pi it adds a `freetoken` provider to `~/.pi/agent/models.json` and makes it
+the default in `settings.json`. A later plain `pi` uses it too, unless your
+`enabledModels` leaves it out; with a server key, export `FREETOKEN_API_KEY`
+first. Pi's `/thinking` offers the levels the model supports. To use another
+config directory, set `PI_CODING_AGENT_DIR`.
 
 | Flag | Meaning |
 |---|---|
