@@ -4,6 +4,7 @@ import collections
 import contextlib
 import errno
 import gc
+import itertools
 import math
 import os
 from datetime import timedelta
@@ -547,6 +548,8 @@ class Engine:
         _adjust_config(config)
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
+        # two: overlap scheduling launches the next prefill before the previous one is drained
+        self.prefill_started_events = itertools.cycle([torch.cuda.Event(enable_timing=True) for _ in range(2)])
         torch.cuda.set_stream(self.stream)
         self.dtype = config.dtype
         self.config = config  # retained for runtime cache rebuild (rebuild_runtime_cache)
@@ -1571,7 +1574,7 @@ class Engine:
     def forward_batch(self, batch: Batch, args: BatchSamplingArgs) -> ForwardOutput:
         assert torch.cuda.current_stream() == self.stream
         if batch.is_prefill:
-            batch.prefill_started = torch.cuda.Event(enable_timing=True)
+            batch.prefill_started = next(self.prefill_started_events)
             batch.prefill_started.record(self.stream)
         if batch.mm_gather_plan:
             self._run_mm_encoder(batch)
