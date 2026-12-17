@@ -36,6 +36,11 @@ class FusedMoEKernel(MoEKernel):
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
         from freetoken.moe.fused import fused_experts_decode_impl, fused_experts_impl
 
+        if not is_resident(layer) and (packed := layer.offload_cache.bf16_rows) is not None:
+            if not is_prefill:
+                return packed.decode(layer, x, topk_weights, topk_ids, view.tensors)
+            view = ExpertView(packed.prefill(layer.layer_id, view.tensors), n=view.n)
+
         # the resident layer runs the in-place prefill kernel for both phases
         impl = fused_experts_impl if is_prefill or is_resident(layer) else fused_experts_decode_impl
         return impl(x, view.tensors["gate_up"], view.tensors["down"], topk_weights, topk_ids, layer.activation, layer.apply_router_weight_on_input, float(layer.alpha), limit_or_inf(layer))
