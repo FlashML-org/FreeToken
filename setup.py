@@ -30,6 +30,11 @@ def _is_rocm() -> bool:
     return getattr(torch.version, "hip", None) is not None
 
 
+def _is_xpu() -> bool:
+    import torch
+    return getattr(torch.version, "xpu", None) is not None
+
+
 def _rocm_paths() -> tuple[list[str], list[str], str]:
     candidates: list[Path] = []
     if os.getenv("ROCM_HOME"):
@@ -75,9 +80,45 @@ def _cuda_runtime_paths() -> tuple[list[str], list[str]]:
     return [str(cuda_home / "include")], library_dirs
 
 
-IS_ROCM = _is_rocm()
+def _xpu_modules() -> list:
+    from torch.utils.cpp_extension import SyclExtension
 
-if IS_ROCM:
+    # SPIR-V only: the driver builds it for the GPU at load
+    os.environ.setdefault("TORCH_XPU_ARCH_LIST", "")
+    csrc = Path("python/freetoken/kernel/csrc")
+
+    def sycl(name: str, *sources: Path, cxx: tuple[str, ...] = (), **kwargs):
+        # torch appends the device flags to the "sycl" list in place, so the two lists must not be one object
+        compile_args = {"cxx": [*extra_compile, *cxx], "sycl": [*extra_compile]}
+        return SyclExtension(name=f"freetoken.kernel.{name}", sources=[str(s) for s in sources], extra_compile_args=compile_args, **kwargs)
+
+    cpu_moe = csrc / "cpu_moe"
+    return [
+        sycl("_pinned_tensor", csrc / "xpu/pinned_tensor.sycl"),
+        sycl("_fast_index_copy", csrc / "xpu/fast_index_copy.sycl"),
+        sycl(
+            "_cpu_moe", cpu_moe / "cpu_moe_ext.cpp", cpu_moe / "gpu_sync_xpu.sycl",
+            *sorted(p.relative_to(ROOT) for p in (ROOT / cpu_moe / "kernels").glob("*.cpp")),
+            cxx=("-pthread", "-DFREETOKEN_USE_XPU=1"),
+            include_dirs=[KERNEL_INCLUDE, str(ROOT / cpu_moe), str(ROOT / GGML_DIR / "freetoken")],
+        ),
+        Extension(
+            name="freetoken.kernel._host",
+            sources=[str(csrc / "host/radix.cpp")],
+            include_dirs=[KERNEL_INCLUDE, tvm_ffi.libinfo.find_include_path(), tvm_ffi.libinfo.find_dlpack_include_path()],
+            library_dirs=[str(Path(tvm_ffi.libinfo.find_libtvm_ffi()).parent)],
+            libraries=["tvm_ffi"],
+            extra_compile_args=extra_compile,
+        ),
+    ]
+
+
+IS_ROCM = _is_rocm()
+IS_XPU = _is_xpu()
+
+if IS_XPU:
+    extra_compile = ["-O3", "-std=c++20"]
+elif IS_ROCM:
     runtime_include_dirs, runtime_library_dirs, runtime_lib = _rocm_paths()
     runtime_link_args = [f"-Wl,-rpath,{runtime_library_dirs[0]}"]
     # Host sources. BuildExtension supplies the ROCm
@@ -102,7 +143,7 @@ _check_toolchain()
 # ggml-cpu's row kernels for GGUF experts on the CPU MoE executor: one module per x86 variant of llama.cpp's GGML_CPU_ALL_VARIANTS (ggml/src/CMakeLists.txt), freetoken.kernel.ggml_cpu._<variant>.
 # freetoken.kernel.ggml_cpu.select() imports the best one this CPU runs; each module's entry is built without the variant's ISA flags so that check is safe on any CPU.
 GGML_DIR = "python/freetoken/kernel/csrc/ggml"
-GGML_CPU = platform.machine().lower() in ("x86_64", "amd64")
+GGML_CPU = not IS_XPU and platform.machine().lower() in ("x86_64", "amd64")
 _HASWELL = ("SSE42", "AVX", "F16C", "FMA", "AVX2", "BMI2")
 GGML_CPU_VARIANTS = {
     "x64": (),
@@ -247,7 +288,7 @@ class BuildExt(BuildExtension):
 
 setup(
     libraries=ggml_cpu_libraries,
-    ext_modules=[
+    ext_modules=_xpu_modules() if IS_XPU else [
         CppExtension(
             name="freetoken.kernel._pinned_tensor",
             sources=[
