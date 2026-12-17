@@ -113,6 +113,10 @@ def layer_kind_key(fmt: str, options: dict[str, int], hidden: int, inter: int, t
     return f"{fmt}:{hidden}x{inter}:top{top_k}:t{cpu_threads}"
 
 
+# fetch_fraction by device type for layers without a row; on XPU about 0.25 is best for plain decode and 0.15 with MTP
+DEFAULT_FETCH_FRACTION = {"xpu": 0.2}
+
+
 def fetch_fraction(row: dict | None) -> float | None:
     """The hybrid fetch split of a row: of a decode step's expert misses, the fraction to fetch over PCIe so the fetch and the CPU compute finish together.
 

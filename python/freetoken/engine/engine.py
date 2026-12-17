@@ -1214,7 +1214,7 @@ class Engine:
         self._resolve_hybrid_fetch_local(cache)
 
     def _resolve_hybrid_fetch_local(self, cache) -> None:
-        from freetoken.moe.bench_profile import fetch_fraction
+        from freetoken.moe.bench_profile import DEFAULT_FETCH_FRACTION, fetch_fraction
 
         cache.hybrid_max_fetch = 1
         layer_rows = self._profile_layer_rows()
@@ -1224,7 +1224,8 @@ class Engine:
         executor = self.cpu_moe_executor
         keys, labels, rows = layer_rows
         fractions = [fetch_fraction(rows.get(key)) for key in keys]
-        cache.hybrid_fetch_fraction = [f or 0.0 for f in fractions]
+        default = DEFAULT_FETCH_FRACTION.get(self.device.type, 0.0)
+        cache.hybrid_fetch_fraction = [f or default for f in fractions]
         # locked layers fetch the fetch_plan share instead; their own log line lists it
         groups = collections.Counter((labels[l], fractions[l]) for l in range(len(keys)) if l not in cache.locked_hybrid)
         fetched = [f"{f:.1%} on {n} {label} layers" for (label, f), n in groups.items() if f is not None]
@@ -1237,7 +1238,7 @@ class Engine:
             capped = sum(n for (_, f), n in groups.items() if f is None)
             logger.warning_rank0(
                 f"--moe-hybrid-max-fetch auto: no `ft bench bw` row for {capped} MoE layers ({', '.join(missing)}) at "
-                f"{executor.num_threads} CPU threads; using a fixed fetch cap of 1 there. `ft bench bw --model <checkpoint>` benches each layer kind"
+                f"{executor.num_threads} CPU threads; using {f'a fixed share of {default:.0%}' if default else 'a fixed fetch cap of 1'} there. `ft bench bw --model <checkpoint>` benches each layer kind"
             )
         benched_isas = {rows[key].get("cpu_moe_isa") for key, f in zip(keys, fractions) if f is not None} - {None}
         if other := sorted(benched_isas - set(executor.isa.split(","))):
