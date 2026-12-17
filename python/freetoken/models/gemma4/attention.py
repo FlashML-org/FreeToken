@@ -5,10 +5,11 @@ from typing import TYPE_CHECKING
 import torch
 from freetoken.attention import AttentionSpec
 from freetoken.core import get_global_ctx
-from freetoken.layers import BaseOP, GemmaRMSNorm, LinearQKVMerged, LinearReplicated
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, GemmaRMSNorm, LinearColParallel, LinearOProj, LinearQKVMerged
 from freetoken.layers.rotary import get_rope
 from freetoken.models.config import FullAttentionGroupConfig, SWAAttentionGroupConfig
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import div_even, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -30,9 +31,10 @@ class Gemma4Attention(BaseOP):
         if not isinstance(group, (FullAttentionGroupConfig, SWAAttentionGroupConfig)):
             raise ValueError(f"Gemma4Attention does not support {group.kind!r} layers")
         rotary_config = group.rotary_config
+        tp_size = get_parallel().tp.size
         self.head_dim = group.head_dim
-        self.num_kv_heads = group.num_kv_heads
-        self.num_qo_heads = config.num_qo_heads
+        self.num_kv_heads = div_even(group.num_kv_heads, tp_size, allow_replicate=True)
+        self.num_qo_heads = div_even(config.num_qo_heads, tp_size)
         self.k_eq_v = isinstance(group, FullAttentionGroupConfig) and group.k_eq_v
         # the pool maps the same pairs, so a shared layer reads the rows of the slab it maps onto
         sources = dict(config.kv_shared_layers)
@@ -44,25 +46,26 @@ class Gemma4Attention(BaseOP):
 
         self.q_dim = self.num_qo_heads * self.head_dim
         self.kv_dim = self.num_kv_heads * self.head_dim
+        full_q_dim = config.num_qo_heads * self.head_dim
         if self.kv_shared:
-            self.q_proj = LinearReplicated(
-                config.hidden_size, self.q_dim, has_bias=False,
+            self.q_proj = LinearColParallel(
+                config.hidden_size, full_q_dim, has_bias=False,
                 quant_config=config.quant, prefix=f"{prefix}.q_proj",
             )
         else:
             self.qkv_proj = LinearQKVMerged(
                 config.hidden_size,
                 self.head_dim,
-                self.num_qo_heads,
-                self.num_kv_heads,
+                config.num_qo_heads,
+                group.num_kv_heads,
                 has_bias=False,
                 quant_config=config.quant,
                 prefix=f"{prefix}.qkv_proj",
             )
             self.k_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)
             self.v_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps, with_scale=False)
-        self.o_proj = LinearReplicated(
-            self.q_dim, config.hidden_size, has_bias=False,
+        self.o_proj = LinearOProj(
+            full_q_dim, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
         self.q_norm = GemmaRMSNorm(self.head_dim, eps=config.rms_norm_eps)

@@ -35,6 +35,11 @@ DSH_API_KEY = "freetoken"
 DSH_MIN_NODE = (22, 19)  # dsh's floor; its npm package declares no engines gate
 DSH_LAUNCH_SETTINGS_NAME = "freetoken-launch.settings.yaml"
 DSH_LAUNCH_PATCH_NAME = "freetoken-launch.cordis.patch.yml"
+PI_PROVIDER = "freetoken"
+PI_PROVIDER_NAME = "FreeToken"
+PI_MIN_NODE = (22, 19)
+PI_SUBCOMMANDS = {"auth", "config", "install", "list", "mcp", "remove", "uninstall", "update"}
+PI_THINKING_LEVELS = ("minimal", "low", "medium", "high", "xhigh", "max")
 CLOUD_PROVIDER_API_KEY_ENV = (
     "ANTHROPIC_API_KEY",
     "ANTHROPIC_OAUTH_TOKEN",
@@ -126,6 +131,11 @@ AGENT_INSTALLERS = {
         argv=("npm", "install", "--global", "@deepseek-ai/dsh"),
         dependencies=("npm", "node"),
     ),
+    "pi": AgentInstaller(
+        display_name="Pi",
+        argv=("npm", "install", "--global", "--ignore-scripts", "@earendil-works/pi-coding-agent"),
+        dependencies=("npm", "node"),
+    ),
 }
 
 
@@ -199,6 +209,17 @@ def _input_modalities(stats_model: dict[str, object]) -> tuple[str, ...]:
     raw = stats_model.get("input_modalities")
     extra = [m for m in raw if isinstance(m, str) and m != "text"] if isinstance(raw, list) else []
     return ("text", *extra)
+
+
+def _thinking_gears(server: ServerURL, api_key: str | None) -> tuple[str, ...]:
+    """Thinking states and effort names the model takes; empty before the first /v1/models request."""
+    try:
+        payload = _get_json(f"{server.origin}/v1/cache/status", api_key)
+    except (HTTPError, URLError, HTTPException, OSError, TimeoutError, ValueError):
+        return ()
+    for key in ("geometry", "reasoning", "gears"):
+        payload = payload.get(key) if isinstance(payload, dict) else None
+    return tuple(g for g in payload if isinstance(g, str)) if isinstance(payload, list) else ()
 
 
 def discover_server_model(server: ServerURL, api_key: str | None) -> ServedModel:
@@ -750,7 +771,7 @@ def _dsh_home() -> Path:
     return Path(home).expanduser() if home else Path.home() / ".dsh"
 
 
-def _warn_dsh_node_version() -> None:
+def _warn_node_version(agent: str, minimum: tuple[int, int]) -> None:
     node = shutil.which("node")
     if node is None:
         return
@@ -762,10 +783,10 @@ def _warn_dsh_node_version() -> None:
         version = (int(parts[0]), int(parts[1]) if len(parts) > 1 else 0)
     except (OSError, ValueError, subprocess.SubprocessError):
         return
-    if version < DSH_MIN_NODE:
-        floor = ".".join(str(part) for part in DSH_MIN_NODE)
+    if version < minimum:
+        floor = ".".join(str(part) for part in minimum)
         print(
-            f"warning: dsh requires Node.js >={floor} and node reports {raw}.",
+            f"warning: {agent} requires Node.js >={floor} and node reports {raw}.",
             file=sys.stderr,
         )
 
@@ -786,7 +807,7 @@ def prepare_dsh(ctx: LaunchContext) -> CommandSpec:
     if not ctx.dry_run:
         import yaml  # ships with transformers (a core dependency); only needed on this path
 
-        _warn_dsh_node_version()
+        _warn_node_version("dsh", DSH_MIN_NODE)
         # Preserve state dsh itself writes back into the active settings doc
         # (model re-picks, onboarding acks); only our two sections are re-pinned.
         config: dict[str, object] = {}
@@ -844,6 +865,94 @@ def prepare_dsh(ctx: LaunchContext) -> CommandSpec:
     return CommandSpec(argv=argv, env=env, unset_env=CLOUD_PROVIDER_API_KEY_ENV)
 
 
+def _pi_agent_dir() -> Path:
+    agent_dir = os.environ.get("PI_CODING_AGENT_DIR")
+    return Path(agent_dir).expanduser() if agent_dir else Path.home() / ".pi" / "agent"
+
+
+def _load_pi_config(path: Path) -> dict[str, object]:
+    if not path.exists():
+        return {}
+    try:
+        value = json.loads(path.read_text(encoding="utf-8-sig").strip() or "{}")
+    except ValueError as exc:
+        # Pi accepts comments in models.json; a rewrite from {} would drop the user's providers
+        raise RuntimeError(f"Cannot update {path}: it is not plain JSON ({exc})") from exc
+    if not isinstance(value, dict):
+        raise RuntimeError(f"Cannot update {path}: expected a JSON object")
+    return value
+
+
+def _pi_thinking_level_map(gears: tuple[str, ...]) -> dict[str, str | None]:
+    """The reasoning_effort Pi sends per level; None hides the level."""
+    levels = {level: level if level in gears else None for level in PI_THINKING_LEVELS}
+    if not any(levels.values()):
+        # on/off only: any effort turns thinking on
+        levels["high"] = "high"
+    return {"off": "none" if "off" in gears or "none" in gears else None, **levels}
+
+
+def _pi_model_entry(
+    ctx: LaunchContext, model_id: str, gears: tuple[str, ...]
+) -> dict[str, object]:
+    entry: dict[str, object] = {
+        "id": model_id,
+        "name": model_id,
+        "reasoning": bool(gears),
+        "input": ["text", "image"] if _accepts_images(ctx) else ["text"],
+        "contextWindow": _context_window(ctx),
+        "maxTokens": _max_output_tokens(ctx),
+    }
+    if gears:
+        entry["thinkingLevelMap"] = _pi_thinking_level_map(gears)
+    return entry
+
+
+def prepare_pi(ctx: LaunchContext) -> CommandSpec:
+    """Pi (pi.dev): a `freetoken` provider in models.json, made the default in settings.json."""
+    args = ctx.extra_args
+    if "--agent-dir" in args:
+        raise RuntimeError("Set PI_CODING_AGENT_DIR instead of passing --agent-dir to Pi")
+    if not ctx.dry_run:
+        _warn_node_version("pi", PI_MIN_NODE)
+        models_path = _pi_agent_dir() / "models.json"
+        settings_path = _pi_agent_dir() / "settings.json"
+        config, settings = _load_pi_config(models_path), _load_pi_config(settings_path)
+
+        gears = _thinking_gears(ctx.server, ctx.api_key)
+        provider = _dict_child(_dict_child(config, "providers"), PI_PROVIDER)
+        old_models = provider.get("models")
+        old_by_id = {
+            m["id"]: m
+            for m in (old_models if isinstance(old_models, list) else [])
+            if isinstance(m, dict) and isinstance(m.get("id"), str)
+        }
+        provider.update(
+            name=PI_PROVIDER_NAME,
+            baseUrl=ctx.server.openai_base_url,
+            api="openai-completions",
+            # Pi expands $NAME, so the key stays out of the file
+            apiKey=f"${API_KEY_ENV}" if ctx.api_key else "freetoken",
+            models=[
+                {**old_by_id.get(model_id, {}), **_pi_model_entry(ctx, model_id, gears)}
+                for model_id in _ordered_model_ids(ctx)
+            ],
+        )
+        settings["defaultProvider"] = PI_PROVIDER
+        settings["defaultModel"] = ctx.model.model_id
+        _write_json_with_backup(models_path, config)
+        _write_json_with_backup(settings_path, settings)
+
+    # A resumed session or a project's .pi/settings.json overrides the default model, but not these flags.
+    if not PI_SUBCOMMANDS & set(args[:1]) and not {"--provider", "--model", "--models"} & set(args):
+        args = ["--provider", PI_PROVIDER, "--model", ctx.model.model_id, *args]
+    return CommandSpec(
+        argv=["pi", *args],
+        env={API_KEY_ENV: ctx.api_key} if ctx.api_key else {},
+        unset_env=CLOUD_PROVIDER_API_KEY_ENV,
+    )
+
+
 PREPARERS = {
     "codex": prepare_codex,
     "claude": prepare_claude,
@@ -851,6 +960,7 @@ PREPARERS = {
     "openclaw": prepare_openclaw,
     "hermes": prepare_hermes,
     "dsh": prepare_dsh,
+    "pi": prepare_pi,
 }
 
 
@@ -929,6 +1039,19 @@ def _agent_binary_filename(binary: str) -> str:
     return binary
 
 
+def _npm_global_bin() -> list[Path]:
+    npm = shutil.which("npm")
+    if npm is None:
+        return []
+    try:
+        prefix = subprocess.run(
+            [npm, "prefix", "--global"], capture_output=True, text=True, timeout=10
+        ).stdout.strip()
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [Path(prefix) / "bin"] if prefix else []
+
+
 def _agent_binary_fallbacks(agent: str, binary: str) -> list[Path]:
     home = Path.home()
     filename = _agent_binary_filename(binary)
@@ -945,8 +1068,8 @@ def _agent_binary_fallbacks(agent: str, binary: str) -> list[Path]:
         return [home / ".npm-global" / "bin" / filename]
     if agent == "hermes":
         return [home / ".local" / "bin" / filename]
-    if agent == "dsh":
-        return [home / ".npm-global" / "bin" / filename]
+    if agent in ("dsh", "pi"):
+        return [d / filename for d in (home / ".npm-global" / "bin", *_npm_global_bin())]
     return []
 
 

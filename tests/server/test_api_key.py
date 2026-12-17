@@ -104,13 +104,13 @@ def test_dry_run_prints_a_placeholder_instead_of_the_key(agent, monkeypatch, cap
     assert launch.main([agent, "--dry-run", "--api-key", key]) == 0
     out = capsys.readouterr().out
     assert key not in out and json.dumps(key)[1:-1] not in out
-    if agent in ("claude", "codex", "dsh", "opencode"):
+    if agent in ("claude", "codex", "dsh", "opencode", "pi"):
         assert "<api-key>" in out
 
 
 def test_dsh_keeps_the_key_out_of_the_variable_its_web_search_reads(monkeypatch, tmp_path):
     monkeypatch.setenv("DSH_HOME", str(tmp_path))
-    monkeypatch.setattr(launch, "_warn_dsh_node_version", lambda: None)
+    monkeypatch.setattr(launch, "_warn_node_version", lambda *_: None)
     ctx = launch.LaunchContext(
         server=launch.resolve_server_url("http://127.0.0.1:1919"),
         model=launch.ServedModel(model_id="m", models=["m"], context_length=8192),
@@ -144,3 +144,31 @@ def test_config_files_holding_the_key_are_owner_only(agent, monkeypatch, tmp_pat
     written = [p for p in tmp_path.rglob("*") if p.is_file() and "sk-" in p.read_text()]
     assert len(written) == 2
     assert all(stat.S_IMODE(p.stat().st_mode) == 0o600 for p in written)
+
+
+def test_pi_keeps_user_config_and_writes_no_key(monkeypatch, tmp_path):
+    monkeypatch.setenv("PI_CODING_AGENT_DIR", str(tmp_path))
+    monkeypatch.setattr(launch, "_warn_node_version", lambda *_: None)
+    ctx = launch.LaunchContext(
+        server=launch.resolve_server_url("http://127.0.0.1:1919"),
+        model=launch.ServedModel(model_id="m", models=["m"], context_length=8192),
+        extra_args=[],
+        dry_run=False,
+        api_key=KEY,
+    )
+    monkeypatch.setattr(launch, "_thinking_gears", lambda *_: ())
+    models, settings = tmp_path / "models.json", tmp_path / "settings.json"
+    models.write_text('{"providers": {"other": {"baseUrl": "http://other/v1"}}}')
+    settings.write_text('{"theme": "dark"}')
+    assert launch.prepare_pi(ctx).env["FREETOKEN_API_KEY"] == KEY
+    providers = json.loads(models.read_text())["providers"]
+    assert providers["other"] == {"baseUrl": "http://other/v1"}
+    assert "freetoken" in providers
+    assert not any(KEY in p.read_text() for p in tmp_path.iterdir())
+    assert json.loads(settings.read_text())["theme"] == "dark"
+
+    commented = '{"providers": {} // mine\n}'
+    models.write_text(commented)
+    with pytest.raises(RuntimeError, match="models.json"):
+        launch.prepare_pi(ctx)
+    assert models.read_text() == commented

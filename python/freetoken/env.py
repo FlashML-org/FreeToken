@@ -71,6 +71,8 @@ class EnvClassSingleton:
     FLASHINFER_USE_TENSOR_CORES = EnvOption()
     DISABLE_OVERLAP_SCHEDULING = EnvBool(False)
     PYNCCL_MAX_BUFFER_SIZE = EnvMem(1024**3)
+    # PyNCCL symmetric window: 1 = always register, 0 = never register, unset = auto (full NVLink only)
+    PYNCCL_SYMMETRIC = EnvOption()
     # GatedDeltaNet recurrent (SSM) state dtype: float32 (default) | bfloat16 | float16; --mamba-ssm-cache-dtype overrides it.
     # fp32 matches the Qwen3.x configs (mamba_ssm_dtype); fp16/bf16 halves the GDN state
     # pool at some precision cost on the long recurrence (mirrors SGLang's mamba_ssm_dtype).

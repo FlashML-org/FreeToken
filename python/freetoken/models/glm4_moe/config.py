@@ -1,8 +1,12 @@
 from __future__ import annotations
 
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from freetoken.models.blocks import validate_gqa_parallel
 from freetoken.models.config import ModelConfig, RotaryConfig, detect_expert_quant
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 def _rope_params(hf_config: Any) -> dict:
@@ -90,4 +94,13 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["parse_config"]
+def validate_parallel(tp: ParallelGroup, model_config: ModelConfig, model_path: str | None = None) -> None:
+    """Validate GLM-4 MoE's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    if tp.size == 1:
+        return
+    shared = model_config.moe_intermediate_size * max(1, model_config.n_shared_experts)
+    extra = {f"the {shared}-wide shared expert": shared % tp.size == 0} if shared > 0 else None
+    validate_gqa_parallel(tp, model_config, model_path, extra_splits=extra)
+
+
+__all__ = ["parse_config", "validate_parallel"]

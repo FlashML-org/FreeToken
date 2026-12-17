@@ -76,8 +76,6 @@ def iter_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     if not include_non_moe:
         return  # dense model: there is no experts-only pass
-    if get_tp_info().size > 1:
-        raise NotImplementedError("muse_glimmer weight loading currently supports TP=1 only")
 
     if detect_compressed_tensors_nvfp4(cached_load_hf_config(model_path)):
         yield from _iter_weights_compressed_tensors(model_path, device, include_vision)

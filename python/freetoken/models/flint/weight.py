@@ -6,10 +6,9 @@ from typing import Iterator
 import safetensors
 import torch
 
-from freetoken.distributed import get_tp_info
 from freetoken.models.loader import (
     MergeRule, drop_page_cache, iter_merged_tensors, iter_stacked_experts,
-    iter_weight_files, safetensors_weight_map, shard_tensor,
+    iter_weight_files, safetensors_weight_map,
 )
 from freetoken.models.nvfp4_banks import Nvfp4ExpertSourceSpec
 from freetoken.utils import cached_load_hf_config, download_hf_weight
@@ -48,7 +47,6 @@ def iter_weights(
     config = parse_config(cached_load_hf_config(model_path))
     if include_moe_experts and config.expert_quant != "none":
         raise ValueError("Flint NVFP4 uses the offload, cpu or hybrid MoE strategy")
-    tp = get_tp_info()
     names = safetensors_weight_map(model_path)
 
     def tensors():
@@ -59,12 +57,8 @@ def iter_weights(
                     if (expert and not include_moe_experts) or (not expert and not include_non_moe):
                         continue
                     raw = reader.get_tensor(name)
-                    if name.endswith(".softmax_offset"):
-                        raw = raw.chunk(tp.size)[tp.rank].float()
-                    elif name.endswith(".expert_bias"):
+                    if name.endswith((".softmax_offset", ".expert_bias")):
                         raw = raw.float()
-                    else:
-                        raw = shard_tensor(name, raw, rank=tp.rank, world_size=tp.size, num_kv_heads=config.num_kv_heads)
                     yield name, raw
             drop_page_cache(file)
         if include_non_moe:
