@@ -52,6 +52,7 @@ class PackedExperts:
                 changed.append((role, i, source))
                 dest = source.view(torch.int32).flatten()[:rows.numel()].view_as(rows)
                 bank[i] = dest.copy_(rows)
+                del rows
                 self.tables[role].append((extra, expand, gemv))
         return True
 
