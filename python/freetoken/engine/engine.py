@@ -983,7 +983,7 @@ class Engine:
                 and config.tp_info.size == 1 and not self.split_experts and config.moe_cache_scope == "unified"
                 and config.dtype == torch.bfloat16 and not config.use_dummy_weight and method is not None
                 and method.kind is QuantKind.NONE and config.speculative_algorithm is None
-                and not method.cfg.apply_router_weight_on_input and not method.cfg.has_bias
+                and not any(layer.apply_router_weight_on_input or layer.has_bias for layer in iter_offload_moe_layers(self.model))
                 and layer_methods is None and not cpu_layer_ids and decode_target == "gpu" and staging is None):
             from freetoken.moe.bf16_rows import pack_experts
 
