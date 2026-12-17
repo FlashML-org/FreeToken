@@ -20,6 +20,7 @@ from freetoken.models.qwen4_exp.weight import (
     _DenseReader,
     iter_weights,
     load_ple_table,
+    load_ple_table_chunks,
     nvfp4_expert_spec,
 )
 from freetoken.models.register import get_model_spec
@@ -407,6 +408,18 @@ def test_load_ple_table_concatenates_shards_in_index_order(checkpoint):
                            raw[f"{prefix}.shard_{shard}.weight"].view(torch.uint8))
     assert table.weight_scale.dtype is torch.bfloat16
     assert float(table.weight_scale) == 0.125
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs cuda")
+def test_load_ple_table_chunks_match_the_table(checkpoint):
+    folder, _raw = checkpoint
+    args = SimpleNamespace(split_ngram_parts=NGRAM_SHARDS, ngram_head_dim=NGRAM_DIM)
+    table = load_ple_table(folder, args, pin=False)
+    # 3 of the 4 shards per chunk, so the last chunk is short
+    chunks, rows_per_chunk, scale = load_ple_table_chunks(folder, args, max_chunk_bytes=3 * NGRAM_ROWS * NGRAM_DIM)
+    assert [c.shape[0] for c in chunks] == [rows_per_chunk, NGRAM_ROWS] and rows_per_chunk == 3 * NGRAM_ROWS
+    assert torch.equal(torch.cat([c.view(torch.uint8) for c in chunks]), table.tensor.view(torch.uint8))
+    assert torch.equal(scale, table.weight_scale)
 
 
 def test_load_ple_table_reads_an_unscaled_bf16_table(tmp_path):
