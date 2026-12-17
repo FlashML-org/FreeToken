@@ -117,12 +117,12 @@ __device__ __forceinline__ float dot64(uint4 a, uint4 b) {
 
 template <int N, int K, bool Down>
 __global__ void row_gemv(const Word *rows, const Word *extra, const uint4 *x, const int *slots,
-                         const float *weights, Bits *out, size_t top_k) {
+                         const float *weights, Bits *out) {
   constexpr Word tiles = N * K / 256;
-  const Word route = blockIdx.y, lane = threadIdx.x % 8;
+  const Word route = blockIdx.z * gridDim.y + blockIdx.y, lane = threadIdx.x % 8;
   const Word row = blockIdx.x * 16 + threadIdx.x / 8;
   rows += size_t(slots[route]) * tiles * 97;
-  x += (Down ? route : route / top_k) * (K / 8) + lane;
+  x += (Down ? size_t(route) : size_t(blockIdx.z)) * (K / 8) + lane;
   float sum = 0;
 #pragma unroll 4
   for (int j = 0; j < K / 64; ++j) {
