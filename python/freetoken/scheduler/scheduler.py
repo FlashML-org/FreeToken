@@ -29,6 +29,7 @@ from freetoken.utils import (
     load_tokenizer,
     load_toolcall_anchor_id,
 )
+from freetoken.utils.device import DEVICE_TYPE
 
 from .cache import CacheManager
 from .config import SchedulerConfig
@@ -79,7 +80,7 @@ class Scheduler(SchedulerIOMixin):
         self.engine_stream_ctx = torch.cuda.stream(self.engine.stream)
         torch.cuda.set_stream(self.stream)
         # sent on the readiness ack for /v1/stats gpus; a list so TP can add one entry per rank
-        self.gpus = [gpu_identity(self.device.index)] if self.device.type == "cuda" else []
+        self.gpus = [gpu_identity(self.device.index)] if self.device.type == DEVICE_TYPE else []
 
         # initialize other managers
         self.table_manager = TableManager(config.max_running_req, self.engine.page_table)
@@ -463,7 +464,7 @@ class Scheduler(SchedulerIOMixin):
         # the last committed token is pending at cached_len, like a decode step's sampled token
         table, pos, last = torch.tensor(
             [(r.table_idx, r.cached_len, n - 1) for r, n in zip(batch.reqs, counts)],
-            dtype=torch.int64, pin_memory=self.device.type == "cuda",
+            dtype=torch.int64, pin_memory=self.device.type == DEVICE_TYPE,
         ).to(self.device, non_blocking=True).unbind(1)
         self.token_pool[table, pos] = output.next_tokens_gpu.gather(1, last.unsqueeze(1)).squeeze(1).to(self.token_pool.dtype)
         for req in finished:
@@ -557,7 +558,7 @@ class Scheduler(SchedulerIOMixin):
         """Bytes this engine process holds on the GPU (torch's reserved caching-allocator
         pool: weights + KV + MoE cache + graphs). 0 on CPU. No device sync.
         Re-read once per GPU_MEM_REFRESH_INTERVAL: memory_reserved builds the whole allocator stats dict (~140 us)."""
-        if self.device.type != "cuda":
+        if self.device.type != DEVICE_TYPE:
             return 0
         now = time.monotonic()
         if now - self.gpu_mem_read_at >= GPU_MEM_REFRESH_INTERVAL:
