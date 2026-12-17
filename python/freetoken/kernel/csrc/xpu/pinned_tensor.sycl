@@ -1,0 +1,46 @@
+#include <ATen/EmptyTensor.h>
+#include <c10/xpu/XPUFunctions.h>
+#include <sycl/sycl.hpp>
+#include <torch/extension.h>
+
+namespace {
+
+constexpr size_t kPage = 4096;
+
+torch::Tensor alloc(at::IntArrayRef sizes, at::IntArrayRef strides, at::ScalarType dtype) {
+  const size_t bytes = std::max<size_t>(at::detail::computeStorageNbytes(sizes, strides, c10::elementSize(dtype)), 1);
+  // the context torch's queues use, so kernels and torch copies see the memory as pinned
+  const sycl::context ctx = c10::xpu::get_device_context();
+  void* ptr = sycl::aligned_alloc_host(kPage, bytes, ctx);
+  TORCH_CHECK(ptr != nullptr, "sycl::aligned_alloc_host failed for ", bytes, " bytes (device max_mem_alloc_size ",
+              c10::xpu::get_raw_device(c10::xpu::current_device()).get_info<sycl::info::device::max_mem_alloc_size>(), ")");
+  return torch::from_blob(ptr, sizes, strides, [ctx](void* p) { sycl::free(p, ctx); },
+                          torch::TensorOptions().dtype(dtype).device(torch::kCPU));
+}
+
+torch::Tensor create_pinned_tensor_like(const torch::Tensor& input) {
+  TORCH_CHECK(input.device().is_cpu(), "Input tensor must be on CPU");
+  TORCH_CHECK(input.layout() == torch::kStrided, "Input tensor must have strided layout");
+  return alloc(input.sizes(), input.strides(), input.scalar_type());
+}
+
+torch::Tensor alloc_pinned_tensor(std::vector<int64_t> sizes, at::ScalarType dtype) {
+  for (const int64_t s : sizes) TORCH_CHECK(s >= 0, "Sizes must be non-negative");
+  return alloc(sizes, c10::contiguous_strides(sizes), dtype);
+}
+
+// a USM host pointer is the same address on the host and the device
+bool host_ptr_identity() { return true; }
+int64_t host_device_ptr(int64_t host_ptr) { return host_ptr; }
+
+void host_register(int64_t, int64_t) { TORCH_CHECK(false, "SYCL cannot pin existing host memory; allocate it with alloc_pinned_tensor"); }
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
+  m.def("create_pinned_tensor_like", &create_pinned_tensor_like);
+  m.def("alloc_pinned_tensor", &alloc_pinned_tensor);
+  m.def("host_ptr_identity", &host_ptr_identity);
+  m.def("host_device_ptr", &host_device_ptr);
+  m.def("host_register", &host_register);
+}

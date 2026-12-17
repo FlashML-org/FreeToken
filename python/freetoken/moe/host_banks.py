@@ -31,6 +31,7 @@ from enum import Enum
 import torch
 
 from freetoken.utils import init_logger
+from freetoken.utils.device import is_xpu
 
 logger = init_logger(__name__)
 
@@ -101,7 +102,7 @@ def born_pinned_default() -> bool:
     env = _env_born_pinned()
     if env is not None:
         return env
-    return False
+    return is_xpu()  # SYCL cannot pin memory that already exists
 
 
 class HostBank:
@@ -119,7 +120,7 @@ class HostBank:
         if backing is None:
             plan = _requested_residency
             # a plan with non-pinned labels vetoes born-pinned: cudaHostAlloc spends the pin quota the plan exists to save
-            born = _env_born_pinned() and (plan is None or not plan.has_unpinned)
+            born = born_pinned_default() and (plan is None or not plan.has_unpinned)
             backing = "cuda" if born else "mmap"
         assert backing in ("mmap", "cuda"), backing
         elsize = torch.empty((), dtype=dtype).element_size()
