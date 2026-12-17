@@ -905,6 +905,71 @@ def test_nextn_expert_banks_fill_the_drafts_resident_moe(tmp_path):
     assert _same(down, raw["ffn_down_exps"].to(torch.bfloat16))
 
 
+@pytest.mark.parametrize("ggml_type", [BF16, Q8_0], ids=["bf16", "q8_0"])
+def test_merged_gdn_tensors_load_like_split_ones(tmp_path, ggml_type):
+    """A file with the GDN qkv|gate and beta|alpha merged fills the same state dict as one with them split, bytes and
+    dtypes included, and the quant lookup names the merged tensor. Red without the merged names in to_gguf or the GDN reader;
+    a split at the wrong row or in the wrong order loads without error but differs here."""
+    from freetoken.models.gguf.reader import gguf_tensor_index
+    from freetoken.models.qwen3_5_moe.gguf import iter_gguf_weights
+
+    def write_trunk(path, merged: bool) -> str:
+        """A dense qwen35 GGUF: block 0 GDN, block 1 attention. ``merged`` writes the GDN qkv|gate and beta|alpha as one tensor
+        each, rows concatenated, as llama.cpp's current converter does (ggml-org/Qwen3.6-27B-GGUF); older files keep them split."""
+        torch.manual_seed(5)
+        raw = {"token_embd": torch.randn(V, H), "output": torch.randn(V, H)}
+        for blk in (0, 1):
+            raw.update({f"blk.{blk}.ffn_gate": torch.randn(I, H), f"blk.{blk}.ffn_up": torch.randn(I, H), f"blk.{blk}.ffn_down": torch.randn(H, I)})
+        raw.update({
+            "blk.0.attn_qkv": torch.randn(2 * KH * HD + VH * HD, H), "blk.0.attn_gate": torch.randn(VH * HD, H),
+            "blk.0.ssm_beta": torch.randn(VH, H), "blk.0.ssm_alpha": torch.randn(VH, H), "blk.0.ssm_out": torch.randn(H, VH * HD),
+            "blk.1.attn_q": torch.randn(2 * QH * AHD, H), "blk.1.attn_k": torch.randn(KVH * AHD, H),
+            "blk.1.attn_v": torch.randn(KVH * AHD, H), "blk.1.attn_output": torch.randn(H, QH * AHD),
+        })
+        if merged:
+            for into, (first, second) in (("attn_qkv_gate", ("attn_qkv", "attn_gate")), ("ssm_beta_alpha", ("ssm_beta", "ssm_alpha"))):
+                raw[f"blk.0.{into}"] = torch.cat([raw.pop(f"blk.0.{first}"), raw.pop(f"blk.0.{second}")])
+        tensors = {f"{name}.weight": (ggml_type, tuple(reversed(t.shape)), _gguf_bytes(t, ggml_type)) for name, t in raw.items()}
+        floats = {"output_norm.weight": torch.randn(H), "blk.0.ssm_conv1d.weight": torch.randn(2 * KH * HD + VH * HD, 4),
+                  "blk.0.ssm_a": -torch.rand(VH) - 0.5, "blk.0.ssm_dt.bias": torch.randn(VH), "blk.0.ssm_norm.weight": torch.randn(HD),
+                  "blk.1.attn_q_norm.weight": torch.randn(AHD), "blk.1.attn_k_norm.weight": torch.randn(AHD)}
+        for blk in (0, 1):
+            floats.update({f"blk.{blk}.attn_norm.weight": torch.randn(H), f"blk.{blk}.post_attention_norm.weight": torch.randn(H)})
+        tensors.update({name: (F32, tuple(reversed(t.shape)), _gguf_bytes(t, F32)) for name, t in floats.items()})
+        kv = {
+            "block_count": 2, "context_length": 4096, "embedding_length": H, "feed_forward_length": I,
+            "attention.head_count": QH, "attention.head_count_kv": KVH, "attention.key_length": AHD, "attention.value_length": AHD,
+            "attention.layer_norm_rms_epsilon": 1e-6, "rope.freq_base": 10000000.0, "rope.dimension_count": AHD // 4,
+            "rope.dimension_sections": [2, 3, 3, 0], "full_attention_interval": 2, "ssm.conv_kernel": 4, "ssm.state_size": HD,
+            "ssm.group_count": KH, "ssm.time_step_rank": VH, "ssm.inner_size": VH * HD,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_gguf(path, "qwen35", kv, tensors)
+        return str(path)
+
+    split = write_trunk(tmp_path / "split" / "m.gguf", merged=False)
+    merged = write_trunk(tmp_path / "merged" / "m.gguf", merged=True)
+    assert "blk.0.attn_qkv_gate.weight" in gguf_tensor_index(merged) and "blk.0.attn_qkv.weight" in gguf_tensor_index(split)
+    got = {}
+    for path in (split, merged):
+        got[path] = {n: t.clone() for n, t in iter_gguf_weights(path, torch.device("cpu"), include_moe_experts=False, include_non_moe=True)}
+    assert set(got[split]) == set(got[merged])
+    for name, tensor in got[split].items():
+        assert _same(got[merged][name], tensor), name
+    gdn = "model.layers.0.linear_attn"
+    assert f"{gdn}.in_proj{'' if ggml_type == BF16 else '_qkvz'}.weight" in got[merged]
+    from freetoken.layers.quantization.scheme import gguf_types
+
+    spec = get_model_spec("Qwen3_5GGUFForCausalLM")
+    for module in ("in_proj_qkvz", "in_proj_ba", "in_proj"):
+        found = []
+        for path in (split, merged):
+            scheme = checkpoint_quant_config(path, cached_load_hf_config(path), spec).scheme_for(f"{gdn}.{module}")
+            found.append(None if scheme is None else gguf_types(scheme))
+        assert found[0] == found[1], (module, found)
+        assert (found[0] is None) == (ggml_type == BF16), (module, found)
+
+
 def test_a_no_mtp_gguf_refusal_names_the_two_causes(tmp_path):
     from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
 
