@@ -1,6 +1,7 @@
 """INT8 W8A16 dense linear with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``).
 
 ``weight [N, K]`` int8, ``weight_scale [N, K//32]`` bf16, dequant ``w * scale``. Paths by the number of rows M:
+on Intel XPU with M <= 4 and K % 256 == 0 the XPU GEMV, unless its table keeps the rows kernel;
 on gfx11 / gfx120 with bf16 ``x`` and M <= 8 the streaming kernel (dot2 on the raw int8 values, scale times each 8-element partial sum),
 else the rows kernel (M <= 2, M <= 4 on gfx12, CUDA-core FMA over a weight tile held in registers), a tensor-core GEMM template, and from M = 4096 cuBLAS on a dequantized copy (weights up to 2^26 elements).
 Every path but the streaming kernel rounds ``w * scale`` to x's dtype before the product.
@@ -16,6 +17,7 @@ import triton
 import triton.language as tl
 
 from freetoken.utils.arch import get_rocm_gfx_arch, is_sm90_supported
+from freetoken.utils.device import is_xpu
 
 GROUP = 32
 
@@ -437,6 +439,83 @@ def _gemm_config(M: int, N: int, K: int) -> tuple[int, int, int, int, int, int]:
     return bm, bn, bk, split, 8 if bm == 32 and split > 1 else 4, 2
 
 
+@triton.jit
+def _gemv_xpu_kernel(
+    x_ptr, w_ptr, s_ptr, y_ptr, N, K, stride_xm, stride_wn, stride_sn, stride_ym,
+    M: tl.constexpr, BLOCK_N: tl.constexpr, BLOCK_K: tl.constexpr,
+):
+    """BLOCK_N rows per program, a K loop of BLOCK_K: keeps a streaming tile per step instead of the whole row in registers."""
+    offs_n = tl.program_id(0) * BLOCK_N + tl.arange(0, BLOCK_N)
+    n_mask = offs_n < N
+    rows = offs_n.to(tl.int64)[:, None]
+    offs_k = tl.arange(0, BLOCK_K)
+    offs_g = tl.arange(0, BLOCK_K // 32)
+    acc0 = tl.zeros((BLOCK_N,), tl.float32)
+    acc1 = tl.zeros((BLOCK_N,), tl.float32)
+    acc2 = tl.zeros((BLOCK_N,), tl.float32)
+    acc3 = tl.zeros((BLOCK_N,), tl.float32)
+    for k0 in range(0, K, BLOCK_K):
+        w = tl.load(w_ptr + rows * stride_wn + k0 + offs_k[None, :], mask=n_mask[:, None], other=0)
+        s = tl.load(s_ptr + rows * stride_sn + k0 // 32 + offs_g[None, :], mask=n_mask[:, None], other=0.0)
+        wf = tl.reshape(tl.reshape(w.to(tl.float32), (BLOCK_N, BLOCK_K // 32, 32)) * s.to(tl.float32)[:, :, None], (BLOCK_N, BLOCK_K))
+        # round w * scale to x's dtype first, like the other paths
+        wf = wf.to(y_ptr.dtype.element_ty).to(tl.float32)
+        acc0 += tl.sum(wf * tl.load(x_ptr + k0 + offs_k).to(tl.float32)[None, :], axis=1)
+        if M > 1:
+            acc1 += tl.sum(wf * tl.load(x_ptr + stride_xm + k0 + offs_k).to(tl.float32)[None, :], axis=1)
+        if M > 2:
+            acc2 += tl.sum(wf * tl.load(x_ptr + 2 * stride_xm + k0 + offs_k).to(tl.float32)[None, :], axis=1)
+        if M > 3:
+            acc3 += tl.sum(wf * tl.load(x_ptr + 3 * stride_xm + k0 + offs_k).to(tl.float32)[None, :], axis=1)
+    tl.store(y_ptr + offs_n, acc0.to(y_ptr.dtype.element_ty), mask=n_mask)
+    if M > 1:
+        tl.store(y_ptr + stride_ym + offs_n, acc1.to(y_ptr.dtype.element_ty), mask=n_mask)
+    if M > 2:
+        tl.store(y_ptr + 2 * stride_ym + offs_n, acc2.to(y_ptr.dtype.element_ty), mask=n_mask)
+    if M > 3:
+        tl.store(y_ptr + 3 * stride_ym + offs_n, acc3.to(y_ptr.dtype.element_ty), mask=n_mask)
+
+
+# Arc Pro B70, cold weights under graph replay: (BLOCK_N, BLOCK_K, num_warps, warp_size) by (N, K); None keeps the rows kernel
+# The keys are the dense shapes of Qwen4-35B-A3B; other shapes take the defaults in _gemv_config_xpu.
+_GEMV_M1_XPU: dict[tuple[int, int], tuple[int, int, int, int] | None] = {
+    (248320, 2048): (32, 256, 8, 16),
+    (12288, 2048): (4, 1024, 2, 16),
+    (9216, 2048): (4, 1024, 2, 16),
+    (2048, 4096): None,
+    (1024, 2048): (8, 256, 8, 16),
+    (2048, 512): (4, 512, 2, 16),
+    (264, 8192): None,
+    (8192, 256): (32, 256, 4, 16),
+}
+_GEMV_M2_4_XPU: dict[tuple[int, int], tuple[int, int, int, int]] = {
+    (2048, 4096): (2, 1024, 2, 32),
+    (1024, 2048): (2, 1024, 2, 32),
+    (2048, 512): (2, 256, 1, 16),
+    (264, 8192): (2, 1024, 4, 16),
+}
+
+
+def _gemv_config_xpu(M: int, N: int, K: int) -> tuple[int, int, int, int] | None:
+    if not is_xpu() or M > 4 or K % 256:
+        return None
+    if M == 1:
+        return _GEMV_M1_XPU.get((N, K), (8, 1024, 4, 16))
+    return _GEMV_M2_4_XPU.get((N, K), (32, 256, 4, 16))
+
+
+def _gemv_xpu(a: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, cfg: tuple[int, int, int, int]) -> torch.Tensor:
+    M, K = a.shape
+    N = weight.shape[0]
+    bn, bk, warps, warp_size = cfg
+    out = torch.empty((M, N), dtype=a.dtype, device=a.device)
+    _gemv_xpu_kernel[(triton.cdiv(N, bn),)](
+        a, weight, scale, out, N, K, a.stride(0), weight.stride(0), scale.stride(0), out.stride(0),
+        M=M, BLOCK_N=bn, BLOCK_K=min(bk, K & -K), num_warps=warps, warp_size=warp_size,
+    )
+    return out
+
+
 def int8_group_linear(
     x: torch.Tensor, weight: torch.Tensor, scale: torch.Tensor, bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
@@ -454,7 +533,10 @@ def int8_group_linear(
         return torch.nn.functional.linear(x2, int8_group_dequant(weight, scale, x.dtype), b).reshape(*lead, N)
     rules = _rows_rules()
     stream = _stream_config(x2, weight)
-    if stream is not None:
+    xpu = _gemv_config_xpu(M, N, K)
+    if xpu is not None:
+        out = _gemv_xpu(x2, weight, scale, xpu)
+    elif stream is not None:
         out = _gemv_stream(x2, weight, scale, stream)
     elif M <= len(rules) and K <= rules[M - 1].max_k:
         out = _gemv_rows(x2, weight, scale, x.dtype, rules[M - 1])

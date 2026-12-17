@@ -25,6 +25,7 @@ from freetoken.kernel.triton.hc import (
 )
 from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
 from freetoken.layers import BaseOP, LinearReplicated
+from freetoken.utils.device import DEVICE_TYPE
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -55,7 +56,7 @@ class GroupedPlusOneRMSNorm(BaseOP):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         # the kernel is 2D-only, higher-rank callers keep the torch chain
-        if x.is_cuda and x.dim() == 2:
+        if x.device.type == DEVICE_TYPE and x.dim() == 2:
             return grouped_gemma_rmsnorm(x, self.weight, self.eps, self.num_groups)
         return grouped_plus_one_rms_norm(x, self.weight, self.eps, self.num_groups)
 
@@ -191,7 +192,7 @@ class GatedResidual(BaseOP):
         self, R: torch.Tensor, pending: Tuple[torch.Tensor, torch.Tensor] | None = None
     ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
         """Apply the ``pending`` ``(y, s)`` combine of the block before, then return ``(R, x, s)``: the residual, the block input ``x [T, hidden]`` and the inject logits ``s [T, hc_count]`` (None if no combine)."""
-        if R.is_cuda:
+        if R.device.type == DEVICE_TYPE:
             return self._mix_kernel(R, pending)
         if pending is not None:
             R = self._combine_torch(R, dense_output(pending[0]), pending[1])
@@ -200,7 +201,7 @@ class GatedResidual(BaseOP):
     def combine(self, R: torch.Tensor, y: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
         """Inject the block output ``y [T, hidden]`` back into every stream of ``R``."""
         y = dense_output(y)
-        if R.is_cuda:
+        if R.device.type == DEVICE_TYPE:
             return hc_combine(R, y, s, self.hc_count)
         return self._combine_torch(R, y, s)
 
@@ -210,7 +211,7 @@ def dense_output(y):
     if not isinstance(y, tuple):
         return y
     routed, shared, gate = y
-    if routed.is_cuda:
+    if routed.device.type == DEVICE_TYPE:
         return shared_gate_mul_add(routed, shared, gate)
     return (routed.float() + gate.float().unsqueeze(-1) * shared.float()).to(routed.dtype)
 
