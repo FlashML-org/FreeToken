@@ -96,6 +96,7 @@ def _launch_req(pool, cm, tm, prompt, *, cls=Req, track_seqlen=None):
 
 
 def _as_last_data(batch):
+    batch.prefill_started = SimpleNamespace(elapsed_time=lambda _: 0.0)
     return (
         SimpleNamespace(batch=batch),
         (None, torch.tensor([42], dtype=torch.int32),
