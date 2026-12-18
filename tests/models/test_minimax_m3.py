@@ -301,3 +301,58 @@ def test_expert_source_spec_layer_to_bank():
     assert _NVFP4_SOURCE_SPEC.layer_to_bank(3, cfg) == 0
     assert _NVFP4_SOURCE_SPEC.layer_to_bank(59, cfg) == 56
     assert _NVFP4_SOURCE_SPEC.layer_to_bank(0, cfg) is None
+
+
+@pytest.mark.parametrize(
+    "indexer_types, indexer_from",
+    [
+        ([True] * 6, 0),  # M3.1, llama.cpp's converter writes the key
+        (None, 0),  # M3.1 converted without the key: the leading layers still carry indexer weights
+        (None, 3),  # M3: no indexer on the leading dense layers
+    ],
+    ids=["m3.1-indexer-types", "m3.1-no-key", "m3"],
+)
+def test_gguf_sparse_layers_follow_the_indexer_weights(tmp_path, monkeypatch, indexer_types, indexer_from):
+    import struct
+
+    from freetoken.models.gguf.config import GgufConfigShim
+    from freetoken.models.gguf.reader import load_gguf_metadata, write_metadata_gguf
+    from freetoken.models.minimax_m3.gguf import parse_gguf_config
+    from tests.models.test_qwen3_5_moe_weight import _write_gguf
+
+    monkeypatch.delenv("FREETOKEN_M3_MAX_LAYERS", raising=False)
+    monkeypatch.delenv("FREETOKEN_M3_SPARSE", raising=False)
+    # MiniMax-M3.1's minimax-m3 keys (values from qtum/MiniMax-M3.1-Flash-GGUF), cut to 6 layers
+    kv = {
+        "block_count": 6, "leading_dense_block_count": 3, "context_length": 1048576, "embedding_length": 6144,
+        "feed_forward_length": 12288, "expert_feed_forward_length": 3072, "attention.head_count": 64,
+        "attention.head_count_kv": 4, "attention.key_length": 128, "attention.value_length": 128,
+        "attention.layer_norm_rms_epsilon": 1e-6, "rope.freq_base": 10000000.0, "rope.dimension_count": 64,
+        "expert_count": 128, "expert_used_count": 4, "expert_shared_count": 1, "expert_gating_func": 2,
+        "expert_weights_scale": 2.0, "expert_weights_norm": True, "attention.indexer.head_count": 4,
+        "attention.indexer.key_length": 128, "attention.indexer.top_k": 16, "attention.indexer.block_size": 128,
+        "attention.indexer.local_blocks": 1,
+    }
+    if indexer_types is not None:
+        kv["attention.indexer.types"] = indexer_types
+    f32 = (0, (2,), struct.pack("<2f", 1.0, 1.0))
+    path = tmp_path / "m.gguf"
+    _write_gguf(path, "minimax-m3", kv, {"output_norm.weight": f32, **{f"blk.{i}.indexer.k_proj.weight": f32 for i in range(indexer_from, 6)}})
+    copy = tmp_path / "source_metadata.gguf"
+    write_metadata_gguf(str(path), str(copy))
+
+    def parse(p):
+        return parse_gguf_config(GgufConfigShim(["MiniMaxM3SparseForConditionalGeneration"], str(p), "minimax_m3", load_gguf_metadata(str(p)), 200064, False))
+
+    # every layer whose indexer weights the file holds runs sparse attention, read from the file or from the
+    # metadata copy an FTW dir serves from; a dense layer would drop them unread
+    for cfg in (parse(path), parse(copy)):
+        assert cfg.m3_args.sparse_layer_ids == tuple(range(indexer_from, 6))
+        assert cfg.m3_args.moe_layer_ids == (3, 4, 5)
+        (spec,) = cfg.kv_cache_group_specs()
+        assert spec.num_index_layers == 6 - indexer_from
+    if indexer_types is None:
+        # a metadata copy written without the key has no tensor table: the leading-dense plan it was converted with
+        old = tmp_path / "old_metadata.gguf"
+        _write_gguf(old, "minimax-m3", kv, {})
+        assert parse(old).m3_args.sparse_layer_ids == (3, 4, 5)

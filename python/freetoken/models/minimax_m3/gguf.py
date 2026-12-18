@@ -75,6 +75,23 @@ def _check_supported(shim: GgufConfigShim) -> None:
         raise NotImplementedError(f"{shim.model_path}: GGUF tensors with per-tensor scales are not supported (e.g. {scaled[0]})")
 
 
+def _sparse_layers(shim: GgufConfigShim, num_layers: int, dense: int) -> list[int]:
+    """1 for each layer that runs sparse attention. MiniMax-M3.1 runs it on the leading dense-FFN layers too: llama.cpp's
+    converter writes that to ``attention.indexer.types``, and files converted without the key carry those layers' indexer weights."""
+    types = shim.metadata.get(f"{_ARCH}.attention.indexer.types")
+    if types is None:
+        index = gguf_tensor_index(shim.model_path)
+        if not index:
+            # an FTW dir's metadata-only GGUF written before the key was recorded there: the plan it was converted with
+            return [0] * dense + [1] * (num_layers - dense)
+        return [int(f"blk.{i}.indexer.k_proj.weight" in index) for i in range(num_layers)]
+    # llama.cpp reads the key as a per-layer array or one value for every layer
+    flags = [bool(t) for t in types] if isinstance(types, (list, tuple)) else [bool(types)] * num_layers
+    if len(flags) != num_layers:
+        raise ValueError(f"{shim.model_path}: {_ARCH}.attention.indexer.types has {len(flags)} entries for {num_layers} layers")
+    return [int(f) for f in flags]
+
+
 def _hf_config(shim: GgufConfigShim) -> SimpleNamespace:
     """The HF text config fields ``parse_config`` reads, from the GGUF metadata."""
     md = shim.metadata
@@ -100,8 +117,8 @@ def _hf_config(shim: GgufConfigShim) -> SimpleNamespace:
         expert_ff = expert_ff[0]
     num_layers = int(kv("block_count"))
     dense = int(md.get(f"{_ARCH}.leading_dense_block_count", 0))
-    # llama.cpp runs sparse attention and the MoE FFN on every layer after the leading dense ones
-    sparse = [0] * dense + [1] * (num_layers - dense)
+    moe = [0] * dense + [1] * (num_layers - dense)
+    sparse = _sparse_layers(shim, num_layers, dense)
     return SimpleNamespace(
         model_type="minimax_m3",
         architectures=list(shim.architectures),
@@ -132,7 +149,7 @@ def _hf_config(shim: GgufConfigShim) -> SimpleNamespace:
         # llama.cpp skips the scale when the key is absent or 0
         routed_scaling_factor=float(md.get(f"{_ARCH}.expert_weights_scale", 0.0)) or 1.0,
         use_routing_bias=True,
-        moe_layer_freq=sparse,
+        moe_layer_freq=moe,
         sparse_attention_config={
             "use_sparse_attention": True,
             "sparse_attention_freq": sparse,
