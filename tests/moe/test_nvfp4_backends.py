@@ -564,6 +564,26 @@ def test_triton_decode_marlin_matches_dequant_reference_after_prefill_stomp():
 
 
 @cuda
+def test_triton_decode_marlin_skips_inactive_slots(monkeypatch):
+    # hybrid decode: a route the CPU computes has slot -1 and weight 0, several of them in one token
+    from freetoken.kernel import nvfp4_moe
+    from freetoken.moe.fused_nvfp4 import fused_experts_decode_nvfp4_marlin
+
+    monkeypatch.setattr(nvfp4_moe, "is_xpu", lambda: True)
+    device = torch.device("cuda")
+    banks = [t[0].to(device) for t in _make_native_sources(device).values()]
+    torch.manual_seed(3)
+    hidden = (torch.randn(4, H, device=device) * 0.3).to(torch.bfloat16)
+    weights = torch.rand(4, 4, device=device)
+    ids = torch.tensor([[3, 5, 1, 0], [5, 2, 7, 3], [6, 5, 0, 1], [5, 3, 2, 4]], dtype=torch.int32, device=device)
+    off = torch.tensor([[False, False, True, True], [True, True, True, True], [False, True, True, False], [True, False, True, True]], device=device)
+    weights[off] = 0
+    want = fused_experts_decode_nvfp4_marlin(hidden, *banks, weights, ids)
+    got = fused_experts_decode_nvfp4_marlin(hidden, *banks, weights, torch.where(off, -1, ids))
+    assert torch.equal(got, want)
+
+
+@cuda
 def test_triton_decode_marlin_matches_baseline_kernel():
     """The production marlin-style decode GEMV must match the original LUT-gather decode
     within tolerance (it only reorders the dequant math: int32 wide load + deferred reduce)."""

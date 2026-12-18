@@ -21,6 +21,7 @@ from freetoken.attention.linear import FLAMetadata
 from freetoken.models.config import ModelConfig
 from freetoken.models.qwen4_exp.config import parse_config
 from freetoken.models.qwen4_exp.ple import (
+    ChunkedUVATable,
     GpuResidentTable,
     PinnedUVATable,
     PLELayer,
@@ -190,13 +191,18 @@ def _pinned_bank(rows: int, dim: int, dtype: torch.dtype, seed: int = 11):
 
 
 @requires_cuda
+@pytest.mark.parametrize("chunked", [False, True], ids=["pinned", "chunked"])
 @pytest.mark.parametrize("dtype", [torch.float8_e4m3fn, torch.bfloat16])
-def test_pinned_uva_matches_gpu_resident(dtype):
-    """PinnedUVATable is bitwise equal to the GPU-resident oracle, through lookup and prefetch."""
+def test_pinned_uva_matches_gpu_resident(dtype, chunked):
+    """PinnedUVATable and ChunkedUVATable are bitwise equal to the GPU-resident oracle, through lookup and prefetch."""
     rows, dim, scale = 8192, 160, 0.0234375
     bank = _pinned_bank(rows, dim, dtype)
     oracle = GpuResidentTable(bank.tensor.cuda(), scale, dtype=torch.bfloat16)
-    pinned = PinnedUVATable(bank.tensor, scale)
+    if chunked:
+        rows_per_chunk = 3000  # leaves a short last chunk
+        pinned = ChunkedUVATable([c.clone().pin_memory() for c in bank.tensor.split(rows_per_chunk)], rows_per_chunk, scale)
+    else:
+        pinned = PinnedUVATable(bank.tensor, scale)
 
     ids = torch.randint(0, rows, (37, 16), device="cuda")
     want = oracle.lookup(ids)

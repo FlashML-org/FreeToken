@@ -33,6 +33,7 @@ from freetoken.layers.quantization.names import name_set
 from freetoken.moe.offload_cache import iter_offload_moe_layers
 from freetoken.mm.config import ENCODER_SECTIONS
 from freetoken.models import create_model, load_weight
+from freetoken.models.gguf.reader import is_gguf_path
 from freetoken.models.weight import ftw_lacks_vision
 from freetoken.moe import is_offload_moe_strategy
 from freetoken.moe.expert_banks import attach_resident_banks, load_expert_banks, pin_probe_enabled
@@ -41,6 +42,7 @@ from freetoken.moe.locked_fetch import attach_locked_fetch, check_locked_fetch_c
 from freetoken.moe.offload_cache import OffloadMoeCache, attach_offload_moe_cache, bank_layouts
 from freetoken.moe.pool_policy import group_layers, make_pools, pool_of_layer, resolve_profile, split_slots, stage_floor
 from freetoken.utils import align_ceil, init_logger, is_sm90_family, is_sm100_family, mem_GB, torch_dtype
+from freetoken.utils.device import DEVICE_TYPE, is_xpu
 
 from .config import EngineConfig
 from .graph import GraphRunner, _determine_cuda_graph_bs, get_free_memory
@@ -273,6 +275,22 @@ def _validate_kv_format(config, model_config) -> None:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} needs --dtype bfloat16, got {config.dtype}")
     if config.tp_info.size != 1:
         raise ValueError(f"--kv-cache-dtype {kv_format.name} does not support tensor parallelism yet")
+
+
+def _check_xpu_config(config) -> None:
+    """Reject what has no XPU implementation."""
+    unsupported = {
+        "--tensor-parallel-size > 1": config.tp_info.size > 1,
+        f"--attention-backend {config.attention_backend}": any(part.strip() != "qsa_sparse" for part in config.attention_backend.split(",")),
+        f"--spec-algo {config.speculative_algorithm}": config.speculative_algorithm not in (None, "mtp"),
+        "--moe-cpu-layers": bool(config.moe_cpu_layers),
+        "--embed-weights host": config.embed_weights == "host",
+        "--online-quant": config.online_quant is not None,
+        "a GGUF checkpoint": is_gguf_path(config.model_path),
+        "image input (serve with --text-model-only)": bool(config.active_encoders),
+    }
+    if names := [name for name, used in unsupported.items() if used]:
+        raise ValueError(f"not supported on Intel XPU: {', '.join(names)}")
 
 
 def _validate_attention_backend_choice(config, override, required: frozenset[AttnType]) -> None:
@@ -606,7 +624,7 @@ class Engine:
         # planning sees the pin quota the table already spent.
         host_embeds = [
             op for op in iter_ops(self.model)
-            if type(op) is VocabParallelEmbedding and not op.quant_method.online and not op.weight.is_cuda
+            if type(op) is VocabParallelEmbedding and not op.quant_method.online and op.weight.device.type != DEVICE_TYPE
         ]
         self._host_tables_bytes = sum(op.weight.nbytes for op in host_embeds)
         if host_embeds:
@@ -1199,7 +1217,7 @@ class Engine:
         self._resolve_hybrid_fetch_local(cache)
 
     def _resolve_hybrid_fetch_local(self, cache) -> None:
-        from freetoken.moe.bench_profile import fetch_fraction
+        from freetoken.moe.bench_profile import DEFAULT_FETCH_FRACTION, fetch_fraction
 
         cache.hybrid_max_fetch = 1
         layer_rows = self._profile_layer_rows()
@@ -1209,7 +1227,8 @@ class Engine:
         executor = self.cpu_moe_executor
         keys, labels, rows = layer_rows
         fractions = [fetch_fraction(rows.get(key)) for key in keys]
-        cache.hybrid_fetch_fraction = [f or 0.0 for f in fractions]
+        default = DEFAULT_FETCH_FRACTION.get(self.device.type, 0.0)
+        cache.hybrid_fetch_fraction = [f or default for f in fractions]
         # locked layers fetch the fetch_plan share instead; their own log line lists it
         groups = collections.Counter((labels[l], fractions[l]) for l in range(len(keys)) if l not in cache.locked_hybrid)
         fetched = [f"{f:.1%} on {n} {label} layers" for (label, f), n in groups.items() if f is not None]
@@ -1222,7 +1241,7 @@ class Engine:
             capped = sum(n for (_, f), n in groups.items() if f is None)
             logger.warning_rank0(
                 f"--moe-hybrid-max-fetch auto: no `ft bench bw` row for {capped} MoE layers ({', '.join(missing)}) at "
-                f"{executor.num_threads} CPU threads; using a fixed fetch cap of 1 there. `ft bench bw --model <checkpoint>` benches each layer kind"
+                f"{executor.num_threads} CPU threads; using {f'a fixed share of {default:.0%}' if default else 'a fixed fetch cap of 1'} there. `ft bench bw --model <checkpoint>` benches each layer kind"
             )
         benched_isas = {rows[key].get("cpu_moe_isa") for key, f in zip(keys, fractions) if f is not None} - {None}
         if other := sorted(benched_isas - set(executor.isa.split(","))):
@@ -1916,6 +1935,8 @@ def _pin_budget_bytes(reserved: int = 0) -> int | None:
     WSL's WDDM-backed CUDA caps pinning near half of RAM, shared across processes -- budget 40%. FREETOKEN_PIN_BUDGET_GB overrides anywhere. ``reserved`` subtracts host bytes already pinned outside the expert banks (qwen4_exp's PLE table)."""
     if env := os.environ.get("FREETOKEN_PIN_BUDGET_GB"):
         cap = int(float(env) * 2**30)
+    elif is_xpu():  # SYCL host memory is not under the CUDA pin quota
+        return None
     elif not hasattr(os, "uname") or "microsoft" not in os.uname().release.lower():  # WSL kernel tag
         return None
     else:
@@ -2233,6 +2254,8 @@ def _adjust_config(config: EngineConfig):
         )
         logger.info_rank0(f"Auto-selected attention backend: {config.attention_backend}")
     _validate_attention_backend_choice(config, override, required_attn_types)
+    if is_xpu():
+        _check_xpu_config(config)
     if getattr(config, "speculative_algorithm", None) is not None:
         _adjust_spec_config(config, override, is_dsv4 or is_dsv41 or has_swa_attention)
         # a proposer may add its own KV layers to the target's config

@@ -5,6 +5,7 @@ program of a row group reduces); ``_hc_mix_up_kernel`` runs the up projection an
 The down and up projections are each bf16, or int8 with one bf16 scale per 32 input elements (ModelOpt ``INT8_PB_WO``), rounded to bf16
 before the dot; the inject rows follow the lora rows in the down weight, or sit bf16 in their own tensor.
 On gfx12 the products are fp32 multiply-reduces over the tokens padded to a power of two, up to 8 tokens.
+On Intel XPU ``_hc_mix_down_rows_kernel`` and ``_hc_mix_up_reduce_kernel`` run instead, without split-K.
 """
 
 from __future__ import annotations
@@ -18,12 +19,16 @@ import triton.language as tl
 from freetoken.kernel.triton.hc import _pdl_supported
 from freetoken.kernel.utils import _is_rocm
 from freetoken.utils.arch import get_rocm_gfx_arch
+from freetoken.utils.device import is_xpu
 
 # on ROCm the per-token FMA trails the unfused chain past 8 tokens
-MAX_TOKENS = 8 if _is_rocm() else 16
+MAX_TOKENS = 8 if _is_rocm() or is_xpu() else 16
 K_SLICE = 256  # K slice of one down program, inside one stream
 DOWN_ROWS = 32  # down rows of one program
 SCALE_GROUP = tl.constexpr(32)  # input elements per int8 scale
+# Arc Pro B70, cold weights: (rows per program, warps, launch options) of the down kernel at one token and at more
+DOWN_LAUNCH_XPU = ((2, 4, {}), (8, 8, {"warp_size": 16}))
+UP_LAUNCH_XPU = (2, 1, {"warp_size": 16})  # (columns per program, warps, launch options)
 
 
 @triton.jit
@@ -171,6 +176,87 @@ def _hc_mix_up_kernel(
     tl.store(X_ptr + offs_t[None, :] * stride_x + d0 + tl.arange(0, BC)[:, None], x.to(tl.bfloat16), mask=tmask[None, :])
 
 
+@triton.jit(do_not_specialize=["T"])
+def _hc_mix_down_rows_kernel(
+    W_ptr, WS_ptr, stride_w, stride_ws, WI_ptr, stride_wi, rows,
+    R_ptr, stride_R, Y_ptr, stride_y, S_ptr, stride_s, YS_ptr, stride_ys, G_ptr, stride_g,
+    NORM_ptr, ROUT_ptr, stride_Rout, PART_ptr, SS_ptr, T,
+    HIDDEN: tl.constexpr, HC: tl.constexpr, LR: tl.constexpr, BR: tl.constexpr, RP: tl.constexpr, TP: tl.constexpr,
+    W8: tl.constexpr, INJ_APART: tl.constexpr, COMBINE: tl.constexpr, GATED: tl.constexpr,
+):
+    """Program (row block, stream c): BR down rows over the whole of stream c, so no split-K; the up kernel applies 1 / rms."""
+    rb = tl.program_id(0)
+    c = tl.program_id(1)
+    row0 = rb * BR
+    offs_r = row0 + tl.arange(0, BR)
+    offs_k = tl.arange(0, HIDDEN)
+    col = c * HIDDEN + offs_k
+    if INJ_APART and row0 >= LR:
+        w = load_rows(WI_ptr, WI_ptr, stride_wi, stride_wi, offs_r - LR, offs_r < rows, c * HIDDEN, BR, HIDDEN, HIDDEN, False, True)
+    else:
+        w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, offs_r, offs_r < rows, c * HIDDEN, BR, HIDDEN, HIDDEN, W8, True)
+    w = w.to(tl.float32)
+    wn = tl.load(NORM_ptr + col).to(tl.float32)
+    for t in tl.static_range(TP):
+        live = t < T
+        r = tl.load(R_ptr + t * stride_R + col, mask=live, other=0.0).to(tl.float32)
+        if COMBINE:
+            inj = 2.0 * tl.sigmoid(tl.load(S_ptr + t * stride_s + c, mask=live, other=0.0) / HC)
+            y = tl.load(Y_ptr + t * stride_y + offs_k, mask=live, other=0.0).to(tl.float32)
+            if GATED:
+                sh = tl.load(YS_ptr + t * stride_ys + offs_k, mask=live, other=0.0).to(tl.float32)
+                y = (y + tl.load(G_ptr + t * stride_g, mask=live, other=0.0) * sh).to(tl.bfloat16).to(tl.float32)
+            rb16 = (r + y * inj).to(tl.bfloat16)
+            if rb == 0:
+                tl.store(ROUT_ptr + t * stride_Rout + col, rb16, mask=live)
+            r = rb16.to(tl.float32)
+        x = (r + r * wn).to(tl.bfloat16).to(tl.float32)
+        tl.store(PART_ptr + (c * TP + t) * RP + offs_r, tl.sum(w * x[None, :], axis=1), mask=(offs_r < rows) & live)
+        if rb == 0:
+            tl.store(SS_ptr + c * TP + t, tl.sum(r * r, axis=0), mask=live)
+
+
+@triton.jit(do_not_specialize=["T"])
+def _hc_mix_up_reduce_kernel(
+    W_ptr, WS_ptr, stride_w, stride_ws, PART_ptr, SS_ptr, R_ptr, stride_R, NORM_ptr, X_ptr, stride_x, SOUT_ptr, T, eps,
+    HIDDEN: tl.constexpr, HC: tl.constexpr, LR: tl.constexpr, LRP: tl.constexpr, RP: tl.constexpr, BC: tl.constexpr, TP: tl.constexpr,
+    W8: tl.constexpr, INJ: tl.constexpr,
+):
+    """Every program reduces the streams of the down partials, applies 1 / rms and silu, then runs BC up columns and the gated stream mean."""
+    pid = tl.program_id(0)
+    d0 = pid * BC
+    offs_m = tl.arange(0, HC * BC)
+    stream = offs_m // BC
+    col = stream * HIDDEN + d0 + offs_m % BC
+    offs_l = tl.arange(0, LRP)
+    lmask = offs_l < LR
+    w = load_rows(W_ptr, WS_ptr, stride_w, stride_ws, col, col >= 0, 0, HC * BC, LRP, LR, W8, True).to(tl.float32)
+    wn = tl.load(NORM_ptr + col).to(tl.float32)
+    for t in tl.static_range(TP):
+        live = t < T
+        v = tl.zeros((LRP,), dtype=tl.float32)
+        rs_m = tl.zeros((HC * BC,), dtype=tl.float32)
+        for cc in tl.static_range(HC):
+            rs = tl.rsqrt(tl.load(SS_ptr + cc * TP + t, mask=live, other=0.0) / HIDDEN + eps)
+            v += tl.load(PART_ptr + (cc * TP + t) * RP + offs_l, mask=live & lmask, other=0.0) * rs
+            rs_m = tl.where(stream == cc, rs, rs_m)
+        xx = v.to(tl.bfloat16).to(tl.float32) / HC
+        lo = (xx * tl.sigmoid(xx)).to(tl.bfloat16).to(tl.float32)
+        gate = tl.sum(w * lo[None, :], axis=1).to(tl.bfloat16).to(tl.float32)
+        xn = tl.load(R_ptr + t * stride_R + col, mask=live, other=0.0).to(tl.float32) * rs_m
+        xn = (xn + xn * wn).to(tl.bfloat16).to(tl.float32)
+        xo = tl.sum(tl.reshape(tl.sigmoid(gate) * xn, (HC, BC)), axis=0) / HC
+        tl.store(X_ptr + t * stride_x + d0 + tl.arange(0, BC), xo.to(tl.bfloat16), mask=live)
+        if INJ:
+            if pid == 0:
+                offs_j = tl.arange(0, HC)
+                vj = tl.zeros((HC,), dtype=tl.float32)
+                for cc in tl.static_range(HC):
+                    rs = tl.rsqrt(tl.load(SS_ptr + cc * TP + t, mask=live, other=0.0) / HIDDEN + eps)
+                    vj += tl.load(PART_ptr + (cc * TP + t) * RP + LR + offs_j, mask=live, other=0.0) * rs
+                tl.store(SOUT_ptr + t * HC + offs_j, vj.to(tl.bfloat16).to(tl.float32), mask=live)
+
+
 def up_cols(lowrank: int) -> int:
     # 64 x 256 bf16 weights per up program at 4 warps; halve the columns for a longer padded low rank
     return max(1, 16 * 256 // triton.next_power_of_2(lowrank))
@@ -181,11 +267,51 @@ def supported(hidden: int, lowrank: int, hc: int) -> bool:
     return (
         (not _is_rocm() or (get_rocm_gfx_arch() or "").startswith("gfx12"))
         and hc & (hc - 1) == 0
+        and (not is_xpu() or hidden & (hidden - 1) == 0)  # one XPU tile spans a whole stream
         and hidden % K_SLICE == 0
         and lowrank % DOWN_ROWS == 0
         and hidden % up_cols(lowrank) == 0
         and hc * up_cols(lowrank) >= 16
     )
+
+
+@functools.cache
+def rows_scratch(device: torch.device, hc: int, padded_rows: int) -> tuple[torch.Tensor, torch.Tensor]:
+    # one set per device: the kernels of one stream run in order
+    return (torch.empty(hc * MAX_TOKENS * padded_rows, dtype=torch.float32, device=device),
+            torch.empty(hc * MAX_TOKENS, dtype=torch.float32, device=device))
+
+
+def _hc_mix_xpu(R, w_norm, w_down, w_up, eps, hc, lowrank, pending, shared, down_scale, up_scale, w_inject):
+    T, dim = R.shape
+    hidden = dim // hc
+    rows = w_down.shape[0] + (w_inject.shape[0] if w_inject is not None else 0)
+    br, down_warps, down_opts = DOWN_LAUNCH_XPU[T > 1]
+    bc, up_warps, up_opts = UP_LAUNCH_XPU
+    rp = triton.cdiv(rows, br) * br
+    part, ss = rows_scratch(R.device, hc, rp)
+    R_out = torch.empty_like(R) if pending is not None else R
+    y, s_prev = pending if pending is not None else (R, ss)
+    y_shared, gate = shared if shared is not None else (R, ss)
+    s = torch.empty(T, hc, dtype=torch.float32, device=R.device)
+    x = torch.empty(T, hidden, dtype=R.dtype, device=R.device)
+    tp = triton.next_power_of_2(max(T, 1))
+    ds = down_scale if down_scale is not None else w_down
+    wi = w_inject if w_inject is not None else w_down
+    _hc_mix_down_rows_kernel[(rp // br, hc)](
+        w_down, ds, w_down.stride(0), ds.stride(0), wi, wi.stride(0), rows,
+        R, R.stride(0), y, y.stride(0), s_prev, s_prev.stride(0), y_shared, y_shared.stride(0), gate, gate.stride(0),
+        w_norm, R_out, R_out.stride(0), part, ss, T,
+        HIDDEN=hidden, HC=hc, LR=lowrank, BR=br, RP=rp, TP=tp, W8=down_scale is not None, INJ_APART=w_inject is not None,
+        COMBINE=pending is not None, GATED=shared is not None, num_warps=down_warps, **down_opts,
+    )
+    us = up_scale if up_scale is not None else w_up
+    _hc_mix_up_reduce_kernel[(hidden // bc,)](
+        w_up, us, w_up.stride(0), us.stride(0), part, ss, R_out, R_out.stride(0), w_norm, x, x.stride(0), s, T, eps,
+        HIDDEN=hidden, HC=hc, LR=lowrank, LRP=triton.next_power_of_2(lowrank), RP=rp, BC=bc, TP=tp,
+        W8=up_scale is not None, INJ=rows > lowrank, num_warps=up_warps, **up_opts,
+    )
+    return R_out, x, (s if rows > lowrank else None)
 
 
 @functools.cache
@@ -217,6 +343,8 @@ def hc_mix(
     ``down_scale`` / ``up_scale`` are the bf16 group scales of an int8 ``w_down`` / ``w_up``; None for bf16 weights.
     ``w_inject`` holds the bf16 inject rows when ``w_down`` has only the lora rows.
     """
+    if is_xpu():
+        return _hc_mix_xpu(R, w_norm, w_down, w_up, eps, hc, lowrank, pending, shared, down_scale, up_scale, w_inject)
     T, dim = R.shape
     hidden = dim // hc
     rows = w_down.shape[0] + (w_inject.shape[0] if w_inject is not None else 0)

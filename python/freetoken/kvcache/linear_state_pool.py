@@ -7,6 +7,7 @@ import torch
 from freetoken.distributed import get_tp_info
 from freetoken.models.config import LinearGatedDeltaGroupConfig, SlotStateSpec, SlotVerify
 from freetoken.utils import div_even
+from freetoken.utils.device import DEVICE_TYPE
 
 
 def _linear_local_dims(
@@ -147,7 +148,7 @@ class LinearStatePool:
         self.conv_states = None
         self.recurrent_states = None
         self.slot_states = {}
-        if device.type == "cuda":
+        if device.type == DEVICE_TYPE:
             torch.cuda.synchronize(device)
             torch.cuda.empty_cache()
         self.conv_states = torch.zeros(
@@ -235,7 +236,7 @@ class LinearStatePool:
         """Advance live slot slots[i] over verify row i's first counts[i] tokens."""
         self.verify_scratch.commit(self, slots, counts)
         if slots and self._verify_handlers:
-            index = torch.tensor([slots, counts], dtype=torch.int64, pin_memory=self._device.type == "cuda")
+            index = torch.tensor([slots, counts], dtype=torch.int64, pin_memory=self._device.type == DEVICE_TYPE)
             index = index.to(self._device, non_blocking=True)
             for handler in self._verify_handlers.values():
                 handler.commit(self, *index)
@@ -284,7 +285,7 @@ class LinearVerifyScratch:
         if not slots:
             return
         rows = list(range(len(slots)))
-        meta = torch.tensor([rows, slots, counts], dtype=torch.int32, pin_memory=pool.recurrent_states.is_cuda)
+        meta = torch.tensor([rows, slots, counts], dtype=torch.int32, pin_memory=pool.recurrent_states.device.type == DEVICE_TYPE)
         meta = meta.to(pool.recurrent_states.device, non_blocking=True)
         gdn_state_replay(pool.recurrent_states, self.stash, meta)
         row_idx, slot_idx, count = meta.long()

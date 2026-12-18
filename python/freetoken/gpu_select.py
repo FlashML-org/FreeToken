@@ -297,6 +297,7 @@ def bind_assigned_gpu(default: int = 0):
     """
     global _assigned_visible
     import torch
+    from freetoken.utils.device import DEVICE_TYPE
 
     if _assigned_visible is None:
         _assigned_visible = default if _assigned_physical is None else _visible_of_physical(_assigned_physical)
@@ -305,7 +306,7 @@ def bind_assigned_gpu(default: int = 0):
             f"cannot use CUDA device {_assigned_visible}: only {torch.cuda.device_count()} device(s) visible "
             f"(CUDA_VISIBLE_DEVICES={os.environ.get('CUDA_VISIBLE_DEVICES')!r})"
         )
-    device = torch.device("cuda", _assigned_visible)
+    device = torch.device(DEVICE_TYPE, _assigned_visible)
     torch.cuda.set_device(device)
     return device
 

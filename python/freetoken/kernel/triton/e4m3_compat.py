@@ -33,6 +33,8 @@ from triton import jit
 from triton.language import target_info
 from triton.runtime.jit import constexpr_function
 
+from freetoken.utils.device import is_xpu
+
 def _env_force() -> bool:
     return os.environ.get("FREETOKEN_FORCE_E4M3_EMU", "").lower() in ("1", "true", "yes", "on")
 
@@ -57,7 +59,7 @@ def e4m3_native() -> bool:
             "the process starts (with its own TRITON_CACHE_DIR)"
         )
     if _native is None:
-        if FORCE_EMU:
+        if FORCE_EMU or is_xpu():
             _native = False
         elif torch.version.hip is not None:
             # ROCm reports gfx1101 as capability (11, 0), which is not a CUDA

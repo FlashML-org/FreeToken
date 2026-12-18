@@ -27,6 +27,7 @@ import torch.nn.functional as F
 from freetoken.core import get_global_ctx
 from freetoken.layers import BaseOP, LinearReplicated
 from freetoken.mm import restore_placeholder
+from freetoken.utils.device import DEVICE_TYPE
 
 from .config import PLE_CONV_STATE, PLE_NGRAM_STATE
 from .hc import GroupedPlusOneRMSNorm
@@ -147,7 +148,7 @@ class PinnedUVATable:
         self.num_rows, self.head_dim = weight.shape
         self.dtype = torch.bfloat16
         self._is_fp8 = weight.dtype == torch.float8_e4m3fn
-        self._device = device or torch.device("cuda", torch.cuda.current_device())
+        self._device = device or torch.device(DEVICE_TYPE, torch.cuda.current_device())
         # WDDM maps registered host memory at a different device address; on Linux/UVA this is data_ptr
         self._table_ptr = device_ptr(weight)
         self._stream = torch.cuda.Stream(device=self._device) if prefetch else None
@@ -208,6 +209,24 @@ class PinnedUVATable:
             return rows
         out.copy_(rows)
         return out
+
+
+class ChunkedUVATable(PinnedUVATable):
+    """``PinnedUVATable`` over a table split into pinned chunks of ``rows_per_chunk`` rows, for devices that limit the size of one host allocation."""
+
+    def __init__(self, chunks: list[torch.Tensor], rows_per_chunk: int, scale: float = 1.0) -> None:
+        super().__init__(chunks[0], scale)
+        self.chunks = chunks
+        self.rows_per_chunk = rows_per_chunk
+        self.num_rows = sum(c.shape[0] for c in chunks)
+        self._bases = torch.tensor([c.data_ptr() for c in chunks], dtype=torch.int64, device=self._device)
+
+    def _gather(self, row_ids: torch.Tensor, dst: torch.Tensor) -> torch.Tensor:
+        from freetoken.kernel.triton.ple import ple_gather_rows_chunked
+
+        return ple_gather_rows_chunked(
+            self._bases, self.rows_per_chunk, self.num_rows, self.head_dim, row_ids.reshape(-1), dst, self.scale, self._is_fp8,
+        )
 
 
 def _splitmix64(value: int) -> int:

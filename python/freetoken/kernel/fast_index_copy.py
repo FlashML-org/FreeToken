@@ -7,6 +7,8 @@ from typing import TYPE_CHECKING
 
 import torch
 
+from freetoken.utils.device import is_xpu
+
 from . import jit
 
 if TYPE_CHECKING:
@@ -23,6 +25,7 @@ def _skip_fast_index_copy_enabled() -> bool:
 
 
 _NUM_THREADS = 1024
+_GROUP_SIZE_XPU = 256
 _PRIORITY_MODES = {None: 0, "high": 1, "normal": 2}
 
 
@@ -168,6 +171,15 @@ def fast_index_copy_multi_jit(
     int64 address, makes every block first wait until it holds >= 1 (rows a CPU thread writes).
     """
     if _skip_fast_index_copy_enabled():
+        return
+    if is_xpu():
+        if wait_flag:
+            raise NotImplementedError("the XPU expert copy has no wait_flag")
+        from freetoken.kernel import _fast_index_copy
+
+        _fast_index_copy.fast_index_copy_multi(
+            dst_ptrs, src_ptrs, feat_bytes, dst_indices, src_indices, num_indices, _GROUP_SIZE_XPU, blocks_per_bank
+        )
         return
     _fast_index_copy_multi_fn(num_threads, blocks_per_bank)(
         dst_ptrs, src_ptrs, feat_bytes, dst_indices, src_indices, num_indices, wait_flag

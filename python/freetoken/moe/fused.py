@@ -85,12 +85,14 @@ def moe_align_block_size(
         by block_size for proper block matrix operations.
     """
     from freetoken.kernel.backend import is_rocm, is_sgl_kernel_installed
+    from freetoken.utils.device import is_xpu
 
-    if is_rocm():
+    if is_rocm() or is_xpu():
         import triton
         from packaging.version import Version
 
         # FIXME: remove once Triton 3.8 is unsupported. Its AMD backend folds compares on tl.histogram results to false.
+        # The Intel backend of Triton 3.8 folds them too.
         # https://github.com/triton-lang/triton/pull/11246
         if Version(triton.__version__).release[:2] == (3, 8):
             from freetoken.kernel import moe_align_block_size_triton

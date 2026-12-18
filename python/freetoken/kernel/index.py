@@ -1,13 +1,14 @@
 from __future__ import annotations
 
 import functools
-from typing import TYPE_CHECKING, Callable, Tuple
+from typing import Callable, Tuple
+
+import torch
+
+from freetoken.utils.device import is_xpu
 
 from . import jit
 from .utils import KernelConfig
-
-if TYPE_CHECKING:
-    import torch
 
 DEFAULT_INDEX_KERNEL_CONFIG = KernelConfig(num_threads=128, max_occupancy=1, use_pdl=False)
 
@@ -41,6 +42,8 @@ def indexing(
     if output is None:
         output = weights.new_empty(indices.shape[0], weights.shape[1], device=indices.device)
 
+    if is_xpu():
+        return torch.index_select(weights, 0, indices, out=output)
     element_size = weights.shape[1] * weights.element_size()
     _index_fn(element_size)(weights, indices, output, vocab_range)
     return output

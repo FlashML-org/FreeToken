@@ -1,0 +1,53 @@
+#include <c10/xpu/XPUStream.h>
+#include <sycl/sycl.hpp>
+#include <torch/extension.h>
+
+namespace {
+
+using Unit = sycl::vec<uint32_t, 4>;
+
+// fast_index_copy_multi of jit/fast_index_copy.cu: work-group g copies bank g / groups_per_bank in 16-byte units.
+struct CopyRows {
+  const int64_t* dst_ptrs;
+  const int64_t* src_ptrs;
+  const int64_t* feat_bytes;
+  const int32_t* dst_indices;
+  const int32_t* src_indices;
+  const int64_t* num_indices;
+  int64_t groups_per_bank;
+
+  void operator()(sycl::nd_item<1> it) const {
+    const int64_t bank = it.get_group(0) / groups_per_bank;
+    const int64_t feat = feat_bytes[bank];
+    const int64_t units = feat / sizeof(Unit);
+    const int64_t total = num_indices[0] * units;
+    const int64_t stride = groups_per_bank * it.get_local_range(0);
+    for (int64_t u = it.get_global_id(0) - bank * stride; u < total; u += stride) {
+      const int64_t row = u / units;
+      const int64_t col = (u - row * units) * sizeof(Unit);
+      *reinterpret_cast<Unit*>(dst_ptrs[bank] + dst_indices[row] * feat + col) =
+          *reinterpret_cast<const Unit*>(src_ptrs[bank] + src_indices[row] * feat + col);
+    }
+  }
+};
+
+void fast_index_copy_multi(const at::Tensor& dst_ptrs, const at::Tensor& src_ptrs, const at::Tensor& feat_bytes, const at::Tensor& dst_indices,
+                           const at::Tensor& src_indices, const at::Tensor& num_indices, int64_t group_size, int64_t groups_per_bank) {
+  for (const at::Tensor& t : {dst_ptrs, src_ptrs, feat_bytes}) {
+    TORCH_CHECK(t.is_xpu() && t.is_contiguous() && t.dtype() == at::kLong && t.numel() == dst_ptrs.numel(), "bank tables must be contiguous int64 XPU tensors of one length");
+  }
+  for (const at::Tensor& t : {dst_indices, src_indices}) {
+    TORCH_CHECK(t.defined() && t.is_xpu() && t.is_contiguous() && t.dtype() == at::kInt && t.numel() >= dst_indices.numel(), "row indices must be contiguous int32 XPU tensors");
+  }
+  TORCH_CHECK(num_indices.defined() && num_indices.is_xpu() && num_indices.dtype() == at::kLong && num_indices.numel() == 1, "num_indices must be one int64 on the XPU");
+  const CopyRows kernel{dst_ptrs.const_data_ptr<int64_t>(),    src_ptrs.const_data_ptr<int64_t>(),    feat_bytes.const_data_ptr<int64_t>(),
+                        dst_indices.const_data_ptr<int32_t>(), src_indices.const_data_ptr<int32_t>(), num_indices.const_data_ptr<int64_t>(),
+                        groups_per_bank};
+  const size_t items = dst_ptrs.numel() * groups_per_bank * group_size;
+  // the current stream is the capture queue while a graph records
+  c10::xpu::getCurrentXPUStream().queue().parallel_for(sycl::nd_range<1>(items, group_size), kernel);
+}
+
+}  // namespace
+
+PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) { m.def("fast_index_copy_multi", &fast_index_copy_multi); }

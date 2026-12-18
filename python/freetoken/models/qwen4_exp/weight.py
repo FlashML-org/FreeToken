@@ -432,16 +432,8 @@ def ftw_side_files(model_path: str, out_dir: str) -> list[str]:
     return written
 
 
-def load_ple_table(model_path: str, qwen4_args, *, pin: bool = True,
-                   workers: int = 8, chunk: int = 8 << 20) -> PleTable:
-    """Concatenate the checkpoint's ``ngram_embedding.shard_<i>`` tensors into one pinned host bank.
-
-    The checkpoint splits the table into ``split_ngram_parts`` equal row blocks named by shard
-    index and scattered over the ``model-plefp8-*`` shards in header (lexicographic) order, so the
-    bank is filled shard by shard at ``shard_index * rows_per_shard``. Each read is O_DIRECT: the
-    table is ~47.7 GiB (fp8) and must not also sit in the page cache while the bank holds the same bytes.
-    An fp8 table needs the checkpoint's scalar ``weight_scale``; a bf16 table without one is unscaled.
-    """
+def _ple_table_layout(model_path: str, qwen4_args):
+    """(shard index -> (path, file offset, bytes), rows per shard, cols, dtype, scale) of the checkpoint's n-gram table."""
     folder = download_hf_weight(model_path)
     parts: dict[int, tuple[str, int, int]] = {}  # shard index -> (path, file offset, bytes)
     scale: torch.Tensor | None = None
@@ -482,6 +474,45 @@ def load_ple_table(model_path: str, qwen4_args, *, pin: bool = True,
             raise ValueError("PLE table has no weight_scale")
         scale = torch.tensor(1.0, dtype=torch.bfloat16)
 
+    return parts, rows, cols, dtype, scale
+
+
+def load_ple_table_chunks(model_path: str, qwen4_args, max_chunk_bytes: int = 1 << 30) -> tuple[list[torch.Tensor], int, torch.Tensor]:
+    """The n-gram table in pinned host chunks of whole shards, each at most ``max_chunk_bytes`` (the default fits the ``max_mem_alloc_size`` of an Intel driver): (chunks, rows per chunk, scale)."""
+    from freetoken.kernel.pinned import alloc_pinned_tensor
+
+    parts, rows, cols, dtype, scale = _ple_table_layout(model_path, qwen4_args)
+    shard_bytes = rows * cols * dtype.itemsize
+    per_chunk = max(1, max_chunk_bytes // shard_bytes)
+    chunks = []
+    bar = byte_bar(len(parts) * shard_bytes, "Loading PLE table")
+    try:
+        for first in range(0, len(parts), per_chunk):
+            shards = range(first, min(first + per_chunk, len(parts)))
+            chunk = alloc_pinned_tensor(len(shards) * rows, cols, dtype=dtype)
+            buf = memoryview(chunk.view(torch.uint8).view(-1).numpy())
+            for i, shard in enumerate(shards):
+                path, offset, nbytes = parts[shard]
+                read_range_into(buf, path, file_offset=offset, nbytes=nbytes, dest_offset=i * shard_bytes)
+                bar.update(nbytes)
+            chunks.append(chunk)
+    finally:
+        bar.close()
+    return chunks, per_chunk * rows, scale
+
+
+def load_ple_table(model_path: str, qwen4_args, *, pin: bool = True,
+                   workers: int = 8, chunk: int = 8 << 20) -> PleTable:
+    """Concatenate the checkpoint's ``ngram_embedding.shard_<i>`` tensors into one pinned host bank.
+
+    The checkpoint splits the table into ``split_ngram_parts`` equal row blocks named by shard
+    index and scattered over the ``model-plefp8-*`` shards in header (lexicographic) order, so the
+    bank is filled shard by shard at ``shard_index * rows_per_shard``. Each read is O_DIRECT: the
+    table is ~47.7 GiB (fp8) and must not also sit in the page cache while the bank holds the same bytes.
+    An fp8 table needs the checkpoint's scalar ``weight_scale``; a bf16 table without one is unscaled.
+    """
+    parts, rows, cols, dtype, scale = _ple_table_layout(model_path, qwen4_args)
+    expected = len(parts)
     bank = HostBank((expected * rows, cols), dtype)
     shard_bytes = rows * cols * dtype.itemsize
     bar = byte_bar(expected * shard_bytes, "Loading PLE table")

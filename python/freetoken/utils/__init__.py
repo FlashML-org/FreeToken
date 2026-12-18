@@ -1,3 +1,4 @@
+from . import device  # noqa: F401  # installs the torch.cuda -> torch.xpu bridge on Intel GPUs
 from .arch import (
     is_arch_supported,
     is_rocm,

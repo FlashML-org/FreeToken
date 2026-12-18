@@ -33,6 +33,7 @@ from triton.runtime.jit import constexpr_function
 
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 from freetoken.kernel.triton.nvfp4_linear import _nvfp4_pair_f32
+from freetoken.utils.device import DEVICE_TYPE
 
 _E2M1_VALUES = [
     0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0,
@@ -43,7 +44,7 @@ _E2M1_VALUES = [
 @functools.lru_cache(maxsize=None)
 def _e2m1_lut(device_index: int) -> torch.Tensor:
     return torch.tensor(
-        _E2M1_VALUES, dtype=torch.float32, device=torch.device("cuda", device_index)
+        _E2M1_VALUES, dtype=torch.float32, device=torch.device(DEVICE_TYPE, device_index)
     )
 
 
@@ -184,6 +185,7 @@ def _decode_nvfp4_marlin_kernel(
     A_ROW_IS_ROUTE: tl.constexpr,
     A_WIDE: tl.constexpr,         # activation rows are contiguous bf16/fp16, 16-byte aligned
     MUL_ROUTED_WEIGHT: tl.constexpr,
+    SKIP_INACTIVE: tl.constexpr,
     compute_type: tl.constexpr,
 ):
     """Marlin-style NVFP4 decode GEMV: wide int32 weight loads + deferred reduction.
@@ -215,6 +217,10 @@ def _decode_nvfp4_marlin_kernel(
     n_mask = offs_n < N
 
     slot = tl.load(topk_ids_ptr + token_id * stride_tid_m + route_k * stride_tid_k).to(tl.int64)
+    if SKIP_INACTIVE:
+        if slot < 0:
+            tl.store(c_ptr + token_id * stride_cm + route_k * stride_ck + offs_n * stride_cn, tl.zeros((BLOCK_SIZE_N,), dtype=compute_type), mask=n_mask)
+            return
     a_row = route_id if A_ROW_IS_ROUTE else token_id
     a_base = a_ptr + a_row * stride_am
 
