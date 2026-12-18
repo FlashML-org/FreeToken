@@ -59,6 +59,14 @@ __global__ void publish_kernel(const uint16_t* __restrict__ x, const int32_t* __
   }
 }
 
+// Advisory snapshot before gpu_wait. A skipped publish sets done too, but tells us nothing about CPU speed.
+__global__ void observe_kernel(const volatile int64_t* done, const int32_t* has_cpu, int32_t* backoff) {
+  if (!*has_cpu) return;
+  const int delay = *done ? 0 : min(2 * backoff[1] + 1, 32);
+  backoff[0] = delay;  // remaining splits to bypass
+  backoff[1] = delay;  // last delay, retained until the next real CPU job
+}
+
 // out = CPU rows, or out += CPU rows with accumulate; a step publish skipped contributes zeros.
 // io_y is volatile: the same host rows hold a new step on every call.
 __global__ void combine_kernel(uint16_t* out, const volatile uint16_t* io_y, const int32_t* has_cpu, int64_t n, bool accumulate) {
@@ -123,6 +131,11 @@ void KernelIo::publish(uintptr_t stream, const void* x, const int32_t* ids, cons
                        static_cast<int64_t>(num_tokens) * hidden_, static_cast<int64_t>(num_tokens) * top_k_, x_, ids_, w_, ready_, done_,
                        static_cast<int64_t>(task), has_cpu_),
         "publish launch");
+}
+
+void KernelIo::observe(uintptr_t stream, int32_t* backoff) {
+  observe_kernel<<<1, 1, 0, reinterpret_cast<cudaStream_t>(stream)>>>(done_, has_cpu_, backoff);
+  check(cudaGetLastError(), "observe launch");
 }
 
 void KernelIo::combine(uintptr_t stream, void* out, int num_tokens, bool accumulate) {

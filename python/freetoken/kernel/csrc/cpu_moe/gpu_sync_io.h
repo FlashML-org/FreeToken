@@ -18,6 +18,7 @@ class KernelIo {
   // Copies the step's device inputs into the IO rows and does gpu_submit's writes, or skips the step when no route goes to the CPU.
   // x [n, hidden] bf16, ids [n, top_k] int32 (< 0 = not a CPU route), w [n, top_k] fp32.
   void publish(uintptr_t stream, const void* x, const int32_t* ids, const float* w, int num_tokens, uint64_t task);
+  void observe(uintptr_t stream, int32_t* backoff);
   // Follows gpu_wait(): writes the CPU rows to out [n, hidden] bf16, or adds them to it; a skipped step gives zeros.
   void combine(uintptr_t stream, void* out, int num_tokens, bool accumulate);
 
