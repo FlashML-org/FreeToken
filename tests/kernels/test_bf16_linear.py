@@ -150,3 +150,31 @@ def test_an_explicit_triton_request_builds_where_no_rule_is_timed(monkeypatch):
     x = torch.randn(4, 256, device=DEV).bfloat16()
     assert layer.quant_method.kernel.name == "triton"
     assert torch.equal(layer.forward(x), torch.nn.functional.linear(x, layer.weight))
+
+
+def test_gfx1201_single_row_and_prefill_in_a_graph():
+    from types import SimpleNamespace
+
+    from freetoken.layers.quantization.linear.base import LinearConfig
+    from freetoken.layers.quantization.linear.unquantized import UnquantizedLinearMethod
+    from freetoken.utils.arch import get_rocm_gfx_arch
+
+    if get_rocm_gfx_arch() != "gfx1201":
+        pytest.skip("R9700 GEMV")
+    x, weight = make_operands(1, 2048, n=256)
+    layer = SimpleNamespace(weight=weight, bias=None)
+    method = UnquantizedLinearMethod(LinearConfig(2048, 256), requested="triton")
+    prefill = x.repeat(2, 1)
+    prefill[1].neg_()
+    method.apply(layer, x)
+    method.apply(layer, prefill)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        one = method.apply(layer, x)
+        two = method.apply(layer, prefill)
+    for _ in range(2):
+        x.normal_()
+        prefill.normal_()
+        graph.replay()
+        assert_matches(one, fp64_reference(x, weight), torch.bfloat16, True)
+        assert torch.equal(two, torch.nn.functional.linear(prefill, weight))

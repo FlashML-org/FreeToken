@@ -7,6 +7,8 @@ from typing import Any
 import torch
 import torch.nn.functional as F
 
+from freetoken.utils.arch import get_rocm_gfx_arch
+
 from ..registry import LayerKind, register_method
 from ..scheme import QuantKind
 from .base import LinearConfig, LinearKernel, LinearMethod
@@ -25,12 +27,12 @@ class TorchLinearKernel(LinearKernel):
 
 
 class TritonLinearKernel(TorchLinearKernel):
-    """``bf16_linear``: per call, the split-K Triton kernel where its architecture's rule says it beats cuBLAS, else torch."""
+    """Low-M BF16 projections, with architecture-specific shapes and a torch fallback."""
 
     name = "triton"
 
     def worth_it(self, cfg: LinearConfig) -> bool:
-        # NOTE: usable everywhere, so `linear=triton` (aimed at the quantized tables) still builds; bf16_linear runs torch where no rule is timed
+        # gfx1201 GEMV is opt-in with --quant-backend linear.none=triton.
         from freetoken.kernel.triton.bf16_linear import triton_path_enabled
 
         return torch.cuda.is_available() and triton_path_enabled(torch.cuda.current_device())
@@ -40,6 +42,11 @@ class TritonLinearKernel(TorchLinearKernel):
 
         if x.dtype != layer.weight.dtype:
             return super().apply(layer, x)
+        if x.is_cuda and layer.bias is None and get_rocm_gfx_arch() == "gfx1201":
+            from freetoken.kernel.triton.gfx1201_bf16_gemv import try_gemv
+
+            if (out := try_gemv(x, layer.weight)) is not None:
+                return out
         return bf16_linear(x, layer.weight, layer.bias)
 
 
