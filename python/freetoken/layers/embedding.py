@@ -100,6 +100,7 @@ class ParallelLMHead(VocabParallelEmbedding):
             self.quant_method = quant_method_for(quant_config, self, prefix)
             self.quant_method.create_weights(self)
         self.bias = torch.empty(self.num_embeddings_tp) if bias else None
+        self._lora = None
         if tied_embedding is None:
             _register_split(self, 0, num_embeddings, self._group)
         # set by keep_rows: a head over a subset of the rows, and the token id of each of its rows
@@ -184,6 +185,8 @@ class ParallelLMHead(VocabParallelEmbedding):
             logits = self.tied_embedding.quant_method.logits(self.tied_embedding, x, self.bias)
         else:
             logits = self.quant_method.apply(self, x)
+        if self._lora is not None:
+            logits = self._lora.apply(x, logits)
         if self.tp_size == 1:
             return logits
         input_shape = logits.shape

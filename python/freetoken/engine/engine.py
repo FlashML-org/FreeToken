@@ -578,7 +578,31 @@ class Engine:
         # ======================= Model initialization ========================
         with torch.device("meta"), torch_dtype(config.dtype):
             self.model = create_model(config.model_config)
+        if config.lora_path is not None:
+            from freetoken.layers.lora import validate_peft_lora_config
+
+            with _weight_load_context():
+                validate_peft_lora_config(config.lora_path)
         self._load_weights(config)
+        if config.lora_path is not None:
+            from freetoken.layers.lora import load_peft_lora
+
+            with _weight_load_context():
+                lora_info = load_peft_lora(
+                    self.model,
+                    config.lora_path,
+                    config.model_spec,
+                    lora_scale=config.lora_scale,
+                    dtype=self.dtype,
+                    device=self.device,
+                    tp_rank=config.tp_info.rank,
+                    tp_size=config.tp_info.size,
+                )
+            logger.info_rank0(
+                f"Loaded LoRA {config.lora_path}: {lora_info.num_modules} modules, "
+                f"{lora_info.num_slices} slices, ranks={lora_info.ranks}, "
+                f"scale={config.lora_scale}, {mem_GB(lora_info.nbytes)}"
+            )
         if config.active_encoders:
             from freetoken.models.blocks import SupportsMultimodal
 
