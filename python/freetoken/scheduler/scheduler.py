@@ -427,6 +427,8 @@ class Scheduler(SchedulerIOMixin):
             mamba_slots=mamba_slots,
             swa_tokens=swa_tokens,
             generated=generated,
+            # GPU time: under overlap the host drains the previous batch only after this forward is launched
+            prefill_s=batch.prefill_started.elapsed_time(copy_done) / 1e3 if batch.is_prefill else 0.0,
         )
         self.send_result(reply)
 
