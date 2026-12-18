@@ -104,7 +104,10 @@ def test_split_count_follows_shape():
     dev = torch.device("cuda")
     assert split_count(b=2, m=2, h=H, topk=N_WINDOW + N_CMP_COLS, device=dev) == 0
     assert split_count(b=2, m=1, h=H, topk=N_WINDOW + N_CMP_COLS, device=dev) > 1
-    assert split_count(b=1, m=1, h=H, topk=N_WINDOW + 8, device=dev) == 0
+    from freetoken.kernel.triton.dsv4.sparse_attn import decode_cfg
+
+    # one tile of candidates is nothing to slice: at or below the decode tile width the single-program kernel runs
+    assert split_count(b=1, m=1, h=H, topk=decode_cfg(dev)[0], device=dev) == 0
 
 
 @pytest.mark.parametrize("m", MS)
