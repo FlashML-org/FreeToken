@@ -892,6 +892,24 @@ def test_stream_timings_per_token_rides_every_chat_content_chunk(asked, report):
     assert final["timings"]["predicted_n"] == 2
 
 
+def test_stream_timings_per_token_finish_chunk_keeps_reply_ms():
+    # without include_usage the finish chunk is the last one, and a per-token request's
+    # block on it must still carry the time from the first token to its write
+    spans = dict.fromkeys(("parse_ms", "render_ms", "to_worker_ms", "tokenize_ms", "to_scheduler_ms", "admit_ms"), 1.0)
+    t = _sched_timings(prompt_n=5, prompt_ms=100.0, predicted_n=1, predicted_ms=0.0, first_token_t=0.0, **spans)
+    state = FakeState([UserReply(uid=42, incremental_output="a", finished=True, finish_reason="stop",
+                                 prompt_tokens_delta=5, completion_tokens_delta=1, timings=t)])
+    state.config.enable_timings_report = True
+    req = chat_request(tools=None, stream=True, timings_per_token=True)
+
+    async def collect():
+        return [chunk async for chunk in stream_chat_completion_chunks(42, req, state)]
+
+    events = [e for e in parse_sse(run(collect())) if isinstance(e, dict)]
+    finish = next(e for e in events if e["choices"] and e["choices"][0]["finish_reason"] is not None)
+    assert finish["timings"]["reply_ms"] > 0
+
+
 @pytest.mark.parametrize("asked", [True, False])
 def test_stream_timings_per_token_off_keeps_the_post_terminal_flush_clean(asked):
     """The terminal ack carries timings for EVERY request; text a parser flushes after
