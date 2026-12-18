@@ -80,7 +80,13 @@ def write_metadata_gguf(source_gguf: str, dest_path: str) -> None:
     present = any(t.name == "output.weight" for t in reader.tensors)
     buf += struct.pack("<Q", len(key)) + key
     buf += struct.pack("<I", int(gguf.GGUFValueType.BOOL)) + bytes([1 if present else 0])
-    struct.pack_into("<Q", buf, 16, struct.unpack_from("<Q", buf, 16)[0] + 1)
+    added = {OUTPUT_WEIGHT_PRESENT_KV}
+    if (indexer := _minimax_m3_indexer_types(reader, source_gguf)) is not None:
+        name, flags = indexer
+        buf += struct.pack("<Q", len(name.encode())) + name.encode()
+        buf += struct.pack("<IIQ", int(gguf.GGUFValueType.ARRAY), int(gguf.GGUFValueType.BOOL), len(flags)) + bytes(flags)
+        added.add(name)
+    struct.pack_into("<Q", buf, 16, struct.unpack_from("<Q", buf, 16)[0] + len(added))
     tmp = dest_path + ".tmp"
     with open(tmp, "wb") as f:
         f.write(buf)
@@ -90,10 +96,21 @@ def write_metadata_gguf(source_gguf: str, dest_path: str) -> None:
     assert not check.tensors, "metadata gguf still lists tensors after patch"
     src_keys = {k for k in reader.fields if not k.startswith("GGUF.")}
     dst_keys = {k for k in check.fields if not k.startswith("GGUF.")}
-    assert dst_keys == src_keys | {OUTPUT_WEIGHT_PRESENT_KV}, (
+    assert dst_keys == src_keys | added, (
         f"metadata gguf KV keys differ from source: "
-        f"missing {sorted(src_keys - dst_keys)}, extra {sorted(dst_keys - src_keys - {OUTPUT_WEIGHT_PRESENT_KV})}"
+        f"missing {sorted(src_keys - dst_keys)}, extra {sorted(dst_keys - src_keys - added)}"
     )
+
+
+def _minimax_m3_indexer_types(reader, source_gguf: str) -> tuple[str, list[int]] | None:
+    """A minimax-m3 file without ``attention.indexer.types`` marks its sparse-attention layers only by their indexer
+    tensors (MiniMax-M3.1 has them on the leading dense layers too); the metadata copy keeps that as the key."""
+    arch = _field_value(reader, "general.architecture")
+    key = f"{arch}.attention.indexer.types"
+    if arch != "minimax-m3" or key in reader.fields:
+        return None
+    names = gguf_tensor_names(source_gguf)
+    return key, [int(f"blk.{i}.indexer.k_proj.weight" in names) for i in range(int(_field_value(reader, f"{arch}.block_count")))]
 
 
 def _field_value(reader, name: str) -> Any:
