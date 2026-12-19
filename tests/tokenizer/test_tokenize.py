@@ -269,7 +269,15 @@ def test_native_muse_inline_system_does_not_repeat_environment(tool_count):
               "parameters": {"type": "object", "properties": {}}}} for i in range(tool_count)] or None
     messages = [{"role": "system", "content": "Stable instructions."},
                 {"role": "user", "content": "Inspect this file.\n" + "value = 1\n" * 256}]
-    assert manager.inline_system_mode(tools, {}) == "fold"
+    # 1.0 repeats the environment block on every system turn, so the manager folds them into one;
+    # 1.5 renders it for the first turn only, so the renderer's own turns are kept as they are
+    repeats = manager.render_prompt(TokenizeMsg(
+        uid=99, text=[{"role": "system", "content": "a"}, {"role": "user", "content": "b"},
+                      {"role": "system", "content": "c"}], tools=tools,
+        sampling_params=SamplingParams(), inline_system_policy="preserve",
+    )).count("# Valid recipients:") > 1
+    mode = manager.inline_system_mode(tools, {})
+    assert mode == ("fold" if repeats else "preserve")
     for turn in range(3):
         messages.extend([{"role": "assistant", "content": f"Answer {turn}."},
                          {"role": "user", "content": f"Question {turn}."},
@@ -284,7 +292,7 @@ def test_native_muse_inline_system_does_not_repeat_environment(tool_count):
         for previous in range(turn+1):
             assert prompt.count(f"Budget reminder {previous}.") == 1
         ids = manager.tokenize([msg])[0].input_ids.tolist()
-        msg.inline_system_policy = "fold"
+        msg.inline_system_policy = mode  # asking for the mode auto already picked must not move a token
         assert ids == manager.tokenize([msg])[0].input_ids.tolist()
         assert messages == original
 

@@ -34,6 +34,7 @@ from .reasoning_parser import (
     ATEM_INLINE_HEADER_RE,
     ATEM_MESSAGE,
     ATEM_RECIPIENT_RE,
+    ATEM_PROSE_RECIPIENTS,
     ATEM_START,
     atem_hold_len,
     atem_marker_inside,
@@ -3282,9 +3283,9 @@ class MuseGlimmerDetector(InvokeParamStreamMixin, BaseFormatDetector):
     template's own contract values are parsed with regexes (not strict XML) and
     string values are NOT whitespace-trimmed (``_ps_trim = ""``). A channel layer
     around the mixin swallows the ``<|start|>...<|message|>`` headers and the
-    ``<|eot|>/<|eom|>`` terminators, streams ``to=user`` bodies as text, and drops
-    ``to=self`` bodies (they only reach this detector when no reasoning parser
-    runs upstream). Channels also open with a mid-stream headerless
+    ``<|eot|>/<|eom|>`` terminators, streams ``to=user`` and ``to=commentary``
+    bodies as text, and drops ``to=self`` bodies (they only reach this detector
+    when no reasoning parser runs upstream). Channels also open with a mid-stream headerless
     ``to=X<|message|>`` switch (the model leaves a channel without ``<|eom|>``).
 
     ``header_open`` initializes the detector from the prompt it continues:
@@ -3325,9 +3326,8 @@ class MuseGlimmerDetector(InvokeParamStreamMixin, BaseFormatDetector):
         self._ps_param_close = "</atem:parameter>"
         self._ps_reset()
 
-        # Channel layer state: "text" (to=user / outside channels) | "skip"
-        # (non-user, non-tool channel body) | "tool" (tool channel body,
-        # delegated to the mixin).
+        # Channel layer state: "text" (to=user, to=commentary, outside channels)
+        # | "skip" (to=self) | "tool" (tool channel body, delegated to the mixin).
         self._ch_mode = "text"
         self._header_open = header_open
         # The seed is synthetic: if it is ever ruled a non-header, the marker
@@ -3364,7 +3364,7 @@ class MuseGlimmerDetector(InvokeParamStreamMixin, BaseFormatDetector):
     def _enter_recipient(self, recipient: str) -> None:
         if recipient == "self":
             self._ch_mode = "skip"
-        elif recipient == "user":
+        elif recipient in ATEM_PROSE_RECIPIENTS:
             self._ch_mode = "text"
         else:
             self._ch_mode = "tool"
