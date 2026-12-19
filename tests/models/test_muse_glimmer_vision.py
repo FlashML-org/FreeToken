@@ -25,14 +25,22 @@ def _single_rank():
         set_tp_info(rank=0, size=1)
 
 
-def _tiny_vc():
+def _tiny_vc(use_ij_pos_encoding=True):
     # pos_emb_side 4 makes the window 4 patches wide, so a 6x6 grid has ragged 4/2 windows
     return VisionConfig(
         hidden_size=64, intermediate_size=128, num_layers=4, num_heads=4,
         layer_types=("window_attention", "window_attention", "window_attention", "full_attention"),
         patch_size=4, temporal_patch_size=2, merge_size=2, pos_emb_side=4, layer_norm_eps=1e-5, rope_theta=1e4,
         projector_hidden_size=48, text_hidden_size=40, text_rms_norm_eps=1e-5,
+        use_ij_pos_encoding=use_ij_pos_encoding,
     )
+
+
+def _reference_reads_the_flag():
+    """Whether the installed reference can be told which position-table order to use (transformers #52262)."""
+    from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerVisionConfig
+
+    return "use_ij_pos_encoding" in getattr(MuseGlimmerVisionConfig, "__annotations__", {})
 
 
 def _build(vc):
@@ -60,6 +68,8 @@ def _reference(vc, state, dtype):
         patch_temporal=vc.temporal_patch_size, merge_size=vc.merge_size, pos_emb_height=vc.pos_emb_side,
         pos_emb_width=vc.pos_emb_side, layer_norm_eps=vc.layer_norm_eps, max_position_embeddings=vc.pos_emb_side**2,
         rope_parameters={"rope_theta": vc.rope_theta, "rope_type": "default"},
+        # before transformers #52262 the reference reads the table row-major for every release
+        **({"use_ij_pos_encoding": vc.use_ij_pos_encoding} if _reference_reads_the_flag() else {}),
     )
     config._attn_implementation = "sdpa"
     wrapper = SimpleNamespace(out_hidden_size=vc.out_hidden_size, projector_hidden_size=vc.projector_hidden_size, projector_hidden_act="gelu")
@@ -85,17 +95,23 @@ def _reference(vc, state, dtype):
     return lambda pixels, grid: norm(projection(adapter(tower(pixels.to(dtype), grid_thw=grid).last_hidden_state)))
 
 
-def test_tiny_tower_matches_the_reference_layout():
-    """Rope layout, window permutation, pixel shuffle, adapter and norm against the reference on random weights."""
-    vc = _tiny_vc()
+# Muse Glimmer 1.0 reads the learned position table transposed and 1.5 reads it row-major, which only
+# shows on a grid that is not square (transformers #50847, #52262; llama.cpp #35153).
+@pytest.mark.parametrize("use_ij", [True, False])
+@pytest.mark.parametrize("grid", [[[1, 6, 6], [1, 4, 4]], [[1, 6, 4], [1, 2, 8]]])
+def test_tiny_tower_matches_the_reference_layout(grid, use_ij):
+    """Position-table order, rope layout, window permutation, pixel shuffle, adapter and norm against the reference on random weights."""
+    if not use_ij and not _reference_reads_the_flag():
+        pytest.skip("the installed transformers reads the position table row-major for every release")
+    vc = _tiny_vc(use_ij)
     tower = _build(vc)
     reference = _reference(vc, tower.state_dict(), torch.bfloat16)
-    pixels = torch.randn(36 + 16, vc.patch_dim, device="cuda", dtype=torch.bfloat16)
-    grid = [[1, 6, 6], [1, 4, 4]]
+    patches = sum(t * h * w for t, h, w in grid)
+    pixels = torch.randn(patches, vc.patch_dim, device="cuda", dtype=torch.bfloat16)
     with torch.inference_mode():
         ref = reference(pixels, torch.tensor(grid, device="cuda")).float()
         ours = tower.forward(pixels, grid).float()
-    assert ours.shape == ref.shape == (9 + 4, 40)
+    assert ours.shape == ref.shape == (patches // 4, 40)
     cos = F.cosine_similarity(ref, ours, dim=-1)
     rel = ((ref - ours).norm() / ref.norm()).item()
     print(f"muse_glimmer tiny tower vs reference: min cos {cos.min():.5f}, relative error {rel:.4f}")
@@ -166,6 +182,8 @@ def test_tower_matches_the_reference_on_a_checkpoint():
     torch.set_float32_matmul_precision("highest")
     hf_config = AutoConfig.from_pretrained(CHECKPOINT)
     config = parse_config(hf_config)
+    if not config.vision_config.use_ij_pos_encoding and not _reference_reads_the_flag():
+        pytest.skip("the installed transformers reads the position table row-major for every release")
     index = json.load(open(os.path.join(CHECKPOINT, "model.safetensors.index.json")))["weight_map"]
     state, buf = {}, {}
     for name, file in index.items():
@@ -188,6 +206,10 @@ def test_tower_matches_the_reference_on_a_checkpoint():
     assert item.grid_thw == [1, 44, 64]
     assert ours.shape == ref32.shape == (44 * 64 // 4, config.hidden_size)
     noise, error = (ref32 - ref16).norm(), (ref32 - ours).norm()
-    print(f"muse_glimmer tower: ours vs fp32 mean cos {F.cosine_similarity(ref32, ours, dim=-1).mean():.5f}, error/noise {error / noise:.3f}")
-    assert F.cosine_similarity(ref32, ours, dim=-1).mean() > 0.99
+    ours_cos = F.cosine_similarity(ref32, ours, dim=-1).mean()
+    ref_cos = F.cosine_similarity(ref32, ref16, dim=-1).mean()
+    print(f"muse_glimmer tower: ours vs fp32 mean cos {ours_cos:.5f} (the reference's own bf16 run: {ref_cos:.5f}), error/noise {error / noise:.3f}")
+    # the bar is the reference's own bf16 run, not a constant: how far bf16 drifts from fp32 is a
+    # property of the weights, and 1.5's land further out than 1.0's on the same image
+    assert ours_cos >= ref_cos - 0.005
     assert error <= 1.2 * noise

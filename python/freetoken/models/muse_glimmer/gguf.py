@@ -3,8 +3,8 @@
 The converter (conversion/muse_glimmer.py) adds 1 to the four norms of each block, permutes the rows of each q and k head for llama.cpp's interleaved rope, and writes constant q/k norms that carry ``qk_scale_factor``.
 The loader subtracts the 1, undoes the permute, and reads ``qk_scale_factor`` back from the q norm.
 
-A ``muse-glimmer`` mmproj beside the text file adds the vision tower (images only): its metadata and the family constants below become the HF vision keys and the image processor config, and its tensors load under ``vision_tower.``.
-The converter permutes the vision q/k rows the same way (undone at load) and sums the two temporal slabs of the patch embedding into one; the loader splits the sum back over both slabs, which is exact for an image (one frame in both slabs) but not for video.
+A ``muse-glimmer`` or ``muse-glimmer-1.5`` mmproj beside the text file adds the vision tower (images only): its metadata and the family constants below become the HF vision keys and the image processor config, and its tensors load under ``vision_tower.``.
+The converter permutes the vision q/k rows the same way (undone at load). It writes one patch-embedding tensor per temporal slab; older files carry the two slabs summed into one, which the loader splits back over both and is exact for an image (its frame fills both slabs).
 """
 
 from __future__ import annotations
@@ -150,7 +150,10 @@ def _unpermute(rows: torch.Tensor, heads: int) -> torch.Tensor:
 # Vision tower (a muse-glimmer mmproj)
 # ----------------------------------------------------------------------------------------------
 
-_PROJECTOR = "muse-glimmer"
+# projector name -> use_ij_pos_encoding. The converter picks the name from that config key and stores no
+# key of its own (llama.cpp conversion/muse_glimmer.py), so the name is all the mmproj says about the order.
+_PROJECTORS = {"muse-glimmer": False, "muse-glimmer-1.5": True}
+_PATCH_EMBD = ("v.patch_embd.weight", "v.patch_embd.weight.1")
 _IMAGE_TOKEN = "<|patch|>"
 # not stored in the mmproj; llama.cpp hardcodes the same values (clip.cpp) and they match the HF release
 _TEMPORAL_PATCH = 2
@@ -180,8 +183,8 @@ _BLOCK = {
 
 def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, model_path: str = "") -> tuple[dict[str, Any], dict[str, Any]]:
     """The HF config.json keys and the preprocessor_config.json of the tower in ``mmproj``, for the text GGUF whose metadata is ``text_md``."""
-    if mmproj.projector != _PROJECTOR:
-        raise ValueError(f"mmproj {mmproj.path} is a {mmproj.projector!r} tower; Muse-Glimmer needs {_PROJECTOR!r}")
+    if mmproj.projector not in _PROJECTORS:
+        raise ValueError(f"mmproj {mmproj.path} is a {mmproj.projector!r} tower; Muse-Glimmer needs one of {sorted(_PROJECTORS)}")
     md, index = load_gguf_metadata(mmproj.path), gguf_tensor_index(mmproj.path)
 
     def kv(key: str):
@@ -198,9 +201,10 @@ def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, 
         if token not in tokens or tokens.index(token) != want:
             raise ValueError(f"the text GGUF tokenizer does not carry {token} at the family's id {want}")
     hidden, patch, merge = int(kv("embedding_length")), int(kv("patch_size")), int(kv("spatial_merge_size"))
-    # ggml order [kw, kh, in, out]: one summed slab, not the HF [out, temporal * in * kh * kw]
-    if tuple(index["v.patch_embd.weight"].ne) != (patch, patch, 3, hidden):
-        raise ValueError(f"mmproj {mmproj.path}: v.patch_embd.weight {tuple(index['v.patch_embd.weight'].ne)} is not the summed [p, p, 3, hidden] layout")
+    # ggml order [kw, kh, in, out] per temporal slab, not the HF [out, temporal * in * kh * kw]
+    for name in _patch_embd_names(index, mmproj.path):
+        if tuple(index[name].ne) != (patch, patch, 3, hidden):
+            raise ValueError(f"mmproj {mmproj.path}: {name} {tuple(index[name].ne)} is not the [p, p, 3, hidden] slab layout")
     # ggml order [hidden, rows]: a square table of side x side positions
     rows = int(index["v.position_embd.weight"].ne[1])
     side = math.isqrt(rows)
@@ -222,6 +226,7 @@ def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, 
         # stored as f32; the decimal is the HF value
         "layer_norm_eps": float(str(np.float32(kv("attention.layer_norm_epsilon")))),
         "rope_parameters": {"rope_theta": _ROPE_THETA, "rope_type": "default"},
+        "use_ij_pos_encoding": _PROJECTORS[mmproj.projector],
     }
     # ggml order [in, out]: the adapter reads the pixel-shuffled width and writes the projector width
     adapter = index["mm.0.weight"].ne
@@ -250,21 +255,36 @@ def gguf_mm_config(text_md: dict[str, Any], mmproj: Mmproj, vocab_size: int, *, 
     return hf_fields, preprocessor
 
 
+def _patch_embd_names(index: dict[str, GgufTensorInfo], path: str) -> tuple[str, ...]:
+    """The patch-embedding tensors the mmproj carries: one per temporal slab, or one summed slab in older files."""
+    names = tuple(name for name in _PATCH_EMBD if name in index)
+    if not names:
+        raise ValueError(f"mmproj {path}: no {_PATCH_EMBD[0]}")
+    if names == (_PATCH_EMBD[1],):
+        raise ValueError(f"mmproj {path}: {_PATCH_EMBD[1]} without {_PATCH_EMBD[0]}")
+    return names
+
+
 def iter_mmproj_weights(mmproj: Mmproj) -> Iterator[tuple[str, torch.Tensor]]:
     """The tower state dict under ``vision_tower.``, named as the HF checkpoint loads."""
     index = gguf_tensor_index(mmproj.path)
     heads = int(load_gguf_metadata(mmproj.path)["clip.vision.attention.head_count"])
     n_blocks = 1 + max(int(n.split(".")[2]) for n in index if n.startswith("v.blk."))
 
-    # the converter stores W0 + W1 of the two temporal slabs, which is all an image needs (its frame fills both); the bf16 hi + lo split carries that f32 sum without rounding
-    summed = mmproj_tensor(index["v.patch_embd.weight"]).float().flatten(1)
-    hi = summed.bfloat16()
-    lo = (summed - hi.float()).bfloat16()
-    yield "vision_tower.patch_embedder.patch_embedding.weight", torch.cat([hi, lo], dim=1)
+    slabs = _patch_embd_names(index, mmproj.path)
+    if len(slabs) == 2:
+        # HF keeps the slabs on the input dim, outermost: [out, temporal * in * kh * kw]
+        rows = [mmproj_tensor(index[name]).flatten(1).bfloat16() for name in slabs]
+    else:
+        # an older converter stored W0 + W1, all an image needs (its frame fills both slabs); the bf16 hi + lo split carries that f32 sum without rounding
+        summed = mmproj_tensor(index[slabs[0]]).float().flatten(1)
+        hi = summed.bfloat16()
+        rows = [hi, (summed - hi.float()).bfloat16()]
+    yield "vision_tower.patch_embedder.patch_embedding.weight", torch.cat(rows, dim=1)
     for gguf_name, name in _TOP.items():
         yield f"vision_tower.{name}", mmproj_tensor(index[gguf_name])
 
-    consumed = {"v.patch_embd.weight", *_TOP}
+    consumed = {*slabs, *_TOP}
     for layer in range(n_blocks):
         blk, dst = f"v.blk.{layer}", f"vision_tower.layers.{layer}"
         for part in ("weight", "bias"):
