@@ -35,6 +35,11 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
+    if params_json_path(model_path) is not None:
+        # a Mistral native release carries tekken.json and no HF tokenizer files
+        from freetoken.models.mistral_large5.tokenizer import load_tekken_tokenizer
+
+        return load_tekken_tokenizer(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=tokenizer_subfolder(model_path))
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
@@ -258,11 +263,35 @@ def _merge_sidecar_quantization_config(config: Any, model_path: str) -> None:
         config.quantization_config = quant
 
 
+def params_json_path(model_path: str) -> str | None:
+    """params.json of a Mistral native release (params.json + tekken.json, no config.json),
+    or None for a HF checkpoint. Probes config.json first so HF repos pay no extra download."""
+    if os.path.isdir(model_path):
+        has_cfg = os.path.exists(os.path.join(model_path, "config.json"))
+        params = os.path.join(model_path, "params.json")
+        return params if not has_cfg and os.path.exists(params) else None
+    try:
+        hf_hub_download(repo_id=model_path, filename="config.json", tqdm_class=DisabledTqdm)
+        return None
+    except Exception as e:
+        logger.debug("no config.json for %s (%s)", model_path, e)
+    try:
+        return hf_hub_download(repo_id=model_path, filename="params.json", tqdm_class=DisabledTqdm)
+    except Exception as e:
+        logger.debug("no params.json for %s (%s)", model_path, e)
+        return None
+
+
 @functools.cache
 def _load_hf_config(model_path: str) -> Any:
     # trust_remote_code: checkpoints that ship a custom config class via ``auto_map``
     # (e.g. MiniMax-M2) refuse to load without it. FreeToken only reads config fields
     # (parse_config) and never instantiates the checkpoint's modeling code.
+    if (params := params_json_path(model_path)) is not None:
+        from freetoken.models.mistral_large5.config import build_params_shim
+
+        with open(params, encoding="utf-8") as f:
+            return build_params_shim(json.load(f), _name_or_path=model_path)
     try:
         config = AutoConfig.from_pretrained(model_path, trust_remote_code=True)
     except ValueError as exc:
@@ -312,17 +341,19 @@ def cached_load_hf_config(
 
 
 def _weight_allow_patterns(repo_id: str) -> list[str]:
-    try:
-        index = hf_hub_download(repo_id, SAFE_WEIGHTS_INDEX_NAME, tqdm_class=DisabledTqdm)
-        with open(index, encoding="utf-8") as f:
-            shards = sorted(set(json.load(f)["weight_map"].values()))
-    except Exception as e:
-        logger.warning(
-            "no usable %s for %s (%s); falling back to *.safetensors",
-            SAFE_WEIGHTS_INDEX_NAME, repo_id, e,
-        )
-        return ["*.safetensors"]
-    return shards or ["*.safetensors"]
+    for index_name in (SAFE_WEIGHTS_INDEX_NAME, "consolidated.safetensors.index.json"):
+        try:
+            index = hf_hub_download(repo_id, index_name, tqdm_class=DisabledTqdm)
+            with open(index, encoding="utf-8") as f:
+                shards = sorted(set(json.load(f)["weight_map"].values()))
+        except Exception as e:
+            logger.info("no %s for %s (%s)", index_name, repo_id, e)
+            continue
+        return shards or ["*.safetensors"]
+    logger.warning(
+        "no usable weight index for %s; falling back to *.safetensors", repo_id,
+    )
+    return ["*.safetensors"]
 
 
 def download_hf_weight(model_path: str) -> str:

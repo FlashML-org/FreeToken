@@ -397,6 +397,10 @@ class ModelConfig:
     # layers. Opaque to model-agnostic engine code; None for every other model.
     gemma4_e_args: Any | None = None
     inkling2_args: Any | None = None
+    # Mistral Large 5 (mistral_large5) payload (MistralLarge5Args): hybrid-pattern block table,
+    # GDP/DSA geometry and wide-residual scalars. Opaque to model-agnostic engine code; None
+    # for every other model.
+    ml5_args: Any | None = None
     # KV layers the attention groups index, when looped decoder layers attend once per visit
     # with their own KV (Inkling 2 Mini: 48 over 24 decoder layers); 0 means num_layers.
     num_kv_layers: int = 0

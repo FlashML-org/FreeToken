@@ -48,12 +48,22 @@ def shard_tensor(
     return value
 
 
+def _index_path(model_folder: str) -> str | None:
+    """First weight index that exists. Mistral consolidated releases name it
+    consolidated.safetensors.index.json instead of model.safetensors.index.json."""
+    for name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        index = os.path.join(model_folder, name)
+        if os.path.exists(index):
+            return index
+    return None
+
+
 def iter_weight_files(model_path: str) -> list[str]:
     model_folder = download_hf_weight(model_path)
     # The index is authoritative: download_hf_weight only fetches the shards it names, and it
     # covers subdirectory layouts (nvidia's FP4-Local releases ship tensors/model-*.safetensors).
-    index = os.path.join(model_folder, "model.safetensors.index.json")
-    if os.path.exists(index):
+    index = _index_path(model_folder)
+    if index is not None:
         with open(index, encoding="utf-8") as f:
             shards = sorted(set(json.load(f)["weight_map"].values()))
         return [os.path.join(model_folder, shard) for shard in shards]
@@ -63,8 +73,8 @@ def iter_weight_files(model_path: str) -> list[str]:
 
 def safetensors_weight_map(folder: str) -> dict[str, str]:
     """Tensor name -> shard basename, from the index or from each shard's header when the checkpoint ships none."""
-    index = os.path.join(folder, "model.safetensors.index.json")
-    if os.path.exists(index):
+    index = _index_path(folder)
+    if index is not None:
         with open(index, encoding="utf-8") as f:
             return json.load(f)["weight_map"]
     weight_map: dict[str, str] = {}
