@@ -1156,6 +1156,185 @@ class MistralDetector(BaseFormatDetector):
         return None
 
 
+class MistralLarge5Detector(BaseFormatDetector):
+    """
+    Detector for the Mistral native tool grammar (Nemotron / Mistral 5, tekken
+    tokenizers), whose wire format is:
+
+    ```
+    [TOOL_CALLS]<name>[ARGS]{json_args}[TOOL_CALLS]<name2>[ARGS]{...}
+    ```
+
+    Parallel calls concatenate. The official vLLM fork also allows a name to
+    flow straight into ``{`` without ``[ARGS]``; we accept that too.
+    Different wire format from MistralDetector (v0.3 JSON array), so it is a
+    separate registered parser.
+    """
+
+    toolcall_opener = "[TOOL_CALLS]"
+    # each call closes at its balanced '}', so one call is whole before the next
+    # opener can appear: emit it intact, arguments stay prefix-stable
+    supports_streaming = True
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "[TOOL_CALLS]"
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    @staticmethod
+    def _extract_json_object(text: str) -> str | None:
+        start = text.find("{")
+        if start == -1:
+            return None
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : i + 1]
+        return None
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        idx = text.find(self.bot_token)
+        if idx == -1:
+            return StreamingParseResult(normal_text=text, calls=[])
+        normal = text[:idx].strip()
+        actions = []
+        # Unparsed segments and prose after an args object: surfaced as content
+        # instead of vanishing when a sibling call parses.
+        leftovers = []
+        i = idx
+        while i != -1:
+            seg_start = i + len(self.bot_token)
+            j = text.find(self.bot_token, seg_start)
+            seg = text[seg_start : j if j != -1 else len(text)]
+            head, sep, tail = seg.partition("[ARGS]")
+            if sep:
+                name, args_from = head.strip(), tail
+            else:
+                # official fallback: name flows straight into the args object
+                name, brace, rest = head.partition("{")
+                name, args_from = name.strip(), ("{" + rest) if brace else ""
+            # The model may tag a call [CALL_ID]<id>; the serving layer assigns ids.
+            name = name.split("[CALL_ID]", 1)[0].strip()
+            js = self._extract_json_object(args_from)
+            if js is None:
+                leftovers.append(seg.strip())
+            else:
+                try:
+                    parsed = json.loads(js)
+                except json.JSONDecodeError as e:
+                    logger.warning(f"Mistral large5 tool args not JSON: {js!r}: {e}")
+                    leftovers.append(seg.strip())
+                else:
+                    if isinstance(parsed, dict):
+                        actions.append({"name": name, "arguments": parsed})
+                        after = args_from[args_from.index(js) + len(js) :].strip()
+                        if after:
+                            leftovers.append(after)
+                    else:
+                        leftovers.append(seg.strip())
+            i = j
+        if not actions:
+            return StreamingParseResult(normal_text=(normal + "\n" + text[idx:]).strip(), calls=[])
+        content = "\n".join(part for part in [normal, *leftovers] if part)
+        return StreamingParseResult(normal_text=content, calls=self.parse_base_json(actions, tools))
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        """Call-granular streaming for the [TOOL_CALLS]<name>[ARGS]{json} wire: text
+        outside calls streams live; a call is released whole once its args object
+        closes, matching what detect_and_parse would extract from the same prefix."""
+        self._buffer += new_text
+        if not hasattr(self, "_tool_indices"):
+            self._tool_indices = self._get_tool_indices(tools)
+
+        normal_parts: List[str] = []
+        calls: List[ToolCallItem] = []
+        while self._buffer:
+            buf = self._buffer
+            pos = buf.find(self.bot_token)
+            if pos == -1:
+                hold = self._ends_with_partial_token(buf, self.bot_token)
+                release = buf[: len(buf) - hold] if hold else buf
+                if release:
+                    normal_parts.append(release)
+                    self._buffer = buf[len(release):]
+                break
+            if pos > 0:
+                normal_parts.append(buf[:pos])
+                self._buffer = buf = buf[pos:]
+            after_open = buf[len(self.bot_token):]
+            nxt = after_open.find(self.bot_token)
+            seg = after_open[:nxt] if nxt != -1 else after_open
+            head, sep, tail = seg.partition("[ARGS]")
+            if sep:
+                name, args_from = head.strip(), tail
+            else:
+                name, brace, rest = head.partition("{")
+                name, args_from = name.strip(), ("{" + rest) if brace else ""
+            js = self._extract_json_object(args_from)
+            if js is None:
+                if nxt == -1:
+                    break  # segment may still close with a later chunk
+                normal_parts.append(seg.strip())
+                self._buffer = buf[len(self.bot_token) + len(seg):]
+                continue
+            try:
+                parsed = json.loads(js)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Mistral large5 tool args not JSON: {js!r}: {e}")
+                parsed = None
+            if not isinstance(parsed, dict):
+                if nxt == -1:
+                    break
+                normal_parts.append(seg.strip())
+                self._buffer = buf[len(self.bot_token) + len(seg):]
+                continue
+            name = name.split("[CALL_ID]", 1)[0].strip()
+            if name not in self._tool_indices and not _should_forward_unknown_tool(name):
+                logger.warning(f"Model attempted to call undefined function: {name!r}")
+                drop = True
+            else:
+                drop = False
+            if self.current_tool_id == -1:
+                self.current_tool_id = 0
+            if not drop:
+                calls.append(
+                    ToolCallItem(tool_index=self.current_tool_id, name=name, parameters="")
+                )
+                calls.append(
+                    ToolCallItem(
+                        tool_index=self.current_tool_id,
+                        name=None,
+                        parameters=json.dumps(parsed, ensure_ascii=False),
+                    )
+                )
+                self.prev_tool_call_arr.append({"name": name, "arguments": parsed})
+                self.streamed_args_for_tool.append(js)
+                self.current_tool_id += 1
+            after_tail = args_from[args_from.index(js) + len(js):] if nxt == -1 else ""
+            self._buffer = buf[len(self.bot_token) + len(seg) - len(after_tail):]
+        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+
+
 class Llama32Detector(BaseFormatDetector):
     """
     Detector for Llama 3.2 models with json tool call format.
@@ -3877,6 +4056,7 @@ class FunctionCallParser:
         "minimax": MiniMaxDetector,
         "minimax_m3": MiniMaxM3Detector,
         "mistral": MistralDetector,
+        "mistral_large5": MistralLarge5Detector,
         "muse_glimmer": MuseGlimmerDetector,
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,

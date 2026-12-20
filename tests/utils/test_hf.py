@@ -2,10 +2,11 @@
 
 import copy
 import json
+from unittest.mock import patch
 
 import pytest
 
-from freetoken.utils.hf import cached_load_hf_config
+from freetoken.utils.hf import cached_load_hf_config, load_generation_sampling
 
 
 def _checkpoint(path, model_type: str, dtype: str, rope_parameters: dict) -> str:
@@ -32,3 +33,18 @@ def test_hf_overrides_load_as_if_the_checkpoint_config_said_so(tmp_path, model_t
     assert overrides == requested
     # a fresh copy each time: the override never reaches the cached checkpoint config
     assert cached_load_hf_config(checkpoint).text_config.rope_parameters["rope_type"] == "default"
+
+
+def test_mistral_large5_uses_readme_sampling_defaults_without_generation_config():
+    # Mistral5 checkpoints ship no generation_config.json, so the family branch
+    # supplies the README defaults instead of falling back to greedy decoding.
+    class _Stub:
+        def to_dict(self):
+            return {"model_type": "mistral_large5"}
+
+    with patch("freetoken.utils.hf.cached_load_hf_config", return_value=_Stub()):
+        assert load_generation_sampling("/models/anon") == {
+            "temperature": 1.0,
+            "top_p": 1.0,
+            "min_p": 0.005,
+        }

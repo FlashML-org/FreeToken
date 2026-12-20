@@ -36,6 +36,26 @@ def test_streaming_opens_reasoning_only_on_a_think_tag(kwargs, tools, family):
     assert _make_reasoning_parser(spec, state).parse_non_stream("A direct answer.") == ("", "A direct answer.")
 
 
+@pytest.mark.parametrize(
+    "kwargs,forced",
+    [
+        ({}, True),  # ML5 template default is high effort
+        ({"enable_thinking": True}, True),
+        ({"thinking_mode": "enabled"}, True),
+        ({"enable_thinking": False}, False),
+        ({"thinking_mode": "disabled"}, False),
+    ],
+)
+@pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "read"}}]])
+def test_mistral_force_reasoning_follows_thinking_toggle_not_tools(kwargs, forced, tools):
+    # tools must not force reasoning on mistral (the generic fallback did)
+    spec = GenSpec(messages=[], sampling_params=SimpleNamespace(), chat_template_kwargs=kwargs, template_tools=tools)
+    state = SimpleNamespace(config=SimpleNamespace(reasoning_parser="mistral"))
+    parser = _make_reasoning_parser(spec, state)
+    assert parser.parse_non_stream("[THINK]plan[/THINK]Answer") == ("plan", "Answer")
+    assert parser.parse_non_stream("Answer") == (("Answer", "") if forced else ("", "Answer"))
+
+
 # --------------------------------------------------------------- gpt-oss harmony
 ANALYSIS_FINAL = (
     "<|channel|>analysis<|message|>The user says hi. Greet back.<|end|>"

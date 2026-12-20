@@ -147,7 +147,7 @@ class Scheduler(SchedulerIOMixin):
         # Floor the prefill chunk by the cache manager's cap (DSV4: ~half the window pool) so a
         # sliding-window cache chunks long prompts and frees out-of-window pages between chunks
         # instead of OOMing _alloc_window on a prompt longer than the window pool.
-        _chunk_cap = self.cache_manager.prefill_chunk_budget
+        _chunk_cap = self._prefill_chunk_cap()
         self.prefill_budget = (
             min(config.max_extend_tokens, _chunk_cap) if _chunk_cap else config.max_extend_tokens
         )
@@ -216,13 +216,27 @@ class Scheduler(SchedulerIOMixin):
         # The prefill chunk cap tracks the CURRENT window-pool size (DSV4); a rebuild that
         # shrank the pool must shrink the cap too, or the next long prompt is chunked against
         # the stale budget and crashes _alloc_window.
-        _chunk_cap = self.cache_manager.prefill_chunk_budget
+        _chunk_cap = self._prefill_chunk_cap()
         self.prefill_budget = (
             min(self.config.max_extend_tokens, _chunk_cap)
             if _chunk_cap else self.config.max_extend_tokens
         )
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
+
+    def _prefill_chunk_cap(self) -> int | None:
+        """Smallest prefill-chunk cap from any source: the cache manager's window-pool
+        cap (DSV4) and the model's own transient-memory cap (ml5 GDP householder
+        expansion). None when neither source caps."""
+        caps = [
+            c
+            for c in (
+                self.cache_manager.prefill_chunk_budget,
+                getattr(getattr(self.engine, "model", None), "max_prefill_chunk", None),
+            )
+            if c
+        ]
+        return min(caps) if caps else None
 
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
         """

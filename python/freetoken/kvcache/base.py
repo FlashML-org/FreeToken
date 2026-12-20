@@ -190,6 +190,15 @@ class BaseKVCachePool(ABC):
     ) -> None: ...
 
     @property
+    def num_rows(self) -> int:
+        """Physical row count for row-gathered attention; pools without it stay dense-only."""
+        raise NotImplementedError(f"{type(self).__name__} has no row-gathered KV view")
+
+    def kv_rows(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Flat [num_rows, kv_heads * head_dim] K/V views addressed by out_loc-style rows."""
+        raise NotImplementedError(f"{type(self).__name__} has no row-gathered KV view")
+
+    @property
     @abstractmethod
     def device(self) -> torch.device: ...
 

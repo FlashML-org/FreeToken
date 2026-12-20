@@ -225,6 +225,7 @@ def resolve_sampling(
     temperature: float | None,
     top_k: int | None,
     top_p: float | None,
+    min_p: float | None,
     max_tokens: int | None,
     ignore_eos: bool,
     model_sampling: dict[str, Any],
@@ -253,6 +254,7 @@ def resolve_sampling(
         temperature=pick(temperature, "temperature", 0.0),
         top_k=pick(top_k, "top_k", -1),
         top_p=pick(top_p, "top_p", 1.0),
+        min_p=pick(min_p, "min_p", 0.0),
         stop_strs=[s for s in stop_list if s],  # drop empty strings (would match everything)
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,
@@ -495,6 +497,11 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     elif parser_name in ("flint", "ricursive"):
         # These families open their own optional think block, including when tools are present.
         force_reasoning = False
+    elif parser_name == "mistral":
+        # The ML5 template emits [THINK] only when thinking is enabled; tools do
+        # not force it, so the generic fallback would mislabel tool turns.
+        ctk = spec.chat_template_kwargs or {}
+        force_reasoning = ctk.get("enable_thinking") is not False and ctk.get("thinking_mode") != "disabled"
     elif parser_name == "minimax_m3":
         # M3's template pre-opens <mm:think> only in thinking_mode "enabled" (the
         # model then emits just the closing tag); "adaptive" (default) leaves the

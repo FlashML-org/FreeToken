@@ -97,6 +97,7 @@ class ResponsesRequest(BaseModel):
     max_output_tokens: int | None = None
     temperature: float | None = None
     top_p: float | None = None
+    min_p: float | None = None
     top_k: int | None = None
     stream: bool = False
     # llama.cpp's field: every delta event carries the timings block (effective only with
@@ -266,6 +267,7 @@ def convert_responses_to_genspec(
             temperature=req.temperature,
             top_k=req.top_k,
             top_p=req.top_p,
+            min_p=req.min_p,
             max_tokens=req.max_output_tokens or default_max_tokens,
             ignore_eos=False,
             model_sampling=model_sampling,
