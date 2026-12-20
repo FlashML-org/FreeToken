@@ -35,12 +35,13 @@ class MistralLarge5MMProcessor(MMProcessor):
         self.placeholder = [self.image_token_id]
         self.patch_dim = 3 * self.patch * self.patch
 
-    def process(self, images: list[bytes]) -> list[MMItem]:
+    def process(self, images: list[Any]) -> list[MMItem]:
         from PIL import Image
 
         items: list[MMItem] = []
-        for image_bytes in images:
-            img = Image.open(io.BytesIO(image_bytes)).convert("RGB")
+        for img in images:
+            if not hasattr(img, "size"):  # base apply() opens PIL; accept raw bytes too
+                img = Image.open(io.BytesIO(img)).convert("RGB")
             x = self._preprocess(img)
             item_hash = content_hash(x)
             items.append(
@@ -62,6 +63,10 @@ class MistralLarge5MMProcessor(MMProcessor):
             w, h = math.floor(w / ratio), math.floor(h / ratio)
         num_w = (w - 1) // self.patch + 1
         num_h = (h - 1) // self.patch + 1
+        # merging_layer reshapes to (h//2, 2, w//2, 2, d): patch counts must be
+        # multiples of spatial_merge_size or the view blows up mid-request.
+        num_w = (num_w + self.merge - 1) // self.merge * self.merge
+        num_h = (num_h + self.merge - 1) // self.merge * self.merge
         import torchvision.transforms.functional as TF
 
         t = TF.resize(

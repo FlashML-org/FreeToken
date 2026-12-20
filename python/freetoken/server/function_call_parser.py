@@ -1156,6 +1156,94 @@ class MistralDetector(BaseFormatDetector):
         return None
 
 
+class MistralLarge5Detector(BaseFormatDetector):
+    """
+    Detector for the Mistral native tool grammar (Nemotron / Mistral 5, tekken
+    tokenizers), whose wire format is:
+
+    ```
+    [TOOL_CALLS]<name>[ARGS]{json_args}[TOOL_CALLS]<name2>[ARGS]{...}
+    ```
+
+    Parallel calls concatenate. The official vLLM fork also allows a name to
+    flow straight into ``{`` without ``[ARGS]``; we accept that too.
+    Different wire format from MistralDetector (v0.3 JSON array), so it is a
+    separate registered parser.
+    """
+
+    toolcall_opener = "[TOOL_CALLS]"
+    # grammar-aware streaming is a future optimization; the serving layer
+    # buffers and calls detect_and_parse at stream end
+    supports_streaming = False
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "[TOOL_CALLS]"
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    @staticmethod
+    def _extract_json_object(text: str) -> str | None:
+        start = text.find("{")
+        if start == -1:
+            return None
+        depth = 0
+        in_string = False
+        escape = False
+        for i in range(start, len(text)):
+            ch = text[i]
+            if escape:
+                escape = False
+                continue
+            if ch == "\\":
+                escape = True
+                continue
+            if ch == '"':
+                in_string = not in_string
+                continue
+            if in_string:
+                continue
+            if ch == "{":
+                depth += 1
+            elif ch == "}":
+                depth -= 1
+                if depth == 0:
+                    return text[start : i + 1]
+        return None
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        idx = text.find(self.bot_token)
+        if idx == -1:
+            return StreamingParseResult(normal_text=text, calls=[])
+        normal = text[:idx].strip()
+        actions = []
+        i = idx
+        while i != -1:
+            seg_start = i + len(self.bot_token)
+            j = text.find(self.bot_token, seg_start)
+            seg = text[seg_start : j if j != -1 else len(text)]
+            head, sep, tail = seg.partition("[ARGS]")
+            if sep:
+                name = head.strip()
+                args_from = tail
+            else:
+                # official fallback: name flows straight into the args object
+                name, brace, rest = head.partition("{")
+                name = name.strip()
+                args_from = ("{" + rest) if brace else ""
+            js = self._extract_json_object(args_from)
+            if js is not None:
+                try:
+                    actions.append({"name": name, "arguments": json.loads(js)})
+                except json.JSONDecodeError as e:
+                    logger.warning(f"Mistral large5 tool args not JSON: {js!r}: {e}")
+            i = j
+        if not actions:
+            return StreamingParseResult(normal_text=(normal + "\n" + text[idx:]).strip(), calls=[])
+        return StreamingParseResult(normal_text=normal, calls=self.parse_base_json(actions, tools))
+
+
 class Llama32Detector(BaseFormatDetector):
     """
     Detector for Llama 3.2 models with json tool call format.
@@ -3877,6 +3965,7 @@ class FunctionCallParser:
         "minimax": MiniMaxDetector,
         "minimax_m3": MiniMaxM3Detector,
         "mistral": MistralDetector,
+        "mistral_large5": MistralLarge5Detector,
         "muse_glimmer": MuseGlimmerDetector,
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
