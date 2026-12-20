@@ -1153,6 +1153,11 @@ class Inkling2ReasoningParser(BaseReasoningParser):
         return ReasoningParseResult(reasoning_text="".join(reasoning), normal_text="".join(content))
 
 
+class NanoReasoningParser(BaseReasoningParser):
+    def __init__(self, force_reasoning=False, stream_reasoning=True):
+        super().__init__("[THINK]", "[/THINK]", force_reasoning=False, stream_reasoning=stream_reasoning)
+
+
 class ReasoningParser:
     """Wraps a reasoning detector for streaming and non-streaming use."""
 
@@ -1163,6 +1168,7 @@ class ReasoningParser:
         "gpt_oss": GptOssHarmonyReasoningParser,
         "qwen3": Qwen3ReasoningParser,
         "qwen4": Qwen4ReasoningParser,
+        "nemochonk": NanoReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,

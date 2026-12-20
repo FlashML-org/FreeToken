@@ -104,6 +104,7 @@ auto operator==(const DLDataType &a, const DLDataType &b) -> bool {
 const auto kNCCLDtypeMap =
     std::unordered_map<DLDataType, ncclDataType_t, DLDataTypeHash>{
         {{DLDataTypeCode::kDLFloat, 16, 1}, ncclFloat16},
+        {{DLDataTypeCode::kDLFloat, 32, 1}, ncclFloat32},
         {{DLDataTypeCode::kDLBfloat, 16, 1}, ncclBfloat16},
     };
 

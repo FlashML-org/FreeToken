@@ -546,6 +546,10 @@ class Engine:
 
         self.device = bind_assigned_gpu(config.tp_info.rank)
         _adjust_config(config)
+        if getattr(config.model_config, "model_type", None) == "nemochonk" and tp.size > 1:
+            from freetoken.models.nemochonk.config import bind_numa_worker
+
+            bind_numa_worker(tp.rank, self.device.index)
         torch.manual_seed(42)
         self.stream = torch.cuda.Stream()
         # two: overlap scheduling launches the next prefill before the previous one is drained
@@ -698,6 +702,8 @@ class Engine:
 
         # ======================= Sampler initialization ========================
         self.sampler = Sampler(self.device, config.model_config.vocab_size)
+        if getattr(config.model_config, "model_type", None) == "nemochonk" and tp.size > 1:
+            self.sampler.sampling_group = tp
 
         # padded rows replay this request, so it carries one token per decode row
         self.dummy_req = Req(
@@ -1658,6 +1664,13 @@ class Engine:
         )
 
     def shutdown(self) -> None:
+        # Nano's section graphs retain NCCL collectives even with the generic
+        # graph runner disabled. Release them before closing the communicator.
+        if getattr(self.config.model_config, "model_type", None) == "nemochonk":
+            if self.spec is not None:
+                self.spec.detach(keep_kv=False)
+            else:
+                self.model.reset_verify_graphs()
         self.graph_runner.destroy_cuda_graphs()
         destroy_parallel_state()
         torch.distributed.destroy_process_group()
@@ -2153,6 +2166,28 @@ def _adjust_config(config: EngineConfig):
                 f"{getattr(model_config, 'model_type', 'model')} is a dense model (no routed "
                 f"experts); ignoring MoE settings: {', '.join(dropped)}"
             )
+
+    if getattr(model_config, "model_type", None) == "nemochonk":
+        # GDP and index keys follow one live request. A prefix hit would need matching state snapshots.
+        if config.dtype != torch.bfloat16 or config.kv_format.quantized:
+            raise ValueError("NemoChonk requires BF16 weights and KV")
+        if config.max_seq_len > model_config.rotary_config.max_position:
+            raise ValueError("NemoChonk exceeds the supported context including speculative slots")
+        object.__setattr__(model_config, "context_slots", config.max_seq_len)
+        if config.speculative_algorithm not in (None, "mtp") or config.moe_cpu_layers or config.moe_strategy not in ("auto", "offload", "fused"):
+            raise ValueError("NemoChonk supports GPU decode with MXFP4 experts and optional MTP")
+        if config.tp_info.size > 1:
+            if config.moe_strategy == "fused":
+                raise ValueError("NemoChonk tensor parallelism requires offloaded experts")
+            override("moe_strategy", "offload")
+            override("moe_host_pool", "numa")
+        elif config.moe_strategy == "auto":
+            override("moe_strategy", "offload")
+        if config.moe_strategy == "offload" and not (config.moe_cache_size or config.moe_cache_mem or config.moe_cache_rate):
+            override("moe_cache_auto", True)
+        override("cache_type", "naive")
+        override("cuda_graph_bs", [])
+        override("cuda_graph_max_bs", 0)
 
     if single_stream_only:
         # The model runs one sequence at a time: it collapses the batch to one row and the

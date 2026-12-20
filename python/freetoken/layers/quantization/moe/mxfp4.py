@@ -1,4 +1,4 @@
-"""MXFP4 experts: the standard OCP form (DeepSeek-V4) and the gpt-oss variant with biases."""
+"""MXFP4 experts for DeepSeek-V4, gpt-oss and NemoChonk Nano."""
 
 from __future__ import annotations
 
@@ -130,6 +130,59 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         )
 
 
+class NanoMxfp4MoEKernel(MoEKernel):
+    """Two bias-free projections, with a single clamped squared-ReLU intermediate."""
+
+    name = "triton_nemochonk"
+    shards = True
+
+    def unusable_reason(self, cfg):
+        if cfg.activation != "squared_relu" or cfg.limit is None or cfg.limit <= 0:
+            return "requires clamped squared ReLU"
+        if cfg.hidden % GROUP or cfg.local_intermediate % GROUP:
+            return "MXFP4 shards must preserve 32-element groups"
+        return self._common_reject(cfg, tp_ok=False, cpu_ok=False, plain_silu_only=False)
+
+    def bank_axes(self, cfg):
+        return {"up": COLS, "up_scale": COLS, "down": ROWS, "down_scale": ROWS}
+
+    def layout(self, cfg):
+        h, i = cfg.hidden, cfg.local_intermediate
+        return {
+            "up": BankSpec((h // 2, i), torch.uint8),
+            "up_scale": BankSpec((h // GROUP, i), torch.uint8),
+            "down": BankSpec((i // 2, h), torch.uint8),
+            "down_scale": BankSpec((i // GROUP, h), torch.uint8),
+        }
+
+    def pack(self, pieces, cfg, out):
+        for name, dest in out.items():
+            dest.copy_(pieces[name].transpose(1, 2))
+        return {}
+
+    def apply(self, layer, x, topk_weights, topk_ids, view, *, is_prefill):
+        from freetoken.kernel import mxfp4_splitk_gemv_triton
+
+        ids = topk_ids.flatten().contiguous()
+
+        def project(inputs, role):
+            weight = view.tensors[role]
+            # Preserve the down projection through the weighted sum and the TP reduction.
+            out = inputs.new_empty((ids.numel(), weight.size(2)), dtype=torch.float32) if role == "down" else None
+            return mxfp4_splitk_gemv_triton(
+                inputs, weight, view.tensors[role + "_scale"], None, ids,
+                weight.size(2), inputs.size(1), inputs.stride(0), 8, out=out,
+            )
+
+        routed = x.expand(ids.numel(), -1) if x.size(0) == 1 else x.repeat_interleave(layer.top_k, dim=0)
+        hidden = project(routed, "up")
+        clamped = (layer.limit * torch.tanh(hidden.float() / layer.limit)).to(x.dtype)
+        out = project(clamped.relu().square(), "down").view(x.size(0), layer.top_k, -1)
+        from freetoken.kernel.triton.nano import nano_weighted_sum
+
+        return nano_weighted_sum(out, topk_weights)
+
+
 @register_method(QuantKind.MXFP4, LayerKind.MOE)
 class Mxfp4MoEMethod(MoEMethod):
-    candidates = (TritonMxfp4MoEKernel, TritonGptossMxfp4MoEKernel)
+    candidates = (TritonMxfp4MoEKernel, TritonGptossMxfp4MoEKernel, NanoMxfp4MoEKernel)

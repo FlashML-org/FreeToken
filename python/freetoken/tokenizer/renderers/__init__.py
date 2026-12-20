@@ -7,18 +7,21 @@ from freetoken.utils import cached_load_hf_config
 from .base import ChatRenderError, ChatRenderer, join_text_parts
 from .dsv4 import Dsv41Renderer, Dsv4Renderer
 from .jinja import JinjaRenderer
+from .nemochonk import NanoRenderer
 from .qwen4 import Qwen4Renderer
 
 # hf: the chat template; the others: that family's chat encoder
-TOKENIZER_MODES = ("auto", "hf", "dsv4", "dsv41", "qwen4")
+TOKENIZER_MODES = ("auto", "hf", "dsv4", "dsv41", "qwen4", "nemochonk")
 
 _RENDERERS: dict[str, type[ChatRenderer]] = {
+    "nemochonk": NanoRenderer,
     "dsv4": Dsv4Renderer,
     "dsv41": Dsv41Renderer,
     "qwen4": Qwen4Renderer,
 }
 # Registry architecture -> the mode auto picks. GGUFs map through their registry keys; a Qwen4 GGUF gets its own from its tokenizer (models/gguf/config.py)
 _ARCH_TO_MODE = {
+    "NemoChonkForCausalLM": "nemochonk",
     "DeepseekV4ForCausalLM": "dsv4",
     "DeepseekV4GGUFForCausalLM": "dsv4",
     "DeepseekV41ForCausalLM": "dsv41",
