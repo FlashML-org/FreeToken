@@ -8,6 +8,7 @@ from freetoken.utils import is_sm90_supported, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
+    from freetoken.distributed import ParallelGroup
 
 
 @dataclass
@@ -61,6 +62,14 @@ def sample_impl(
 class Sampler:
     device: torch.device
     vocab_size: int
+    sampling_group: ParallelGroup | None = None
+
+    def _agree(self, tokens):
+        if self.sampling_group is None:
+            return tokens
+        # Use rank zero's random draw before penalties or prefix lengths advance.
+        # Nano vocabulary ids fit exactly in the FP32 PyNCCL collective.
+        return self.sampling_group.all_gather(tokens.float().contiguous())[:len(tokens)].to(tokens.dtype)
 
     def prepare(self, batch: Batch) -> BatchSamplingArgs:
         params = [r.sampling_params for r in batch.reqs]
@@ -121,6 +130,7 @@ class Sampler:
                     # greedy rows must follow argmax's deterministic tie-breaking.
                     greedy_tokens = torch.argmax(logits, dim=-1).to(tokens.dtype)
                     tokens = torch.where(args.greedy_mask, greedy_tokens, tokens)
+                tokens = self._agree(tokens)
             # Update on the sampling stream: overlapped scheduling can prepare the next
             # batch before the previous token reaches Req.input_ids on the CPU.
             for row, counts, _, _ in args.penalties:
@@ -148,7 +158,7 @@ class Sampler:
         if args.greedy_mask is not None:
             greedy_tokens = torch.argmax(logits, dim=-1).to(tokens.dtype)
             tokens = torch.where(rows(args.greedy_mask), greedy_tokens, tokens)
-        return tokens
+        return self._agree(tokens)
 
     def probs(self, logits: torch.Tensor, args: BatchSamplingArgs, drafts: torch.Tensor) -> torch.Tensor | None:
         """[bs*(k+1), V] fp32 distribution each verify row samples from (softmax(T), then top-k, then top-p, as the fused samplers apply them), penalized like sample_verify and one-hot at the argmax on greedy rows; None when every request is greedy."""

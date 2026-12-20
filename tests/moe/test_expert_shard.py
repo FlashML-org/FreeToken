@@ -77,6 +77,8 @@ def _cfg(i, **kw):
 
 
 FORMATS = {
+    "nemochonk": (lambda i: Mxfp4MoEMethod(_cfg(i, activation="squared_relu", limit=16.0)),
+                  lambda g, i: {k: v for k, v in _ds_mxfp4(g, i).items() if not k.startswith("gate")}),
     "ds_mxfp4": (lambda i: Mxfp4MoEMethod(_cfg(i, act_block=128), "triton"), _ds_mxfp4),
     "nvfp4": (lambda i: Nvfp4MoEMethod(_cfg(i), "triton"), _nvfp4),
     "bf16": (lambda i: UnquantizedMoEMethod(_cfg(i, strategy="offload")), _bf16),
@@ -145,6 +147,7 @@ def test_piece_shards_sum_to_the_full_expert(interleaved):
     (FORMATS["nvfp4"][0], 16),
     (FORMATS["bf16"][0], 1),
     (FORMATS["gptoss"][0], 32),
+    (FORMATS["nemochonk"][0], 32),
     (lambda i: Fp8BlockMoEMethod(_cfg(i)), 128),
 ])
 def test_alignment_rejects_shards_that_split_a_group(make_method, alignment):
@@ -181,7 +184,7 @@ def _fp8(g, i, device="cpu"):
 
 
 @cuda
-@pytest.mark.parametrize("fmt", ["nvfp4", "ds_mxfp4", "fp8"])
+@pytest.mark.parametrize("fmt", ["nvfp4", "ds_mxfp4", "fp8", "nemochonk"])
 @pytest.mark.parametrize("is_prefill", [False, True])
 def test_kernel_shard_outputs_sum_to_full(fmt, is_prefill):
     """The GPU kernels accept shard-width banks, and a TP-style cover reproduces the unsharded output.
@@ -201,7 +204,7 @@ def test_kernel_shard_outputs_sum_to_full(fmt, is_prefill):
     def run(view):
         banks, resident = _pack(slicing, slicing.slice_pieces(pieces, view), view.width)
         banks = {role: t.to(device) for role, t in banks.items()}
-        layer = SimpleNamespace(activation="silu", alpha=1.0, limit=None, apply_router_weight_on_input=False,
+        layer = SimpleNamespace(activation=slicing.cfg.activation, alpha=1.0, limit=slicing.cfg.limit, apply_router_weight_on_input=False,
                                 top_k=TOPK, quant_method=SimpleNamespace(cfg=slicing.config_at(view.width)))
         # a prefill kernel may overwrite its input with the output, and every shard reads the same x
         return slicing.kernel.apply(layer, x.clone(), weights, ids, ExpertView(banks, n=E), is_prefill=is_prefill).float()
@@ -419,7 +422,7 @@ def test_merge_node_cores_unions_affinity_pinned_numa_ranks():
 
 
 @cuda
-@pytest.mark.parametrize("fmt", ["nvfp4", "ds_mxfp4"])
+@pytest.mark.parametrize("fmt", ["nvfp4", "ds_mxfp4", "nemochonk"])
 @pytest.mark.parametrize("stored, view", [((0, 1024), (512, 1024)), ((0, 1024), (0, 256)), ((0, 512), (0, 512))])
 def test_offload_cache_fetches_the_gpu_shard_out_of_wide_banks(fmt, stored, view):
     from freetoken.moe.expert_banks import build_expert_banks

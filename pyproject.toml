@@ -78,6 +78,7 @@ Issues = "https://github.com/FlashML-org/FreeToken/issues"
 ft = "freetoken.cli:main"
 
 [project.optional-dependencies]
+nemochonk = ["mistral-common[image]>=1.13.1,<2"]
 dev = ["pytest>=6.0"]
 # Native fused-kernel packages. Without them the runtime falls back to the pure-Triton
 # kernels in freetoken.kernel.triton (and the 'triton' attention backend). Install

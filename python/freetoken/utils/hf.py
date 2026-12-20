@@ -35,6 +35,10 @@ def load_tokenizer(model_path: str) -> PreTrainedTokenizerBase:
         from freetoken.models.gguf.tokenizer import load_gguf_tokenizer
 
         return load_gguf_tokenizer(gguf_src)
+    if _nano_params(model_path) is not None:
+        from freetoken.tokenizer.renderers.nemochonk import NanoTokenizer
+
+        return NanoTokenizer(model_path)
     tokenizer = AutoTokenizer.from_pretrained(model_path, subfolder=tokenizer_subfolder(model_path))
     # Some Mistral models store chat_template in a separate JSON file
     if not getattr(tokenizer, "chat_template", None):
@@ -258,8 +262,25 @@ def _merge_sidecar_quantization_config(config: Any, model_path: str) -> None:
         config.quantization_config = quant
 
 
+def _nano_params(model_path):
+    filename = os.path.join(model_path, "params.json")
+    if not os.path.isfile(filename) or os.path.isfile(os.path.join(model_path, "config.json")):
+        return None
+    with open(filename, encoding="utf-8") as f:
+        data = json.load(f)
+    if data.get("gdp") and data.get("dsa") and data.get("moe") and data.get("dim") == 3072:
+        return data
+    return None
+
+
 @functools.cache
 def _load_hf_config(model_path: str) -> Any:
+    if (params := _nano_params(model_path)) is not None:
+        return RawConfigShim(
+            params, _name_or_path=os.fspath(model_path), architectures=["NemoChonkForCausalLM"],
+            model_type="nemochonk", hidden_size=params["dim"], eos_token_id=2, bos_token_id=1,
+            torch_dtype="bfloat16", quantization_config={"quant_method": "mxfp4"},
+        )
     # trust_remote_code: checkpoints that ship a custom config class via ``auto_map``
     # (e.g. MiniMax-M2) refuse to load without it. FreeToken only reads config fields
     # (parse_config) and never instantiates the checkpoint's modeling code.
