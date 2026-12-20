@@ -39,6 +39,7 @@ from freetoken.layers.quantization.configs import Mxfp4Config
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
 
 from .config import MistralLarge5Args
+from .vision import VisionEncoder
 
 # ML5_DENSE=1 forces the dense MQA path (indexer bypassed) for A/B debugging
 _ML5_DENSE = os.environ.get("ML5_DENSE", "") == "1"
@@ -659,7 +660,20 @@ class MistralLarge5ForConditionalGeneration(BaseLLMModel):
             embedding_dim=args.hidden_size,
             tie_word_embeddings=False,
         )
+        self.vision = (
+            VisionEncoder(config) if getattr(config, "vision_config", None) else None
+        )
         super().__init__()
+
+    # ---- SupportsMultimodal ----
+
+    def place_encoder_weights(self, mode: str) -> None:
+        if self.vision is not None:
+            self.vision.place_weights(mode)
+
+    def encode(self, item: Any) -> torch.Tensor:
+        assert self.vision is not None
+        return self.vision.encode(item)
 
     def load_state_dict(self, state_dict, **kwargs):  # type: ignore[override]
         result = super().load_state_dict(state_dict, **kwargs)

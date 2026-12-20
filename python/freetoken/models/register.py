@@ -1,8 +1,9 @@
 from __future__ import annotations
 
 import importlib
+from collections.abc import Callable
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Callable
+from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from freetoken.distributed import ParallelGroup
@@ -50,6 +51,9 @@ _QWEN_VL_ROOTS = _LANGUAGE_MODEL_ROOT + (("visual", "model.visual"),)
 _QWEN_VL_PROCESSOR = "freetoken.mm.processors.qwen_vl:QwenVLMMProcessor"
 # TODO: video once the processor samples frames; the tower already takes grid_thw with t > 1
 _QWEN_VL_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
+_ML5_PROCESSOR = "freetoken.mm.processors.mistral_large5:MistralLarge5MMProcessor"
+# the mistral3-lineage ViT under vision_encoder; projector weights sit at the ckpt top level
+_ML5_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
 _DFLASH2 = ("dflash", "freetoken.models.dflash:DFlash2DraftModel")
 _QWEN3_5_DRAFTS = (("mtp", "freetoken.models.qwen3_5_moe.mtp:Qwen3_5MTPDraft"), _DFLASH2)
 _QWEN4_EXP_DRAFTS = (("mtp", "freetoken.models.qwen4_exp.mtp:Qwen4ExpMTPDraft"), _DFLASH2)
@@ -440,12 +444,16 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
     # Mistral Large 5 (model_type mistral_large5; NemoChonk-Nano-95B-A7B-Preview):
     # params.json checkpoint, tekken.json tokenizer. 63 decoder blocks from a
     # 72-char hybrid_layer_pattern: GDP linear-attention or NoPE sparse-MQA mixers
-    # (indexer dense in P0) with a 3-stream wide residual, latent shortcut MoE
-    # (512 mxfp4 experts top-10 + shared) / dense FFN / no FFN. The family owns its
-    # MoE, wide residual and fp8 fold, so no engine quant/weight mappings apply.
+    # with a 3-stream wide residual, latent shortcut MoE (512 mxfp4 experts top-10
+    # + shared) / dense FFN / no FFN. The family owns its MoE, wide residual and
+    # fp8 fold, so no engine quant/weight mappings apply. The MTP draft is the
+    # checkpoint's own mtp_layers.0 block, run single-stream under the target head.
     "MistralLarge5ForConditionalGeneration": ModelSpec(
         "freetoken.models.mistral_large5",
         "MistralLarge5ForConditionalGeneration",
+        spec_drafts=(("mtp", "freetoken.models.mistral_large5.mtp:MistralLarge5MTPDraft"),),
+        mm_processor=_ML5_PROCESSOR,
+        encoders=_ML5_ENCODERS,
     ),
     # Muse-Glimmer-30B (model_type muse_glimmer): multimodal wrapper config (text tower in
     # text_config, weights under model.language_model.); the windowed ViT under
@@ -649,7 +657,12 @@ def checkpoint_quant_config(
     """The checkpoint's QuantConfig under the family's naming, serving its bf16 layers (those ``online_modules`` names, when given) as the ``online`` kind.
 
     A GGUF family gets the GGUF dialect over the file's tensor table, named through the ``to_gguf`` its module exports."""
-    from freetoken.layers.quantization import GGUFConfig, NameMap, QuantConfig, QuantKind
+    from freetoken.layers.quantization import (
+        GGUFConfig,
+        NameMap,
+        QuantConfig,
+        QuantKind,
+    )
 
     name_map = NameMap(roots=spec.checkpoint_roots, segments=spec.checkpoint_segments, packed=spec.packed_modules_mapping)
     if spec.parse_config == "parse_gguf_config":

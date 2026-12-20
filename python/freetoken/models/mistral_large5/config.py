@@ -208,12 +208,16 @@ def build_params_shim(params: dict, _name_or_path: str | None = None) -> RawConf
         "linear_num_householder": gdp["num_householder"],
         "linear_decay_lower_bound": decay.get("lower_bound"),
         # native payload kept verbatim for load_args
+        "projector_gelu_tanh_approximate": bool(
+            params.get("projector_gelu_tanh_approximate", True)
+        ),
         "params": params,
         "moe": moe,
         "gdp": gdp,
         "residual": params.get("residual", {}),
         "dsa": params.get("dsa"),
         "vision_encoder": params.get("vision_encoder"),
+        "vision_config": params.get("vision_encoder"),  # EncoderSpec config_key alias
         "mtp": params.get("mtp"),
     }
     if params.get("dtype") in ("float32", "fp32"):
@@ -304,7 +308,12 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
     )
 
 
+@dataclass(frozen=True)
 class MistralLarge5ModelConfig(ModelConfig):
+    # the checkpoint's flat vision_encoder dict rides the base vision_config field;
+    # the projector gelu flavor needs its own slot
+    projector_gelu_tanh_approximate: bool = True
+
     # the interleaved M/E block layout has neither leading-dense nor all-MoE shape,
     # so the property-based base count (num_layers - first_k_dense_replace) overstates it
     @property
@@ -370,6 +379,11 @@ def parse_config(hf_config: Any) -> ModelConfig:
     # the MoE tail, so the engine's dense-prefix knob stays 0 and every block gets
     # expert slots; the family's decoder picks dense/none FFN per block from args.
     return MistralLarge5ModelConfig(
+        projector_gelu_tanh_approximate=bool(
+            getattr(hf_config, "projector_gelu_tanh_approximate", True)
+        ),
+        # EncoderSpec gates the ViT on the base field carrying the native dict
+        vision_config=getattr(hf_config, "vision_encoder", None),
         num_layers=num_layers,
         num_qo_heads=int(getattr(hf_config, "num_attention_heads", 16)),
         num_kv_heads=args.num_kv_heads,

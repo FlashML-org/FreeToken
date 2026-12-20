@@ -14,7 +14,7 @@ import triton
 import triton.language as tl
 from triton.language.extra.libdevice import exp2
 
-BLOCK_T = 128
+BLOCK_T = 32  # consumer Blackwell 100 KB smem cap: D=256 K+V tiles pipeline fast
 
 
 @triton.jit
@@ -97,7 +97,7 @@ def ml5_sparse_mqa(
         sel.stride(0),
         out.stride(0),
         H=H, D=D, TOPK=sel.shape[1], BLOCK_T=BLOCK_T,
-        num_warps=8,
+        num_warps=8, num_stages=1,
     )
     return out
 

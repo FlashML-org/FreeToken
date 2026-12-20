@@ -103,7 +103,9 @@ def indexer_logits(
         return out
 
     BLOCK_H = triton.next_power_of_2(H)
-    BLOCK_T = 128
+    # consumer Blackwell caps dynamic smem at 100 KB; a 128-wide K tile with
+    # two stages exceeds it for D=128, so halve the tile and single-stage it.
+    BLOCK_T = 64
     grid = (S, B, triton.cdiv(T, BLOCK_T))
     _indexer_logits_kernel[grid](
         q, k, weights, out,
@@ -114,7 +116,7 @@ def indexer_logits(
         out.stride(0), out.stride(1), out.stride(2),
         H=H, D=D,
         BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T,
-        num_warps=4, num_stages=2,
+        num_warps=4, num_stages=1,
     )
     return out
 

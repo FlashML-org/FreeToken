@@ -68,16 +68,25 @@ def iter_weights(
     *,
     include_moe_experts: bool = True,
     include_non_moe: bool = True,
+    include_vision: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
     args = load_args(cached_load_hf_config(model_path))
     sublayer_blocks = args.sublayer_blocks
+    with_vision = include_vision and getattr(args, "vision_config", None)
+    vision_names: dict[str, str] = {}
     for file in tqdm(iter_weight_files(model_path), desc="Loading mistral_large5 weights"):
         # read on CPU: the fp8->bf16 dequant peaks are big and GPU staging doubles them
         with safetensors.safe_open(file, framework="pt") as f:
             for raw_name in list(f.keys()):
-                if raw_name.endswith(_QSCALE_SUFFIX) or raw_name.startswith(
-                    ("vision_encoder.", "patch_merger.", "vision_language_adapter.", "mtp_", "pre_mm_projector_norm")
+                if raw_name.endswith(_QSCALE_SUFFIX):
+                    continue
+                if raw_name.startswith(
+                    ("vision_encoder.", "patch_merger.", "vision_language_adapter.", "pre_mm_projector_norm")
                 ):
+                    if with_vision:
+                        vision_names.setdefault(raw_name, file)
+                    continue
+                if raw_name.startswith("mtp_"):
                     continue
                 if raw_name in _TOP_RENAMES:
                     name = _TOP_RENAMES[raw_name]
@@ -104,6 +113,58 @@ def iter_weights(
                 else:
                     tensor = tensor.to(device)
                 yield name, tensor
+    if with_vision:
+        yield from _iter_vision(vision_names, device)
+
+
+_VISION_ATTN_RE = re.compile(r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.(wq|wk|wv)\.weight$")
+_VISION_RENAMES = {
+    "patch_conv.weight": "vision.patch_conv_weight",
+    "ln_pre.weight": "vision.ln_pre_weight",
+    "attention.wo.weight": "attention.out_proj.weight",
+    "feed_forward.w1.weight": "feed_forward.gate_proj.weight",
+    "feed_forward.w2.weight": "feed_forward.down_proj.weight",
+    "feed_forward.w3.weight": "feed_forward.up_proj.weight",
+    "pre_mm_projector_norm.weight": "vision.pre_mm_projector_norm_weight",
+    "patch_merger.merging_layer.weight": "vision.merging_layer_weight",
+}
+
+
+def _vision_name(raw: str) -> str:
+    if raw in _VISION_RENAMES:  # top-level projector keys
+        return _VISION_RENAMES[raw]
+    if raw.startswith("vision_language_adapter."):
+        return "vision." + raw[len("vision_language_adapter."):]
+    if raw.startswith("vision_encoder."):
+        rest = raw[len("vision_encoder."):]
+        if rest in _VISION_RENAMES:  # tower heads: patch_conv, ln_pre
+            return _VISION_RENAMES[rest]
+        match = re.match(r"^transformer\.layers\.(\d+)\.(.*)$", rest)
+        if match:
+            idx, sub = match.groups()
+            return f"vision.transformer.{idx}." + _VISION_RENAMES.get(sub, sub)
+    raise KeyError(f"unmapped vision weight {raw}")
+
+
+def _iter_vision(names: dict[str, str], device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+    def load(name: str) -> torch.Tensor:
+        with safetensors.safe_open(names[name], framework="pt") as f:
+            return f.get_tensor(name).to(device)
+
+    fused: set[str] = set()
+    for name in sorted(names):
+        if _VISION_ATTN_RE.match(name):
+            fused.add(name)
+            continue
+        yield _vision_name(name), load(name)
+    by_block: dict[int, dict[str, str]] = {}
+    for name in fused:
+        idx, role = _VISION_ATTN_RE.match(name).groups()  # type: ignore[union-attr]
+        by_block.setdefault(int(idx), {})[role] = name
+    for idx in sorted(by_block):
+        roles = by_block[idx]
+        qkv = torch.cat([load(roles[r]) for r in ("wq", "wk", "wv")], dim=0)
+        yield f"vision.transformer.{idx}.attention.qkv_proj.weight", qkv
 
 
 _EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.w([12])\.(weight|weight_scale)$")
@@ -168,4 +229,59 @@ def iter_expert_pieces(
     return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
 
 
-__all__ = ["iter_expert_pieces", "iter_weights"]
+_MTP_PREFIX = "mtp_layers.0."
+_MTP_TOP_PREFIXES = ("mtp_linear.", "mtp_norm.", "mtp_norm_e.", "mtp_norm_h.")
+_MTP_INDEXER_PREFIX = "mtp_layers.0.attention.indexer."
+_MTP_EXPERT_RE = re.compile(r"^mtp_layers\.0\.experts\.(\d+)\.w([12])\.(weight|weight_scale)$")
+
+
+def iter_mtp_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+    """The MTP block as the draft names it: dense linears with any fp8 scale folded,
+    its experts left to the banks loader, its lightning indexer left out (the draft runs dense)."""
+    seen = False
+    for file in iter_weight_files(model_path):
+        with safetensors.safe_open(file, framework="pt") as f:
+            for raw_name in list(f.keys()):
+                top = raw_name.startswith(_MTP_TOP_PREFIXES)
+                if not raw_name.startswith(_MTP_PREFIX) and not top:
+                    continue
+                if (
+                    raw_name.endswith(_QSCALE_SUFFIX)
+                    or raw_name.startswith(_MTP_INDEXER_PREFIX)
+                    or _MTP_EXPERT_RE.match(raw_name) is not None
+                ):
+                    continue
+                seen = True
+                tensor = f.get_tensor(raw_name)
+                if tensor.dtype == torch.float8_e4m3fn:
+                    stem = raw_name.removesuffix(".weight")
+                    tensor = _dequant_fp8(tensor, f.get_tensor(stem + _QSCALE_SUFFIX))
+                elif _is_fp32_leaf(raw_name):
+                    tensor = tensor.to(torch.float32)
+                name = raw_name if top else f"layers.0.{raw_name[len(_MTP_PREFIX):]}"
+                yield name, tensor.to(device)
+    if not seen:
+        raise ValueError(f"{model_path} has no mtp_layers.0 weights")
+
+
+def iter_mtp_expert_pieces(model_path: str):
+    """The MTP block's routed experts as per-expert pieces for the draft's resident banks."""
+    from freetoken.moe.expert_pieces import per_expert_pieces
+
+    def locate(name: str):
+        match = _MTP_EXPERT_RE.match(name)
+        if match is None:
+            return None
+        return 0, int(match.group(1)), _EXPERT_ROLES[match.group(2)][match.group(3)]
+
+    def tensors():
+        for file in iter_weight_files(model_path):
+            with safetensors.safe_open(file, framework="pt", device="cpu") as f:
+                for name in list(f.keys()):
+                    if _MTP_EXPERT_RE.match(name) is not None:
+                        yield name, f.get_tensor(name)
+
+    return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
+
+
+__all__ = ["iter_expert_pieces", "iter_mtp_expert_pieces", "iter_mtp_weights", "iter_weights"]
