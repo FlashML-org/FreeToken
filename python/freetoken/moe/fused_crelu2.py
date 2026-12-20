@@ -30,7 +30,7 @@ def routed_experts_crelu2(
     )  # [T, top_k, I]
     h = torch.clamp(gate_up_out.float(), 0.0, limit).square_().to(x.dtype)
     out = _grouped_decode(
-        h, down, down_scale, topk_ids, topk_weights,
+        h.reshape(-1, gate_up.shape[1]), down, down_scale, topk_ids, topk_weights,
         a_row_is_route=True, mul_routed_weight=True,
     )  # [T, top_k, H]
     return out.float().sum(dim=1).to(x.dtype)
