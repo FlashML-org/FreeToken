@@ -116,7 +116,7 @@ def test_shim_folds_aliases_and_pins_dtype():
 def test_parse_config_groups_and_moe():
     cfg = parse_config(build_params_shim(_params(), _name_or_path="x"))
     assert cfg.num_layers == 40
-    assert not cfg.moe_enabled and cfg.expert_quant == "none"
+    assert cfg.moe_enabled and cfg.expert_quant == "none"
     linear, full = cfg.attention_groups
     assert isinstance(linear, LinearGatedDeltaGroupConfig)
     assert len(linear.layer_ids) == 32
