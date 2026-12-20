@@ -106,10 +106,7 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
 
         args = self._model_args(config)
         self.config = config
-        from freetoken.distributed import get_tp_info
-        from freetoken.utils import div_even
-
-        self.num_heads = div_even(config.num_qo_heads, get_tp_info().size)  # this rank's heads
+        # the query heads are read off each call's q: a model split by head under --tp passes its share
         self.kv_lora_rank = args.kv_lora_rank
         self.qk_rope_head_dim = args.qk_rope_head_dim
         self.latent_dim = self.kv_lora_rank + self.qk_rope_head_dim
@@ -196,14 +193,18 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
 
     # ----- attention ------------------------------------------------------------------
     def _attend(
-        self, q_cat: torch.Tensor, layer_id: int, sel: torch.Tensor, cnt: torch.Tensor
+        self, q_cat: torch.Tensor, layer_id: int, sel: torch.Tensor, cnt: torch.Tensor,
+        out: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Gathered-KV MLA over latent rows: q [b, m, H, 576] -> [b, m, H, 512]."""
+        """Gathered-KV MLA over latent rows: q [b, m, H, 576] -> [b, m, H, 512].
+        ``q_cat`` keeps its strides (a transposed bmm output needs no copy) and
+        ``out`` receives the result in place."""
         from freetoken.kernel.triton.glm_dsa_sparse import glm_dsa_sparse_attn
 
         return glm_dsa_sparse_attn(
             q_cat, self.kvcache.latent_rows(layer_id), sel, self.sm_scale,
-            counts=cnt, d_v=self.kv_lora_rank,
+            counts=cnt, d_v=self.kv_lora_rank, out=out,
+            kv_format=self.kvcache.kv_format, scale=self.kvcache.latent_scale(layer_id),
         )
 
     def mla_forward(
@@ -256,9 +257,13 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
                 md.sel.clear()
                 md.sel[layer_id] = (sel, cnt)
             sel, cnt = md.sel[self._leader[layer_id]]
-        q_cat = torch.cat([q_nope, q_pe], dim=-1).view(bs, 1, self.num_heads, self.latent_dim)
+        heads = q_nope.shape[1]  # this rank's heads: all of them, or N-th under --tp N
+        if q_pe.shape[-1] == 0:  # NoPE: the cat would be a full-width copy
+            q_cat = q_nope.unsqueeze(1)
+        else:
+            q_cat = torch.cat([q_nope, q_pe], dim=-1).view(bs, 1, heads, self.latent_dim)
         o = self._attend(q_cat, layer_id, sel, cnt)
-        return o.view(bs, self.num_heads, self.kv_lora_rank)
+        return o.view(bs, heads, self.kv_lora_rank)
 
     # ----- prefill / extend (eager) ------------------------------------------------------
     def _select_prefill(
@@ -290,7 +295,12 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
 
     def _prefill(self, md, layer_id, q_nope, q_pe, batch, inputs) -> torch.Tensor:
         t = q_nope.shape[0]
-        q_cat = torch.cat([q_nope, q_pe], dim=-1)  # [T, H, 576]
+        # NoPE (zero rope width): the cat would copy the whole [T, H, lora] q for
+        # nothing -- pass it through and let the kernel read its strides.
+        if q_pe.shape[-1] == 0:
+            q_cat = q_nope
+        else:
+            q_cat = torch.cat([q_nope, q_pe], dim=-1)  # [T, H, 576]
         reqs = batch.padded_reqs if hasattr(batch, "padded_reqs") else batch.reqs
         page_table = get_global_ctx().page_table
         qo = md.qo_indptr_cpu.tolist()
@@ -309,7 +319,8 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
                 )
                 for i, r in enumerate(reqs)
             ]
-        o = q_cat.new_empty(t, self.num_heads, self.kv_lora_rank)
+        heads = q_cat.shape[1]
+        o = q_cat.new_empty(t, heads, self.kv_lora_rank)
         for i, r in enumerate(reqs):
             m = qo[i + 1] - qo[i]
             if m == 0:
@@ -323,14 +334,19 @@ class DSAAttnBackend(DSAIndexerMixin, BaseAttnBackend):
                 # through per-query counts.
                 sel = page_table[r.table_idx, : r.device_len].view(1, 1, -1).to(torch.int32)
                 cnt = (batch.positions[qo[i] : qo[i + 1]] + 1).to(torch.int32).view(1, m)
-            o[qo[i] : qo[i + 1]] = self._attend(
-                q_cat[qo[i] : qo[i + 1]].view(1, m, self.num_heads, self.latent_dim),
+            # The kernel writes straight into the output slice (out=): no per-request
+            # attention output next to o at the peak.
+            self._attend(
+                q_cat[qo[i] : qo[i + 1]].view(1, m, heads, self.latent_dim),
                 layer_id, sel, cnt,
-            ).view(m, self.num_heads, self.kv_lora_rank)
+                out=o[qo[i] : qo[i + 1]].view(1, m, heads, self.kv_lora_rank),
+            )
         return o
 
     # ----- CUDA graph (decode) ----------------------------------------------------------
-    def init_capture_graph(self, max_seq_len: int, bs_list: List[int]) -> None:
+    def init_capture_graph(self, max_seq_len: int, bs_list: List[int], rows_per_req: int = 1) -> None:
+        if rows_per_req != 1:
+            raise NotImplementedError("dsa captures decode graphs only")
         self.max_seq_len = max_seq_len
         self.capture_bs = sorted(bs_list)
         max_bs = max(bs_list)

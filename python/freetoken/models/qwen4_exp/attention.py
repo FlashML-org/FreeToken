@@ -19,9 +19,9 @@ from typing import TYPE_CHECKING, Protocol
 
 import torch
 from freetoken.core import get_global_ctx
-from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearReplicated
-from freetoken.layers.rotary import get_rope
-from freetoken.utils import nvtx_annotate
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, GemmaPlusOneRMSNorm, LinearColParallelMerged, LinearOProj, LinearReplicated
+from freetoken.utils import aux_stream, maybe_run_parallel, nvtx_annotate
 
 if TYPE_CHECKING:
     from freetoken.core import Batch
@@ -52,25 +52,54 @@ class QSAIndexerInputs:
     eps: float
 
 
-class QSAAttentionBackend(Protocol):
-    """The hook ``Qwen4ExpAttention`` calls; ``attention/qsa_sparse.py`` implements it.
+@dataclass(frozen=True)
+class QSAAttentionInputs:
+    """The attention half of one QSA layer's forward, before any norm or rope.
 
-    ``q`` is [T, num_qo_heads, head_dim] and ``k``/``v`` are [T, num_kv_heads*head_dim], all post
-    norm+rope and in the model dtype; the return is [T, num_qo_heads, head_dim] (the layer applies
-    the output gate and ``o_proj``). ``layer_id`` is the decoder layer id; the backend maps it to
-    its own sparse-layer slot. Everything else -- KV store, per-request lengths, page rows -- comes
-    from ``batch`` exactly as for ``BaseAttnBackend.forward``.
+    ``qkv`` is the raw ``qkv_proj`` output ``[T, num_q*2*head_dim + 2*num_kv*head_dim]``: per q head
+    its query then its output gate, then K, then V. The backend applies, per head::
+
+        q_h = rope(rmsnorm(q_h) * (1 + q_norm_weight)),  k_h = rope(rmsnorm(k_h) * (1 + k_norm_weight))
+
+    with the norm rounded to bf16 before the rope, rope over the first ``rotary_dim``
+    dims at the attention positions (mrope on mrope models).
     """
 
-    def qsa_forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        index: QSAIndexerInputs,
-        layer_id: int,
-        batch: Batch,
-    ) -> torch.Tensor: ...
+    qkv: torch.Tensor
+    num_q_heads: int
+    num_kv_heads: int
+    q_norm_weight: torch.Tensor  # [head_dim], zero-centered
+    k_norm_weight: torch.Tensor  # [head_dim], zero-centered
+    eps: float
+
+
+class QSAAttentionBackend(Protocol):
+    """The hooks ``Qwen4ExpAttention`` calls, in order; ``attention/qsa_sparse.py`` implements them.
+
+    ``layer_id`` is the decoder layer id; the backend maps it to its own sparse-layer slot.
+    Everything else -- KV store, per-request lengths, page rows -- comes from ``batch`` exactly as
+    for ``BaseAttnBackend.forward``.
+    """
+
+    def qsa_plan(self, layer_id: int, batch: Batch) -> None:
+        """Per-forward setup from ``batch`` alone, before the projections."""
+        ...
+
+    def qsa_prepare(
+        self, attn: QSAAttentionInputs, index: QSAIndexerInputs, layer_id: int, batch: Batch
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Store this forward's K/V and index keys; return q ``[T, num_q, head_dim]`` post norm+rope and the gate ``[T, num_q*head_dim]``."""
+        ...
+
+    def qsa_select(self, layer_id: int, batch: Batch) -> torch.Tensor | None:
+        """The token indices each row attends to."""
+        ...
+
+    def qsa_attend(
+        self, q: torch.Tensor, indices: torch.Tensor | None, layer_id: int, batch: Batch
+    ) -> torch.Tensor:
+        """Attend each row over ``indices``; returns [T, num_q, head_dim] (the layer applies the gate and ``o_proj``)."""
+        ...
 
 
 class Qwen4ExpIndexer(BaseOP):
@@ -85,7 +114,7 @@ class Qwen4ExpIndexer(BaseOP):
         self.eps = config.rms_norm_eps
         self._split = [self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim]
         self.index_qk_proj = LinearReplicated(
-            args.hidden_size, sum(self._split), has_bias=False,
+            args.hidden_size, sum(self._split), has_bias=False, output_sizes=self._split,
             quant_config=config.quant, prefix=f"{prefix}.index_qk_proj",
         )
         self.q_layernorm = GemmaPlusOneRMSNorm(self.head_dim, eps=self.eps)
@@ -94,8 +123,8 @@ class Qwen4ExpIndexer(BaseOP):
     def forward(self, x: torch.Tensor) -> QSAIndexerInputs:
         q, k = self.index_qk_proj.forward(x).split(self._split, dim=-1)
         return QSAIndexerInputs(
-            q=q.reshape(-1, self.num_heads, self.head_dim).contiguous(),
-            k=k.reshape(-1, self.head_dim).contiguous(),
+            q=q.view(-1, self.num_heads, self.head_dim),
+            k=k.view(-1, self.head_dim),
             q_norm_weight=self.q_layernorm.weight,
             k_norm_weight=self.k_layernorm.weight,
             eps=self.eps,
@@ -105,9 +134,9 @@ class Qwen4ExpIndexer(BaseOP):
 class Qwen4ExpAttention(BaseOP):
     """Gated GQA with a QSA indexer::
 
-        q, gate = chunk(q_proj(x).view(-1, num_q, 2*head_dim), 2, -1)
-        q, k    = rope(q_norm(q), k_norm(k_proj(x)))          # first rotary_dim dims
-        o       = backend.qsa_forward(q, k, v_proj(x), indexer(x), layer_id, batch)
+        q, gate = backend.qsa_prepare(qkv_proj(x), indexer(x))  # q/k norm+rope, K/V and index-key stores
+        idx     = backend.qsa_select(layer_id, batch)
+        o       = backend.qsa_attend(q, idx, layer_id, batch)
         out     = o_proj(o * sigmoid(gate))
 
     q/k/v are one merged GEMM (``qkv_proj``, split ``[num_q*head_dim*2, kv, kv]``); the checkpoint
@@ -118,51 +147,42 @@ class Qwen4ExpAttention(BaseOP):
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = "") -> None:
         self.layer_id = layer_id
-        self.num_q = config.num_qo_heads
-        self.num_kv = config.num_kv_heads
+        tp = get_parallel().tp
+        self.num_q = config.num_qo_heads // tp.size
+        self.num_kv = config.num_kv_heads // tp.size
         self.head_dim = config.head_dim
         self.qo_attn_dim = self.num_q * self.head_dim
         self.kv_attn_dim = self.num_kv * self.head_dim
         self._qkv_split = [self.qo_attn_dim * 2, self.kv_attn_dim, self.kv_attn_dim]
+        full_q = config.num_qo_heads * self.head_dim
+        full_kv = config.num_kv_heads * self.head_dim
         self.qkv_proj = LinearColParallelMerged(
-            config.hidden_size, self._qkv_split, has_bias=False,
+            config.hidden_size, [2 * full_q, full_kv, full_kv], has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.qkv_proj",
         )
-        self.o_proj = LinearReplicated(
-            self.qo_attn_dim, config.hidden_size, has_bias=False,
+        self.o_proj = LinearOProj(
+            full_q, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
         self.q_norm = GemmaPlusOneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
         self.k_norm = GemmaPlusOneRMSNorm(self.head_dim, eps=config.rms_norm_eps)
-        rotary = config.rotary_config
-        self.rotary = get_rope(
-            head_dim=self.head_dim,
-            rotary_dim=rotary.rotary_dim,
-            max_position=rotary.max_position,
-            base=rotary.base,
-            rope_scaling=tuple(rotary.scaling.items()) if rotary.scaling else None,
-            mrope_section=tuple(rotary.mrope_section) if rotary.mrope_section is not None else None,
-            mrope_layout=rotary.mrope_layout,
-        )
         self.indexer = Qwen4ExpIndexer(config, layer_id, prefix=f"{prefix}.indexer")
+        self._aux_stream = aux_stream() if torch.cuda.is_available() else None
+        self._aux_events = (torch.cuda.Event(), torch.cuda.Event()) if torch.cuda.is_available() else (None, None)
 
     @nvtx_annotate("QSA")
     def forward(self, x: torch.Tensor, batch: Batch) -> torch.Tensor:
-        qg, k, v = self.qkv_proj.forward(x).split(self._qkv_split, dim=-1)
-        qg = qg.view(-1, self.num_q, self.head_dim * 2)
-        q = qg[..., : self.head_dim].contiguous()
-        gate = qg[..., self.head_dim :].reshape(-1, self.qo_attn_dim)
-        k = k.contiguous().view(-1, self.num_kv, self.head_dim)
-        v = v.contiguous()
-        self.q_norm.forward_inplace(q)
-        self.k_norm.forward_inplace(k)
-        q, k = self.rotary.forward(
-            batch.get_attn_positions(), q.view(-1, self.qo_attn_dim), k.view(-1, self.kv_attn_dim)
+        backend = get_global_ctx().attn_backend
+        backend.qsa_plan(self.layer_id, batch)
+        index, qkv = maybe_run_parallel(
+            lambda: self.indexer.forward(x), lambda: self.qkv_proj.forward(x), *self._aux_events, self._aux_stream
         )
-        index = self.indexer.forward(x)
-        o = get_global_ctx().attn_backend.qsa_forward(
-            q.view(-1, self.num_q, self.head_dim), k, v, index, self.layer_id, batch
+        attn = QSAAttentionInputs(
+            qkv, self.num_q, self.num_kv, self.q_norm.weight, self.k_norm.weight, self.q_norm.eps
         )
+        q, gate = backend.qsa_prepare(attn, index, self.layer_id, batch)
+        indices = backend.qsa_select(self.layer_id, batch)
+        o = backend.qsa_attend(q, indices, self.layer_id, batch)
         gated = o.reshape(-1, self.qo_attn_dim) * torch.sigmoid(gate)
         return self.o_proj.forward(gated)
 
@@ -184,6 +204,8 @@ class TorchDenseQSAReference:
         device: torch.device,
         dtype: torch.dtype,
     ) -> None:
+        from freetoken.layers.rotary import build_section_table, rope_cos_sin_table
+
         self.num_kv = config.num_kv_heads
         self.head_dim = config.head_dim
         self.sm_scale = config.attn_sm_scale or self.head_dim**-0.5
@@ -191,6 +213,17 @@ class TorchDenseQSAReference:
         self._shape = (num_slots, max_len, self.num_kv, self.head_dim)
         self._device = device
         self._dtype = dtype
+        rotary = config.rotary_config
+        with torch.device(device):
+            self._cos_sin = rope_cos_sin_table(
+                self.head_dim, rotary.rotary_dim, rotary.max_position, rotary.base,
+                tuple(rotary.scaling.items()) if rotary.scaling else None,
+            )
+        self._section_table = (
+            build_section_table(tuple(rotary.mrope_section), rotary.mrope_layout).to(device)
+            if rotary.mrope_section is not None
+            else None
+        )
 
     def _layer_cache(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         if layer_id not in self._cache:
@@ -199,26 +232,64 @@ class TorchDenseQSAReference:
             )
         return self._cache[layer_id]
 
-    def qsa_forward(
-        self,
-        q: torch.Tensor,
-        k: torch.Tensor,
-        v: torch.Tensor,
-        index: QSAIndexerInputs,
-        layer_id: int,
-        batch: Batch,
-    ) -> torch.Tensor:
-        del index
+    def project(self, attn: QSAAttentionInputs, batch: Batch) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+        """``(q [T, num_q, D], k [T, num_kv*D], v [T, num_kv*D], gate [T, num_q*D])`` per the :class:`QSAAttentionInputs` contract."""
+        from freetoken.layers.rotary import mrope_cos_sin_rows
+
+        d, num_q, num_kv = self.head_dim, attn.num_q_heads, attn.num_kv_heads
+        qg, k, v = attn.qkv.float().split([num_q * 2 * d, num_kv * d, num_kv * d], dim=-1)
+        qg = qg.view(-1, num_q, 2 * d)
+        positions = batch.get_attn_positions()
+        if self._section_table is not None:
+            if positions.dim() == 1:
+                positions = positions.unsqueeze(0).expand(3, -1)
+            cos_sin = mrope_cos_sin_rows(self._cos_sin, positions, self._section_table)
+        else:
+            cos_sin = self._cos_sin[positions.long()]
+
+        def norm_rope(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
+            x = x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + attn.eps) * (1.0 + weight.float())
+            x = x.to(self._dtype).float()
+            half = cos_sin.shape[1] // 2
+            cos, sin = cos_sin[:, None, :half], cos_sin[:, None, half:]
+            lo, hi = x[..., :half], x[..., half : 2 * half]
+            return torch.cat((lo * cos - hi * sin, hi * cos + lo * sin, x[..., 2 * half :]), dim=-1).to(self._dtype)
+
+        q = norm_rope(qg[..., :d], attn.q_norm_weight)
+        k = norm_rope(k.view(-1, num_kv, d), attn.k_norm_weight).reshape(-1, num_kv * d)
+        gate = qg[..., d:].reshape(-1, num_q * d).to(self._dtype)
+        return q, k, v.to(self._dtype), gate
+
+    def qsa_plan(self, layer_id: int, batch: Batch) -> None:
+        return None
+
+    def qsa_prepare(
+        self, attn: QSAAttentionInputs, index: QSAIndexerInputs, layer_id: int, batch: Batch
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        q, k, v, gate = self.project(attn, batch)
         k_cache, v_cache = self._layer_cache(layer_id)
         k = k.view(-1, self.num_kv, self.head_dim)
         v = v.view(-1, self.num_kv, self.head_dim)
+        offset = 0
+        for r in batch.padded_reqs:
+            n, slot, prefix = r.extend_len, r.table_idx, r.cached_len
+            k_cache[slot, prefix : prefix + n] = k[offset : offset + n]
+            v_cache[slot, prefix : prefix + n] = v[offset : offset + n]
+            offset += n
+        return q, gate
+
+    def qsa_select(self, layer_id: int, batch: Batch) -> None:
+        return None
+
+    def qsa_attend(
+        self, q: torch.Tensor, indices: torch.Tensor | None, layer_id: int, batch: Batch
+    ) -> torch.Tensor:
+        k_cache, v_cache = self._layer_cache(layer_id)
         out = torch.empty_like(q)
         offset = 0
         for r in batch.padded_reqs:
             n, slot, prefix = r.extend_len, r.table_idx, r.cached_len
             rows = slice(offset, offset + n)
-            k_cache[slot, prefix : prefix + n] = k[rows]
-            v_cache[slot, prefix : prefix + n] = v[rows]
             out[rows] = self._attend(
                 q[rows], k_cache[slot, : prefix + n], v_cache[slot, : prefix + n], prefix
             )
@@ -243,6 +314,7 @@ class TorchDenseQSAReference:
 
 __all__ = [
     "QSAAttentionBackend",
+    "QSAAttentionInputs",
     "QSAIndexerInputs",
     "Qwen4ExpAttention",
     "Qwen4ExpIndexer",

@@ -31,8 +31,8 @@ class _SharedExpert(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj.forward(silu_and_mul(self.gate_up_proj.forward(x)))
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
+        return self.down_proj.forward(silu_and_mul(self.gate_up_proj.forward(x)), reduce=reduce)
 
 
 class Qwen3_5DenseMLP(_SharedExpert):

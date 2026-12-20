@@ -56,8 +56,8 @@ class Glm5NextDSABackend(DSAAttnBackend):
     # ----- CUDA-graph decode staging ------------------------------------------------------
     # The tail rings are keyed by Req.table_idx; a captured decode step must read it
     # from a static buffer restaged per replay (rows/kvlen precedent in the parent).
-    def init_capture_graph(self, max_seq_len: int, bs_list) -> None:
-        super().init_capture_graph(max_seq_len, bs_list)
+    def init_capture_graph(self, max_seq_len: int, bs_list, rows_per_req: int = 1) -> None:
+        super().init_capture_graph(max_seq_len, bs_list, rows_per_req)
         self._slots_buf = torch.zeros(max(bs_list), dtype=torch.int64, device=self.device)
 
     def _stage_decode(self, batch: "Batch", bs: int, table_idx: torch.Tensor) -> None:
@@ -125,10 +125,12 @@ class Glm5NextDSABackend(DSAAttnBackend):
             ).to(self.device, non_blocking=True)
             cu_cpu = md.qo_indptr_cpu
             cu_seqlens = cu_cpu.to(self.device, non_blocking=True)
+            # on device: a CPU repeat_interleave over 2+ requests starts the OpenMP pool every step
             token_to_req = torch.repeat_interleave(
-                torch.arange(len(reqs), dtype=torch.int32),
-                (cu_cpu[1:] - cu_cpu[:-1]).to(torch.int64),
-            ).pin_memory().to(self.device, non_blocking=True)
+                torch.arange(len(reqs), dtype=torch.int32, device=self.device),
+                cu_seqlens.diff(),
+                output_size=t,
+            )
         slots = ring_slots.index_select(0, token_to_req.to(torch.int64))
         # page_size % kpool == 0, so out_loc % kp == position % kp: a group closes
         # exactly on position % kp == kp - 1. Non-closing rows land in the request's
@@ -243,9 +245,13 @@ class Glm5NextDSABackend(DSAAttnBackend):
             md.sel.clear()
             md.sel[layer_id] = (sel, cnt)
         sel, cnt = md.sel[self._leader[layer_id]]
-        q_cat = torch.cat([q_nope, q_pe], dim=-1).view(bs, 1, self.num_heads, self.latent_dim)
+        heads = q_nope.shape[1]  # this rank's heads: all of them, or N-th under --tp N
+        if q_pe.shape[-1] == 0:  # NoPE: the cat would be a full-width copy
+            q_cat = q_nope.unsqueeze(1)
+        else:
+            q_cat = torch.cat([q_nope, q_pe], dim=-1).view(bs, 1, heads, self.latent_dim)
         o = self._attend(q_cat, layer_id, sel, cnt)
-        return o.view(bs, self.num_heads, self.kv_lora_rank)
+        return o.view(bs, heads, self.kv_lora_rank)
 
     def _select_prefill(
         self, slot: int, q_idx: torch.Tensor, w: torch.Tensor,

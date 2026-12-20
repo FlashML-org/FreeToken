@@ -1,8 +1,9 @@
 # freetoken-kernel-cache
 
 `freetoken-kernel-cache` is a companion wheel for `freetoken`. It ships prebuilt
-TVM FFI kernel shared libraries so common runtime paths can load `.so` files
-directly instead of compiling with nvcc on first use.
+TVM FFI kernel shared libraries (ggml) so runtime paths can load `.so` files
+directly instead of compiling on first use. The other CUDA kernels compile at runtime
+with NVRTC (`freetoken.kernel.jit`) and are not in this wheel.
 
 ## Build Both Wheels
 
@@ -28,13 +29,6 @@ FREETOKEN_BUILD_PYTHON=.venv/bin/python \
 scripts/build-release-wheels.sh
 ```
 
-To build only a subset of the cache for quick checks:
-
-```bash
-FREETOKEN_KERNEL_CACHE_SPECS=freetoken__store_1024_128_1_false \
-scripts/build-release-wheels.sh
-```
-
 ## Wheel Contents
 
 The cache wheel contains one directory per kernel:
@@ -42,11 +36,11 @@ The cache wheel contains one directory per kernel:
 ```text
 freetoken_kernel_cache/
   jit_cache/
-    freetoken__store_1024_128_1_false/
-      freetoken__store_1024_128_1_false.so
+    freetoken__ggml/
+      freetoken__ggml.so
 ```
 
-At runtime, `freetoken.kernel.utils.load_jit()` and `load_aot()` look for
+At runtime, `freetoken.kernel.utils.load_aot()` looks for
 `freetoken_kernel_cache.get_jit_cache_dir()` and load
 `<jit_cache>/<kernel_name>/<kernel_name>.so` before falling back to JIT.
 
@@ -69,4 +63,4 @@ For release validation, disable runtime JIT:
 FREETOKEN_DISABLE_JIT=1 ft serve --model <path>
 ```
 
-With this flag, any cache miss fails immediately instead of compiling at runtime.
+With this flag, any cache miss fails immediately instead of compiling. NVRTC kernels still compile at runtime; they need no CUDA toolkit.

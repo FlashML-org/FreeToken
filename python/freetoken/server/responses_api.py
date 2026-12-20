@@ -65,6 +65,7 @@ from .generation import (
     GenerationError,
     GenResult,
     GenSpec,
+    GenUsage,
     ReasoningDelta,
     ToolCallArgsDelta,
     ToolCallsDelta,
@@ -75,6 +76,7 @@ from .generation import (
     resolve_sampling,
     split_tool_lists,
     submit_generation,
+    timings_block,
     with_keepalive,
 )
 from .request_logger import log_request
@@ -97,6 +99,9 @@ class ResponsesRequest(BaseModel):
     top_p: float | None = None
     top_k: int | None = None
     stream: bool = False
+    # llama.cpp's field: every delta event carries the timings block (effective only with
+    # --enable-timings-report; extra="allow" used to swallow it).
+    timings_per_token: bool = False
     tools: list[dict[str, Any]] | None = None
     tool_choice: Any | None = None
     reasoning: dict[str, Any] | None = None
@@ -155,6 +160,13 @@ async def handle_responses(
         spec = convert_responses_to_genspec(
             req, model_sampling, default_max_tokens=default_max,
             reasoning_parser=getattr(state.config, "reasoning_parser", None),
+            # stamp per-token only when the server opted into timings too; llama.cpp
+            # publishes partial timings on streams, so non-stream requests never pay
+            timings_per_token=bool(
+                req.stream
+                and req.timings_per_token
+                and getattr(state.config, "enable_timings_report", False)
+            ),
         )
         uid = await submit_generation(spec, state)
     except GenerationError as exc:
@@ -164,9 +176,13 @@ async def handle_responses(
 
     cache_report = getattr(state.config, "enable_cache_report", False)
     if req.stream:
+        # shared with generate_events: its ack loop stamps usage.timings before yielding
+        # each event, so a delta reads the snapshot of the ack behind it
+        usage = GenUsage()
         events = responses_stream_generator(
-            generate_events(uid, spec, state, source="/v1/responses"), req, response_id, created,
-            cache_report=cache_report,
+            generate_events(uid, spec, state, source="/v1/responses", usage=usage),
+            req, response_id, created,
+            cache_report=cache_report, state=state, usage=usage,
         )
         if request is not None:
             events = state.stream_with_cancellation(events, request, uid)
@@ -176,7 +192,9 @@ async def handle_responses(
         result = await generate_full(uid, spec, state, source="/v1/responses")
     except GenerationError as exc:
         return _error_response(400, str(exc), exc.code)
-    response = build_responses_response(result, req, response_id, created, cache_report=cache_report)
+    response = build_responses_response(
+        result, req, response_id, created, cache_report=cache_report, state=state
+    )
     return JSONResponse(content=response.model_dump(mode="json"))
 
 
@@ -190,6 +208,7 @@ def convert_responses_to_genspec(
     model_sampling: dict[str, Any],
     default_max_tokens: int = DEFAULT_MAX_OUTPUT_TOKENS,
     reasoning_parser: str | None = None,
+    timings_per_token: bool = False,
 ) -> GenSpec:
     # Collect every system/developer text — the top-level `instructions` PLUS any
     # system/developer-role input items (codex sends both: a system prompt as `instructions`
@@ -208,7 +227,10 @@ def convert_responses_to_genspec(
         for item in req.input:
             for m in _convert_input_item(item):
                 if m.get("role") == "system":
-                    system_texts.append(m.get("content") or "")
+                    content = m.get("content")
+                    if isinstance(content, list) and any(p.get("type") == "image" for p in content):
+                        raise ValueError("input_image is not supported in system or developer messages")
+                    system_texts.append(_text_of(content))
                 else:
                     other.append(m)
         other = _merge_assistant_run(other)
@@ -247,6 +269,7 @@ def convert_responses_to_genspec(
             max_tokens=req.max_output_tokens or default_max_tokens,
             ignore_eos=False,
             model_sampling=model_sampling,
+            timings_per_token=timings_per_token,
         ),
         chat_template_kwargs=ctk,
         template_tools=template_tools,
@@ -283,11 +306,12 @@ def _convert_input_item(item: dict[str, Any]) -> list[dict[str, Any]]:
         output = item.get("output")
         content = _input_content(output) if isinstance(output, list) else _stringify(output)
         tool_msg = {"role": "tool", "tool_call_id": item.get("call_id", ""), "content": content}
-        if isinstance(content, str):
+        images = [p for p in content if p["type"] == "image"] if isinstance(content, list) else []
+        if not images:
             return [tool_msg]
         # Chat templates render tool messages as text, so the images ride on a user turn after the tool message (the Anthropic path does the same).
-        tool_msg["content"] = "".join(p["text"] for p in content if p["type"] == "text")
-        return [tool_msg, {"role": "user", "content": [p for p in content if p["type"] == "image"]}]
+        tool_msg["content"] = _text_content([p for p in content if p["type"] == "text"])
+        return [tool_msg, {"role": "user", "content": images}]
     if itype == "reasoning":
         # Folded into its assistant turn by _merge_assistant_run; summary-only /
         # encrypted items carry no recoverable text.
@@ -332,11 +356,10 @@ def _merge_assistant_run(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
 
 
 def _input_content(content: Any) -> str | list[dict[str, Any]]:
-    """Like _input_text, but keeps input_image parts as template-ready image parts."""
+    """Like _input_text, but keeps text and input_image parts apart, as chat completions does; the renderer joins text when its template needs one string."""
     if not isinstance(content, list):
         return _input_text(content)
     parts: list[dict[str, Any]] = []
-    has_image = False
     for part in content:
         if isinstance(part, dict) and part.get("type") == "input_image":
             url = part.get("image_url") or part.get("url")
@@ -346,12 +369,22 @@ def _input_content(content: Any) -> str | list[dict[str, Any]]:
                 # an input_image without a url (e.g. a file_id) is not servable; fail rather than answer text-only
                 raise ValueError("input_image without image_url is not supported")
             parts.append({"type": "image", "freetoken_ref": {"kind": "url", "data": url}})
-            has_image = True
             continue
         parts.append({"type": "text", "text": _input_text([part])})
-    if not has_image:
-        return "".join(p["text"] for p in parts)
-    return parts
+    return _text_content(parts) if all(p["type"] == "text" for p in parts) else parts
+
+
+def _text_content(parts: list[dict[str, Any]]) -> str | list[dict[str, Any]]:
+    """One text part, or only empty ones, reads as a plain string; several stay apart."""
+    if len(parts) > 1 and any(p["text"] for p in parts):
+        return parts
+    return "".join(p["text"] for p in parts)
+
+
+def _text_of(content: Any) -> str:
+    if isinstance(content, list):
+        return "".join(p.get("text") or "" for p in content if p.get("type") == "text")
+    return content or ""
 
 
 def _input_text(content: Any) -> str:
@@ -410,6 +443,7 @@ def build_responses_response(
     response_id: str,
     created: int,
     cache_report: bool = False,
+    state: Any = None,
 ) -> Response:
     truncated = result.finish_reason == "length"
     item_status = "incomplete" if truncated else "completed"
@@ -454,14 +488,17 @@ def build_responses_response(
             result.cached_tokens if cache_report else 0,
         ),
         incomplete_reason="max_output_tokens" if truncated else None,
+        timings=timings_block(state, result.timings),
     )
 
 
 def _response_obj(
     response_id: str, created: int, model: str, output: list[Any],
     *, status: str, usage: ResponseUsage | None, error: ResponseError | None = None,
-    incomplete_reason: str | None = None,
+    incomplete_reason: str | None = None, timings: dict[str, Any] | None = None,
 ) -> Response:
+    # Response allows extra fields, so timings rides along without forking the schema.
+    extra: dict[str, Any] = {"timings": timings} if timings is not None else {}
     return Response(
         id=response_id,
         created_at=created,
@@ -475,6 +512,7 @@ def _response_obj(
         parallel_tool_calls=True,
         tool_choice="auto",
         tools=[],
+        **extra,
     )
 
 
@@ -499,8 +537,18 @@ async def responses_stream_generator(
     response_id: str,
     created: int,
     cache_report: bool = False,
+    state: Any = None,
+    usage: GenUsage | None = None,
 ) -> AsyncIterator[str]:
     seq = _Seq()
+
+    def timings_extra() -> dict[str, Any]:
+        # per-token: every delta carries the ack's snapshot. Request-side gate: the
+        # terminal snapshot rides every request, so post-terminal residue must stay clean.
+        if not req.timings_per_token or usage is None:
+            return {}
+        t = timings_block(state, usage.timings)
+        return {"timings": t} if t is not None else {}
 
     def snapshot(status, output, usage=None, incomplete_reason=None):
         return _response_obj(
@@ -600,6 +648,7 @@ async def responses_stream_generator(
         return _sse(ResponseFunctionCallArgumentsDeltaEvent(
             type="response.function_call_arguments.delta", sequence_number=seq.next(),
             item_id=current["id"], output_index=output_index, delta=fragment,
+            **timings_extra(),
         ))
 
     events = with_keepalive(events, KEEPALIVE_INTERVAL_S)
@@ -634,7 +683,7 @@ async def responses_stream_generator(
                 yield _sse(ResponseReasoningTextDeltaEvent(
                     type="response.reasoning_text.delta", sequence_number=seq.next(),
                     item_id=current["id"], output_index=output_index, content_index=0,
-                    delta=ev.text,
+                    delta=ev.text, **timings_extra(),
                 ))
 
             elif isinstance(ev, ContentDelta):
@@ -661,7 +710,7 @@ async def responses_stream_generator(
                 yield _sse(ResponseTextDeltaEvent(
                     type="response.output_text.delta", sequence_number=seq.next(),
                     item_id=current["id"], output_index=output_index, content_index=0,
-                    delta=ev.text, logprobs=[],
+                    delta=ev.text, logprobs=[], **timings_extra(),
                 ))
 
             elif isinstance(ev, ToolCallStart):
@@ -707,6 +756,7 @@ async def responses_stream_generator(
                 finish_reason = ev.finish_reason
                 usage_pt, usage_ct = ev.prompt_tokens, ev.completion_tokens
                 usage_cached = ev.cached_tokens if cache_report else 0
+                final_timings = timings_block(state, ev.timings)
                 for f in close_current():
                     yield f
                 if finish_reason == "length":
@@ -717,6 +767,7 @@ async def responses_stream_generator(
                             usage=_usage(usage_pt, usage_ct, usage_cached),
                             incomplete_reason="max_output_tokens",
                         ),
+                        **({"timings": final_timings} if final_timings is not None else {}),
                     ))
                 else:
                     yield _sse(ResponseCompletedEvent(
@@ -725,6 +776,7 @@ async def responses_stream_generator(
                             "completed", output_items,
                             usage=_usage(usage_pt, usage_ct, usage_cached),
                         ),
+                        **({"timings": final_timings} if final_timings is not None else {}),
                     ))
     except GenerationError as exc:
         # Request failed before/instead of producing output (template render error, over-length

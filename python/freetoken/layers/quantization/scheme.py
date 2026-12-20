@@ -18,16 +18,21 @@ class QuantKind(Enum):
     FP8_TENSOR = "fp8_tensor"
     FP8_BLOCK = "fp8_block"
     MXFP8 = "mxfp8"
+    INT8_GROUP = "int8_group"
     NVFP4 = "nvfp4"
     MXFP4 = "mxfp4"
+    GGUF = "gguf"
+    DF11 = "df11"
 
     def __str__(self) -> str:
         return self.value
 
 
-FP8_BLOCK = 128
+FP8_BLOCK = 128  # DeepSeek-V3 style square block; V4.1 exports 32x32
+FP8_BLOCK_SIZES = (32, 128)
 NVFP4_GROUP = 16
 MX_GROUP = 32
+INT8_GROUP = 32
 
 
 @dataclass(frozen=True)
@@ -80,12 +85,25 @@ def fp8_tensor_scheme(scale: str, *, per_row: bool = False, input_scale: bool = 
     return QuantScheme(QuantKind.FP8_TENSOR, WeightDesc("e4m3", (1, -1) if per_row else (-1, -1), scale), roles)
 
 
-def fp8_block_scheme(scale: str) -> QuantScheme:
-    return QuantScheme(QuantKind.FP8_BLOCK, WeightDesc("e4m3", (FP8_BLOCK, FP8_BLOCK), scale), {"weight", "weight_scale_inv"})
+def fp8_block_scheme(scale: str, block: int = FP8_BLOCK) -> QuantScheme:
+    """Square ``block x block`` e4m3 weight blocks, one scale each; ``block`` is the checkpoint's ``weight_block_size``."""
+    if block not in FP8_BLOCK_SIZES:
+        raise NotImplementedError(f"fp8 block size {block} is not supported; one of {FP8_BLOCK_SIZES}")
+    return QuantScheme(QuantKind.FP8_BLOCK, WeightDesc("e4m3", (block, block), scale), {"weight", "weight_scale_inv"})
+
+
+def fp8_block_size(scheme: QuantScheme) -> int:
+    """The square block edge of an FP8_BLOCK scheme (128 for DeepSeek-V3 style exports, 32 for DeepSeek-V4.1)."""
+    assert scheme.kind is QuantKind.FP8_BLOCK, scheme
+    return scheme.weight.group[0]
 
 
 def mxfp8_scheme() -> QuantScheme:
     return QuantScheme(QuantKind.MXFP8, WeightDesc("e4m3", (1, MX_GROUP), "e8m0"), {"weight", "weight_scale_inv"})
+
+
+def int8_group_scheme() -> QuantScheme:
+    return QuantScheme(QuantKind.INT8_GROUP, WeightDesc("int8", (1, INT8_GROUP), "bf16"), {"weight", "weight_scale"})
 
 
 def nvfp4_scheme(*, input_scale: bool) -> QuantScheme:
@@ -95,3 +113,15 @@ def nvfp4_scheme(*, input_scale: bool) -> QuantScheme:
 
 def mxfp4_scheme() -> QuantScheme:
     return QuantScheme(QuantKind.MXFP4, WeightDesc("e2m1", (1, MX_GROUP), "e8m0"), {"weight", "weight_scale"})
+
+
+def gguf_scheme(types: Iterable[int], scaled: bool = False) -> QuantScheme:
+    """Packed ggml blocks, one ggml type per fused part (``types`` follows the parts' order).
+
+    ``scaled``: the NVFP4 tensors carry the fp32 ``<name>.scale`` (weight_scale_2) that llama.cpp's converter writes."""
+    return QuantScheme(QuantKind.GGUF, WeightDesc("ggml:" + ",".join(str(int(t)) for t in types), None, "f32" if scaled else None), {"weight"})
+
+
+def gguf_types(scheme: QuantScheme) -> tuple[int, ...]:
+    assert scheme.kind is QuantKind.GGUF, scheme
+    return tuple(int(t) for t in scheme.weight.elem.removeprefix("ggml:").split(","))

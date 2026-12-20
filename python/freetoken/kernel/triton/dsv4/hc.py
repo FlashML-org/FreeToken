@@ -91,4 +91,61 @@ def hc_post_combine(a: torch.Tensor, residual: torch.Tensor, post: torch.Tensor,
     return y
 
 
-__all__ = ["hc_pre_combine", "hc_post_combine"]
+@triton.jit
+def _hc_mix_partial_kernel(
+    x_ptr, w_ptr, part_ptr, sq_ptr, N, K, stride_xm, S,
+    BLOCK_K: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    s = tl.program_id(0)
+    m = tl.program_id(1)
+    ks = s * BLOCK_K + tl.arange(0, BLOCK_K)
+    ns = tl.arange(0, BLOCK_N)
+    kmask = ks < K
+    x = tl.load(x_ptr + m * stride_xm + ks, mask=kmask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + ns[:, None] * K + ks[None, :], mask=(ns[:, None] < N) & kmask[None, :], other=0.0)
+    tl.store(part_ptr + (m * S + s) * BLOCK_N + ns, tl.sum(w * x[None, :], axis=1))
+    tl.store(sq_ptr + m * S + s, tl.sum(x * x, axis=0))
+
+
+@triton.jit
+def _hc_mix_reduce_kernel(
+    part_ptr, sq_ptr, out_ptr, N, K, S, eps,
+    BLOCK_S: tl.constexpr, BLOCK_N: tl.constexpr,
+):
+    m = tl.program_id(0)
+    ss = tl.arange(0, BLOCK_S)
+    ns = tl.arange(0, BLOCK_N)
+    smask = ss < S
+    part = tl.load(part_ptr + (m * S + ss[:, None]) * BLOCK_N + ns[None, :], mask=smask[:, None], other=0.0)
+    sq = tl.sum(tl.load(sq_ptr + m * S + ss, mask=smask, other=0.0), axis=0)
+    rsqrt = 1.0 / tl.sqrt(sq / K + eps)
+    tl.store(out_ptr + m * N + ns, tl.sum(part, axis=0) * rsqrt, mask=ns < N)
+
+
+def hc_mix(x: torch.Tensor, fn: torch.Tensor, eps: float) -> torch.Tensor:
+    """``(x @ fn.T) * rsqrt(mean(x**2, -1) + eps)`` in fp32 for the few-row (decode) case.
+
+    ``x``: [M,K], ``fn``: [N,K] fp32. The BLAS fp32 GEMM for this shape (N=24, K=16384, few rows) is a skinny-N
+    kernel that runs ~0.2-0.9 ms on gfx1201 for 1.5 MB of weights; a split-K GEMV reads it at bandwidth. The
+    partials are summed in a fixed order, so the result is deterministic."""
+    M, K = x.shape
+    N = fn.shape[0]
+    if x.stride(1) != 1:
+        x = x.contiguous()
+    fn = fn.contiguous()
+    BLOCK_K = 512
+    BLOCK_N = max(16, triton.next_power_of_2(N))
+    S = triton.cdiv(K, BLOCK_K)
+    part = torch.empty((M, S, BLOCK_N), dtype=torch.float32, device=x.device)
+    sq = torch.empty((M, S), dtype=torch.float32, device=x.device)
+    out = torch.empty((M, N), dtype=torch.float32, device=x.device)
+    _hc_mix_partial_kernel[(S, M)](x, fn, part, sq, N, K, x.stride(0), S, BLOCK_K=BLOCK_K, BLOCK_N=BLOCK_N, num_warps=4)
+    _hc_mix_reduce_kernel[(M,)](part, sq, out, N, K, S, eps, BLOCK_S=triton.next_power_of_2(S), BLOCK_N=BLOCK_N,
+                                num_warps=4)
+    return out
+
+
+HC_MIX_MAX_ROWS = 64 if torch.version.hip else 32  # above this the BLAS GEMM wins (hipBLAS only later than cuBLAS); hc_mix's partials grow with M
+
+
+__all__ = ["hc_pre_combine", "hc_post_combine", "hc_mix", "HC_MIX_MAX_ROWS"]

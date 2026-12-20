@@ -8,6 +8,9 @@ config; the dense pass has to fill exactly those buffers whatever the checkpoint
 from __future__ import annotations
 
 import json
+import struct
+from collections.abc import Sequence
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -19,6 +22,8 @@ from freetoken.models.nvfp4_banks import iter_nvfp4_expert_pieces
 from freetoken.models.qwen3_5_moe.config import parse_config
 from freetoken.models.qwen3_5_moe.weight import iter_expert_pieces, iter_weights, nvfp4_expert_spec
 from freetoken.models.register import checkpoint_quant_config, get_model_spec
+from freetoken.third_party import gguf as gguf_lib
+from freetoken.third_party.gguf import quants
 from freetoken.utils import cached_load_hf_config
 
 H, V = 128, 256  # hidden_size (every block-fp8 projection needs in/out multiples of 128), vocab
@@ -113,6 +118,34 @@ def _quantize(raw: dict[str, torch.Tensor], modules: list[str], quantize) -> Non
         raw.update({f"{module}.{suffix}": t for suffix, t in quantize(weight).items()})
 
 
+MTP = "mtp.layers.0"
+MTP_LINEARS = [f"{MTP}.self_attn.{p}_proj" for p in "qkvo"] + [f"{MTP}.mlp.shared_expert.{p}_proj" for p in ("gate", "up", "down")]
+# the released FP8 checkpoints keep these MTP modules bf16
+MTP_UNQUANTIZED = ["mtp.fc", "mtp.norm", "mtp.pre_fc_norm_embedding", "mtp.pre_fc_norm_hidden", f"{MTP}.mlp.gate", f"{MTP}.mlp.shared_expert_gate",
+                   f"{MTP}.input_layernorm", f"{MTP}.post_attention_layernorm", f"{MTP}.self_attn.q_norm", f"{MTP}.self_attn.k_norm"]
+
+
+def _mtp_head(raw: dict[str, torch.Tensor], quantize=None) -> None:
+    """The ``mtp.*`` head of a MoE checkpoint: stacked bf16 experts, or per-expert tensors with the linears under ``quantize``."""
+    raw.update({"mtp.fc.weight": _bf16(H, 2 * H), "mtp.norm.weight": _bf16(H), "mtp.pre_fc_norm_embedding.weight": _bf16(H),
+                "mtp.pre_fc_norm_hidden.weight": _bf16(H), f"{MTP}.input_layernorm.weight": _bf16(H),
+                f"{MTP}.post_attention_layernorm.weight": _bf16(H), f"{MTP}.self_attn.q_norm.weight": _bf16(AHD),
+                f"{MTP}.self_attn.k_norm.weight": _bf16(AHD), f"{MTP}.mlp.gate.weight": _bf16(E, H),
+                f"{MTP}.mlp.shared_expert_gate.weight": _bf16(1, H)})
+    for proj, shape in (("q", (2 * QH * AHD, H)), ("k", (KVH * AHD, H)), ("v", (KVH * AHD, H)), ("o", (H, QH * AHD))):
+        raw[f"{MTP}.self_attn.{proj}_proj.weight"] = _bf16(*shape)
+    for proj, shape in (("gate", (I, H)), ("up", (I, H)), ("down", (H, I))):
+        raw[f"{MTP}.mlp.shared_expert.{proj}_proj.weight"] = _bf16(*shape)
+    if quantize is None:
+        raw[f"{MTP}.mlp.experts.gate_up_proj"] = _bf16(E, 2 * MI, H)
+        raw[f"{MTP}.mlp.experts.down_proj"] = _bf16(E, H, MI)
+        return
+    _quantize(raw, MTP_LINEARS, quantize)
+    for expert in range(E):
+        for proj, shape in (("gate_proj", (MI, H)), ("up_proj", (MI, H)), ("down_proj", (H, MI))):
+            raw.update({f"{MTP}.mlp.experts.{expert}.{proj}.{suffix}": t for suffix, t in quantize(_bf16(*shape)).items()})
+
+
 def _experts(raw: dict[str, torch.Tensor], quantize=None) -> None:
     """Routed experts: stacked bf16 per layer, or per-expert tensors under ``quantize``."""
     for layer in (0, 1):
@@ -163,7 +196,7 @@ def _ct(config_groups: dict, ignore: list[str], fmt: str) -> dict:
 # Qwen/Qwen3.6-35B-A3B-FP8: 128x128 block-fp8 everywhere but the listed modules
 QWEN_FP8 = {
     "quant_method": "fp8", "activation_scheme": "dynamic", "fmt": "e4m3", "weight_block_size": [128, 128],
-    "modules_to_not_convert": ["lm_head", "model.embed_tokens", *GDN_BA, *ROUTERS,
+    "modules_to_not_convert": ["lm_head", "model.embed_tokens", *GDN_BA, *ROUTERS, *MTP_UNQUANTIZED,
                                *[f"{LM}.layers.{l}.{n}" for l in (0, 1) for n in ("input_layernorm", "post_attention_layernorm")]],
 }
 # nvidia/Qwen3.6-35B-A3B-NVFP4: per-tensor FP8 attention / GDN, NVFP4 shared expert, experts and lm_head
@@ -179,6 +212,14 @@ MODELOPT_MIXED = {
 MODELOPT_MIXED_A16 = {**MODELOPT_MIXED, "quantized_layers": {
     **MODELOPT_MIXED["quantized_layers"], **{f"{LM}.layers.{l}.mlp.experts": {"quant_algo": "W4A16_NVFP4", "group_size": 16} for l in (0, 1)}}}
 MODELOPT_MIXED_NOINPUT = {**MODELOPT_MIXED, "with_input_scale": False}
+# apodex/Apodex-1.1-mini-NVFP4: per-tensor FP8 attention / GDN / shared expert, NVFP4 experts, bf16 lm_head; the config says modelopt_mixed
+MODELOPT_TENSOR_FP8_MOE = {
+    "quant_method": "modelopt_mixed", "quant_algo": "MIXED_PRECISION", "ignore": ["mtp*"],
+    "quantized_layers": {
+        **{m: {"quant_algo": "FP8"} for m in GDN_QKVZ_OUT + ATTN + SHARED},
+        **{f"{LM}.layers.{l}.mlp.experts": {"quant_algo": "NVFP4", "group_size": 16} for l in (0, 1)},
+    },
+}
 # sakamakismile/Qwen3.6-27B-NVFP4: every Linear of the dense model, GDN in_proj included
 CT_NVFP4_DENSE = _ct({"group_0": {**NVFP4_GROUP, "targets": ["Linear"]}}, ["lm_head"], "nvfp4-pack-quantized")
 # RedHatAI/Qwen3.6-35B-A3B-NVFP4: every Linear but the GDN, the routers and lm_head
@@ -208,10 +249,12 @@ def _layout(name: str) -> tuple[bool, dict | None, dict[str, torch.Tensor]]:
     raw = _dense_bf16(moe)
     if name == "bf16":
         _experts(raw)
+        _mtp_head(raw)
         return moe, None, raw
     if name == "fp8_block":
         _quantize(raw, GDN_QKVZ_OUT + ATTN + SHARED, lambda w: _fp8_block(w, ct=False))
         _experts(raw, lambda w: _fp8_block(w, ct=False))
+        _mtp_head(raw, lambda w: _fp8_block(w, ct=False))
         return moe, QWEN_FP8, raw
     if name.startswith("modelopt_mixed"):
         _quantize(raw, GDN_QKVZ_OUT + ATTN, _fp8_tensor)
@@ -225,6 +268,10 @@ def _layout(name: str) -> tuple[bool, dict | None, dict[str, torch.Tensor]]:
         for key in [k for k in raw if k.endswith(".input_scale") and stripped(k)]:
             del raw[key]
         return moe, {"modelopt_mixed_a16": MODELOPT_MIXED_A16, "modelopt_mixed_noinput": MODELOPT_MIXED_NOINPUT}.get(name, MODELOPT_MIXED), raw
+    if name == "modelopt_tensor_fp8_moe":
+        _quantize(raw, GDN_QKVZ_OUT + ATTN + SHARED, _fp8_tensor)
+        _experts(raw, lambda w: _nvfp4(w, ct=False))
+        return moe, MODELOPT_TENSOR_FP8_MOE, raw
     if name == "ct_nvfp4_dense":
         _quantize(raw, GDN_QKVZ_OUT + GDN_BA + ATTN + DENSE_MLP, lambda w: _nvfp4(w, ct=True))
         return moe, CT_NVFP4_DENSE, raw
@@ -253,7 +300,7 @@ def _layout(name: str) -> tuple[bool, dict | None, dict[str, torch.Tensor]]:
     raise KeyError(name)
 
 
-LAYOUTS = ["bf16", "fp8_block", "modelopt_mixed", "modelopt_mixed_a16", "modelopt_mixed_noinput", "ct_nvfp4_dense", "ct_nvfp4_moe", "ct_mixed_fast", "ct_tensor_fp8_moe", "ct_block_moe", "ct_block_experts"]
+LAYOUTS = ["bf16", "fp8_block", "modelopt_mixed", "modelopt_mixed_a16", "modelopt_mixed_noinput", "modelopt_tensor_fp8_moe", "ct_nvfp4_dense", "ct_nvfp4_moe", "ct_mixed_fast", "ct_tensor_fp8_moe", "ct_block_moe", "ct_block_experts"]
 
 
 def _config_json(moe: bool, quantization_config) -> dict:
@@ -294,8 +341,8 @@ def _load(folder: str, *, experts: bool = False, vision: bool = True) -> dict[st
     return {n: t.clone() for n, t in iter_weights(folder, torch.device("cpu"), include_moe_experts=experts, include_non_moe=True, include_vision=vision)}
 
 
-def _meta_state_dict(folder: str) -> dict[str, torch.Tensor]:
-    """State dict of the model the engine builds for ``folder`` (routed experts offloaded), on the meta device."""
+def _meta_state_dict(folder: str, build=None) -> dict[str, torch.Tensor]:
+    """State dict of the model the engine builds for ``folder`` (routed experts offloaded), or of ``build(model_config)``, on the meta device."""
     from freetoken.engine.config import EngineConfig
     from freetoken.engine.engine import _decode_target
     from freetoken.layers import rotary
@@ -313,7 +360,7 @@ def _meta_state_dict(folder: str) -> dict[str, torch.Tensor]:
     rotary.get_rope.cache_clear()
     try:
         with torch.device("meta"), torch_dtype(torch.bfloat16):
-            return create_model(config.model_config).state_dict()
+            return (build or create_model)(config.model_config).state_dict()
     finally:
         rotary.set_rope_device(saved)
         rotary.get_rope.cache_clear()
@@ -358,7 +405,7 @@ def _same(a: torch.Tensor, b: torch.Tensor) -> bool:
     return a.dtype is b.dtype and torch.equal(a.view(torch.uint8), b.view(torch.uint8))
 
 
-def test_bf16_fusions_slice_back_and_norms_get_plus_one(checkpoint):
+def test_bf16_fusions_slice_back_and_norms_load_as_stored(checkpoint):
     name, folder, raw = checkpoint
     if name != "bf16":
         pytest.skip("bf16 layout only")
@@ -371,8 +418,8 @@ def test_bf16_fusions_slice_back_and_norms_get_plus_one(checkpoint):
     merged = loaded["model.layers.1.mlp.shared_expert.gate_up_proj.weight"]
     assert _same(merged[:I], raw[f"{LM}.layers.1.mlp.shared_expert.gate_proj.weight"])
     assert _same(merged[I:], raw[f"{LM}.layers.1.mlp.shared_expert.up_proj.weight"])
-    assert torch.equal(loaded["model.norm.weight"], raw[f"{LM}.norm.weight"] + 1.0)
-    assert torch.equal(loaded["model.layers.1.self_attn.q_norm.weight"], raw[f"{attn}.q_norm.weight"] + 1.0)
+    assert torch.equal(loaded["model.norm.weight"], raw[f"{LM}.norm.weight"])
+    assert torch.equal(loaded["model.layers.1.self_attn.q_norm.weight"], raw[f"{attn}.q_norm.weight"])
     assert torch.equal(loaded["model.layers.0.linear_attn.norm.weight"], raw[f"{gdn}.norm.weight"])
     assert loaded["model.layers.0.linear_attn.A_log"].dtype is torch.float32
 
@@ -431,7 +478,7 @@ def test_modelopt_fp8_scales_broadcast_per_part_and_input_scale_is_the_max(check
     assert _same(loaded[f"{fused}.weight"][:I], raw[f"{shared}.gate_proj.weight"])
     assert _same(loaded[f"{fused}.weight_scale"][I:], raw[f"{shared}.up_proj.weight_scale"])
     glob = loaded[f"{fused}.weight_global"]
-    assert glob.dtype is torch.float16 and torch.equal(glob[:I], raw[f"{shared}.gate_proj.weight_scale_2"].to(torch.float16).expand(I))
+    assert glob.dtype is torch.float32 and torch.equal(glob[:I], raw[f"{shared}.gate_proj.weight_scale_2"].float().expand(I))
     # W4A16: no activation quantizer, so the layer has no input_scale even when the export ships one
     assert f"{fused}.input_scale" not in loaded and "lm_head.input_scale" not in loaded
     assert loaded["lm_head.weight"].dtype is torch.uint8 and loaded["lm_head.weight_global"].shape == (V,)
@@ -444,8 +491,8 @@ def test_compressed_tensors_nvfp4_global_is_the_reciprocal(checkpoint):
     loaded = _load(folder)
     attn = f"{LM}.layers.1.self_attn"
     glob = loaded["model.layers.1.self_attn.qkv_proj.weight_global"]
-    expected = torch.cat([(1.0 / raw[f"{attn}.{p}_proj.weight_global_scale"]).to(torch.float16).expand(raw[f"{attn}.{p}_proj.weight_packed"].shape[0]) for p in "qkv"])
-    assert glob.dtype is torch.float16 and torch.equal(glob, expected)
+    expected = torch.cat([(1.0 / raw[f"{attn}.{p}_proj.weight_global_scale"].float()).expand(raw[f"{attn}.{p}_proj.weight_packed"].shape[0]) for p in "qkv"])
+    assert glob.dtype is torch.float32 and torch.equal(glob, expected)
     assert _same(loaded["model.layers.1.self_attn.o_proj.weight_scale"], raw[f"{attn}.o_proj.weight_scale"])
     # ``dynamic: local`` ships the quant-side activation global too; it lands as the dequant-side input_scale
     assert torch.equal(loaded["model.layers.1.self_attn.o_proj.input_scale"], (1.0 / raw[f"{attn}.o_proj.input_global_scale"]).reshape(()))
@@ -507,16 +554,18 @@ def test_nvfp4_expert_pieces_read_either_dialect_from_a_single_file(checkpoint):
     spec = nvfp4_expert_spec(folder, config)
     pieces = list(iter_nvfp4_expert_pieces(folder, config, spec))
     assert len(pieces) == 2 * E
+    only = list(iter_nvfp4_expert_pieces(folder, config, spec, layers=[1]))
+    assert len(only) == E and {p[0] for p in only} == {1}
     layer, e0, e1, piece = next(p for p in pieces if p[0] == 1 and p[1] == 2)
     assert (e0, e1) == (2, 3)
     base = f"{LM}.layers.1.mlp.experts.2.gate_proj"
     if name.startswith("modelopt_mixed"):
         assert _same(piece["gate"][0], raw[f"{base}.weight"])
-        assert torch.equal(piece["gate_global"].reshape(-1), raw[f"{base}.weight_scale_2"].reshape(-1).to(torch.float16))
+        assert torch.equal(piece["gate_global"].reshape(-1), raw[f"{base}.weight_scale_2"].reshape(-1).float())
     else:
         assert _same(piece["gate"][0], raw[f"{base}.weight_packed"])
         assert _same(piece["down_scale"][0], raw[f"{LM}.layers.1.mlp.experts.2.down_proj.weight_scale"])
-        assert torch.equal(piece["gate_global"].reshape(-1), (1.0 / raw[f"{base}.weight_global_scale"]).to(torch.float16))
+        assert torch.equal(piece["gate_global"].reshape(-1), 1.0 / raw[f"{base}.weight_global_scale"].float())
 
 
 @pytest.mark.parametrize("parallel", [False, True])
@@ -529,6 +578,8 @@ def test_block_fp8_expert_pieces_read_either_dialect(checkpoint, parallel):
     config = parse_config(cached_load_hf_config(folder))
     pieces = list(iter_expert_pieces(folder, config, QuantKind.FP8_BLOCK, parallel=parallel))
     assert len(pieces) == 2 * E
+    only = list(iter_expert_pieces(folder, config, QuantKind.FP8_BLOCK, layers=[1], parallel=parallel))
+    assert len(only) == E and {p[0] for p in only} == {1}
     layer, e0, e1, piece = next(p for p in pieces if p[0] == 1 and p[1] == 2)
     base = f"{LM}.layers.1.mlp.experts.2"
     scale = "weight_scale_inv" if name == "fp8_block" else "weight_scale"
@@ -559,7 +610,7 @@ def test_a_quantized_router_is_dequantized_because_the_family_serves_it_bf16(tmp
     for layer, gate in enumerate(gates):
         got = loaded[f"model.layers.{layer}.mlp.gate.weight"]
         assert got.dtype is torch.bfloat16 and got.shape == (E, H)
-        expected = _nvfp4_reference(raw[f"{gate}.weight_packed"], raw[f"{gate}.weight_scale"], (1.0 / raw[f"{gate}.weight_global_scale"]).to(torch.float16).expand(E))
+        expected = _nvfp4_reference(raw[f"{gate}.weight_packed"], raw[f"{gate}.weight_scale"], (1.0 / raw[f"{gate}.weight_global_scale"].float()).expand(E))
         assert torch.equal(got, expected)
 
 
@@ -594,3 +645,397 @@ def test_a_checkpoint_disagreeing_with_its_quant_config_is_rejected(tmp_path, qu
     (tmp_path / "config.json").write_text(json.dumps(_config_json(True, quantization_config)))
     with pytest.raises(ValueError, match=match):
         _load(str(tmp_path))
+
+
+def test_mtp_head_fills_the_draft_and_its_experts(checkpoint):
+    """The MTP reader fills exactly the draft the engine builds, whose MoE stays resident though the target offloads, and the routed experts keep the form the checkpoint stores."""
+    from types import SimpleNamespace
+
+    from freetoken.layers.moe import OffloadMoELayer, iter_moe_layers
+    from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
+    from freetoken.models.qwen3_5_moe.weight import iter_mtp_expert_pieces, iter_mtp_weights
+    from freetoken.spec.mtp.proposer import with_resident_moe
+
+    name, folder, raw = checkpoint
+    if name not in ("bf16", "fp8_block"):
+        pytest.skip("layouts with an MTP head only")
+    _install(folder)
+    target = SimpleNamespace(model=SimpleNamespace(embed_tokens=None))
+    built = {}
+    state = _meta_state_dict(folder, lambda config: built.setdefault("draft", Qwen3_5MTPDraft(with_resident_moe(config), target)))
+    moe = list(iter_moe_layers(built["draft"]))
+    assert moe and not any(isinstance(m, OffloadMoELayer) for m in moe)
+    loaded = dict(iter_mtp_weights(folder, torch.device("cpu")))
+    assert set(loaded) == set(state)
+    for key, tensor in loaded.items():
+        assert tensor.shape == state[key].shape, key
+        if key.endswith(".weight"):
+            assert tensor.dtype is state[key].dtype, key
+    pieces = list(iter_mtp_expert_pieces(folder))
+    if name == "bf16":
+        assert [p[:3] for p in pieces] == [(0, 0, E)]
+        assert torch.equal(pieces[0][3]["gate_up"], raw[f"{MTP}.mlp.experts.gate_up_proj"])
+        return
+    assert sorted(p[1] for p in pieces) == list(range(E))
+    for _layer, expert, _end, piece in pieces:
+        assert set(piece) == {"gate", "up", "down", "gate_scale", "up_scale", "down_scale"}
+        assert _same(piece["down"][0], raw[f"{MTP}.mlp.experts.{expert}.down_proj.weight"])
+        assert _same(piece["gate_scale"][0], raw[f"{MTP}.mlp.experts.{expert}.gate_proj.weight_scale_inv"])
+
+
+# --------------------------------------------------------------------------- the trunk's nextn block (GGUF)
+
+
+F32, BF16, Q4_0, Q8_0 = 0, 30, int(gguf_lib.GGMLQuantizationType.Q4_0), int(gguf_lib.GGMLQuantizationType.Q8_0)
+KV_U32, KV_F32, KV_BOOL, KV_STRING, KV_ARRAY = 4, 6, 7, 8, 9  # gguf metadata value types
+
+
+def _gguf_bytes(tensor: torch.Tensor, ggml_type: int) -> bytes:
+    if ggml_type == F32:
+        return tensor.float().numpy().tobytes()
+    if ggml_type == BF16:
+        return tensor.to(torch.bfloat16).view(torch.uint16).numpy().tobytes()
+    # the packed types quantize from the float32 rows in torch order (the row's last dim is the block dim)
+    return quants.quantize(tensor.float().numpy(), gguf_lib.GGMLQuantizationType(ggml_type)).tobytes()
+
+
+def _kv_field(value: object) -> tuple[int, bytes]:
+    if isinstance(value, str):
+        return KV_STRING, struct.pack("<Q", len(value)) + value.encode()
+    if isinstance(value, float):
+        return KV_F32, struct.pack("<f", value)
+    if isinstance(value, bool):
+        return KV_BOOL, bytes([int(value)])
+    if isinstance(value, (list, tuple)):
+        if value and isinstance(value[0], str):
+            # the tokenizer tables
+            return KV_ARRAY, struct.pack("<IQ", KV_STRING, len(value)) + b"".join(
+                struct.pack("<Q", len(v)) + v.encode() for v in value)
+        if value and isinstance(value[0], bool):
+            # a bool array: dflash's sliding_window_pattern
+            return KV_ARRAY, struct.pack("<IQ", KV_BOOL, len(value)) + bytes(int(v) for v in value)
+        # an array of u32: dflash's target_layers and per-layer head_count_kv
+        return KV_ARRAY, struct.pack("<IQ", KV_U32, len(value)) + b"".join(struct.pack("<I", int(v)) for v in value)
+    return KV_U32, struct.pack("<I", int(value))
+
+
+def _write_gguf(path, arch: str, kv: dict[str, int | float | bool | str | Sequence[int] | Sequence[str]], tensors: dict[str, tuple[int, tuple[int, ...], bytes]]) -> None:
+    """A minimal GGUF: header, the given KVs (u32 / f32 / bool / string / arrays) and tensors; the reader needs no more."""
+    out = bytearray(b"GGUF" + struct.pack("<IQQ", 3, len(tensors), len(kv) + 1))
+
+    def field(name: str, vtype: int, payload: bytes) -> None:
+        key = name.encode()
+        out.extend(struct.pack("<Q", len(key)) + key + struct.pack("<I", vtype) + payload)
+
+    field("general.architecture", KV_STRING, struct.pack("<Q", len(arch)) + arch.encode())
+    for name, value in kv.items():
+        field(name if name.startswith("tokenizer.") else f"{arch}.{name}", *_kv_field(value))
+
+    data = bytearray()
+    infos = []
+    for name, (ggml_type, ne, raw) in tensors.items():
+        infos.append((name, ggml_type, ne, len(data)))
+        data += raw
+        data += b"\0" * (-len(data) % 32)
+    for name, ggml_type, ne, offset in infos:
+        nb = name.encode()
+        out += struct.pack("<Q", len(nb)) + nb + struct.pack("<I", len(ne))
+        out += b"".join(struct.pack("<Q", d) for d in ne) + struct.pack("<IQ", ggml_type, offset)
+    out += b"\0" * (-len(out) % 32)
+    path.write_bytes(out + data)
+
+
+def _nextn_gguf(tmp_path, *, moe: bool, nextn_layers: int = 1, q_quantized: bool = False,
+                experts_quantized: bool = False):
+    """A synthetic trunk GGUF whose last block is the nextn block, shaped like the fixture's checkpoint; returns (path, raw tensors, packed q bytes)."""
+    torch.manual_seed(7)
+    blk = 2
+    q_shape = (2 * QH * AHD, H)
+    q8 = torch.randint(0, 256, (q_shape[0], q_shape[1] // 32 * 34), dtype=torch.uint8) if q_quantized else None
+    tensors: dict[str, tuple[int, tuple[int, ...], bytes]] = {}
+    raw: dict[str, torch.Tensor] = {}
+
+    def put(name: str, tensor: torch.Tensor, ggml_type: int = BF16) -> None:
+        raw[name] = tensor.float()
+        tensors[f"blk.{blk}.{name}.weight"] = (ggml_type, tuple(reversed(tensor.shape)), _gguf_bytes(tensor, ggml_type))
+
+    for name in ("attn_norm", "post_attention_norm", "attn_q_norm", "attn_k_norm"):
+        put(name, torch.randn({"attn_norm": H, "post_attention_norm": H, "attn_q_norm": AHD, "attn_k_norm": AHD}[name]), F32)
+    if q_quantized:
+        raw["attn_q"] = q8
+        tensors[f"blk.{blk}.attn_q.weight"] = (Q8_0, (H, q_shape[0]), q8.numpy().tobytes())
+    else:
+        put("attn_q", torch.randn(*q_shape))
+    put("attn_k", torch.randn(KVH * AHD, H))
+    put("attn_v", torch.randn(KVH * AHD, H))
+    put("attn_output", torch.randn(H, QH * AHD))
+    if moe:
+        put("ffn_gate_inp", torch.randn(E, H))
+        put("ffn_gate_inp_shexp", torch.randn(H))
+        for name, shape in (("ffn_gate_shexp", (I, H)), ("ffn_up_shexp", (I, H)), ("ffn_down_shexp", (H, I))):
+            put(name, torch.randn(*shape))
+        if experts_quantized:
+            for name, rows, k in (("ffn_gate_exps", E * MI, H), ("ffn_up_exps", E * MI, H), ("ffn_down_exps", E * H, MI)):
+                raw[name] = torch.randint(0, 256, (rows, k // 32 * 34), dtype=torch.uint8)
+                tensors[f"blk.{blk}.{name}.weight"] = (Q8_0, (k, rows // E, E), raw[name].numpy().tobytes())
+        else:
+            for name, shape in (("ffn_gate_exps", (E, MI, H)), ("ffn_up_exps", (E, MI, H)), ("ffn_down_exps", (E, H, MI))):
+                put(name, torch.randn(*shape))
+    else:
+        for name, shape in (("ffn_gate", (I, H)), ("ffn_up", (I, H)), ("ffn_down", (H, I))):
+            put(name, torch.randn(*shape))
+    put("nextn.eh_proj", torch.randn(H, 2 * H))
+    for name in ("nextn.enorm", "nextn.hnorm", "nextn.shared_head_norm"):
+        put(name, torch.randn(H), F32)
+    kv = {"block_count": blk + nextn_layers, "embedding_length": H}
+    if nextn_layers:
+        kv["nextn_predict_layers"] = nextn_layers
+    path = tmp_path / f"trunk_{'moe' if moe else 'dense'}.gguf"
+    _write_gguf(path, "qwen35moe" if moe else "qwen35", kv, tensors)
+    return str(path), raw, q8
+
+
+def _gguf_draft(path: str, *, moe: bool, tmp_path):
+    """The draft the engine builds for the GGUF trunk (its quant the file's ggml types), and its state dict."""
+    from dataclasses import replace
+
+    from freetoken.layers import rotary
+    from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
+    from freetoken.spec.mtp.proposer import with_resident_moe
+    from freetoken.utils.torch_utils import torch_dtype
+
+    spec = get_model_spec("Qwen3_5MoeGGUFForCausalLM" if moe else "Qwen3_5GGUFForCausalLM")
+    quant = checkpoint_quant_config(path, SimpleNamespace(model_path=path), spec)
+    folder = tmp_path / "cfg"
+    folder.mkdir(exist_ok=True)
+    (folder / "config.json").write_text(json.dumps(_config_json(moe, None)))
+    trunk = replace(parse_config(cached_load_hf_config(str(folder))), quant=quant)
+    saved = rotary._ROPE_DEVICE
+    rotary.set_rope_device(torch.device("cpu"))
+    rotary.get_rope.cache_clear()
+    try:
+        with torch.device("meta"), torch_dtype(torch.bfloat16):
+            draft = Qwen3_5MTPDraft(with_resident_moe(trunk), SimpleNamespace(model=SimpleNamespace(embed_tokens=None)))
+    finally:
+        rotary.set_rope_device(saved)
+        rotary.get_rope.cache_clear()
+    return draft, draft.state_dict()
+
+
+@pytest.mark.parametrize("moe", [False, True])
+def test_nextn_block_maps_onto_the_draft_state_dict(tmp_path, moe):
+    """The nextn reader fills exactly the draft the safetensors path builds: same names for an all-float file, norms un-plus-one'd, projections fused in q|k|v and gate|up order."""
+    from freetoken.models.qwen3_5_moe.gguf import iter_nextn_weights, nextn_block_index
+    from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
+
+    path, raw, _ = _nextn_gguf(tmp_path, moe=moe)
+    Qwen3_5MTPDraft.check_source(path, path)
+    assert nextn_block_index(path) == 2
+    draft, state = _gguf_draft(path, moe=moe, tmp_path=tmp_path)
+    loaded = {n: t.to(dtype=state[n].dtype) for n, t in iter_nextn_weights(path, draft.config)}
+    assert set(loaded) == set(state)
+    for key, tensor in loaded.items():
+        assert tensor.shape == state[key].shape and tensor.dtype is state[key].dtype, key
+
+    def norm(name: str) -> torch.Tensor:
+        return (raw[name] - 1.0).to(torch.bfloat16)
+
+    for key, source in (
+        ("norm.weight", "nextn.shared_head_norm"), ("pre_fc_norm_embedding.weight", "nextn.enorm"),
+        ("pre_fc_norm_hidden.weight", "nextn.hnorm"), ("layers.0.input_layernorm.weight", "attn_norm"),
+        ("layers.0.post_attention_layernorm.weight", "post_attention_norm"),
+        ("layers.0.self_attn.q_norm.weight", "attn_q_norm"), ("layers.0.self_attn.k_norm.weight", "attn_k_norm"),
+    ):
+        assert torch.equal(loaded[key], norm(source)), key
+    assert _same(loaded["fc.weight"], raw["nextn.eh_proj"].to(torch.bfloat16))
+    qkv = loaded["layers.0.self_attn.qkv_proj.weight"]
+    for part, source in zip(_slices(qkv, [raw[n] for n in ("attn_q", "attn_k", "attn_v")]), ("attn_q", "attn_k", "attn_v")):
+        assert _same(part, raw[source].to(torch.bfloat16))
+    assert _same(loaded["layers.0.self_attn.o_proj.weight"], raw["attn_output"].to(torch.bfloat16))
+    if moe:
+        gate_up = loaded["layers.0.mlp.shared_expert.gate_up_proj.weight"]
+        assert _same(gate_up[:I], raw["ffn_gate_shexp"].to(torch.bfloat16))
+        assert _same(gate_up[I:], raw["ffn_up_shexp"].to(torch.bfloat16))
+        assert torch.equal(loaded["layers.0.mlp.shared_expert_gate.weight"], raw["ffn_gate_inp_shexp"].reshape(1, -1).to(torch.bfloat16))
+        assert not any(".experts." in k for k in loaded)
+    else:
+        gate_up = loaded["layers.0.mlp.gate_up_proj.weight"]
+        assert _same(gate_up[:I], raw["ffn_gate"].to(torch.bfloat16))
+        assert _same(gate_up[I:], raw["ffn_up"].to(torch.bfloat16))
+        assert _same(loaded["layers.0.mlp.down_proj.weight"], raw["ffn_down"].to(torch.bfloat16))
+
+
+def test_a_quantized_nextn_tensor_lands_in_its_own_state_dict_leaf(tmp_path):
+    """A qkv whose q half is ggml-quantized and k|v float fills one packed ``weight`` leaf and one float ``weight_1`` leaf, bytes as stored."""
+    from freetoken.layers.quantization.ggml_types import pad_rows, row_bytes
+    from freetoken.models.qwen3_5_moe.gguf import iter_nextn_weights
+
+    path, raw, q8 = _nextn_gguf(tmp_path, moe=False, q_quantized=True)
+    draft, state = _gguf_draft(path, moe=False, tmp_path=tmp_path)
+    loaded = {n: t.to(dtype=state[n].dtype) for n, t in iter_nextn_weights(path, draft.config)}
+    for key, tensor in loaded.items():
+        assert tensor.shape == state[key].shape and tensor.dtype is state[key].dtype, key
+    packed, float_rows = loaded["layers.0.self_attn.qkv_proj.weight"], loaded["layers.0.self_attn.qkv_proj.weight_1"]
+    rows = 2 * QH * AHD
+    assert packed.dtype is torch.uint8 and packed.shape == (rows + pad_rows(Q8_0, H), row_bytes(Q8_0, H))
+    assert _same(packed[:rows], q8)
+    assert float_rows.dtype is torch.bfloat16
+    for part, source in zip(_slices(float_rows, [raw[n] for n in ("attn_k", "attn_v")]), ("attn_k", "attn_v")):
+        assert _same(part, raw[source].to(torch.bfloat16))
+    # the eh_proj of the same file stays float, one plain leaf
+    assert _same(loaded["fc.weight"], raw["nextn.eh_proj"].to(torch.bfloat16))
+
+
+def test_nextn_expert_banks_fill_the_drafts_resident_moe(tmp_path):
+    """The nextn block's stacked experts become the draft's one resident ggml bank set, gate rows before up rows."""
+    from freetoken.layers.moe import OffloadMoELayer, iter_moe_layers
+    from freetoken.models.qwen3_5_moe.gguf import nextn_expert_banks
+    from freetoken.moe.expert_banks import attach_resident_banks
+
+    path, raw, _ = _nextn_gguf(tmp_path, moe=True)
+    draft, _state = _gguf_draft(path, moe=True, tmp_path=tmp_path)
+    moe = draft.layers.op_list[0].mlp.experts
+    assert not any(isinstance(m, OffloadMoELayer) for m in iter_moe_layers(draft))
+    banks = nextn_expert_banks(path, torch.device("cpu"))
+    attach_resident_banks([moe], banks)
+    gate_up, down = moe._expert_banks["gate_up"], moe._expert_banks["down"]
+    assert gate_up.dtype is torch.bfloat16 and gate_up.shape == (E, 2 * MI, H)
+    assert _same(gate_up[:, :MI], raw["ffn_gate_exps"].to(torch.bfloat16))
+    assert _same(gate_up[:, MI:], raw["ffn_up_exps"].to(torch.bfloat16))
+    assert _same(down, raw["ffn_down_exps"].to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("ggml_type", [BF16, Q8_0], ids=["bf16", "q8_0"])
+def test_merged_gdn_tensors_load_like_split_ones(tmp_path, ggml_type):
+    """A file with the GDN qkv|gate and beta|alpha merged fills the same state dict as one with them split, bytes and
+    dtypes included, and the quant lookup names the merged tensor. Red without the merged names in to_gguf or the GDN reader;
+    a split at the wrong row or in the wrong order loads without error but differs here."""
+    from freetoken.models.gguf.reader import gguf_tensor_index
+    from freetoken.models.qwen3_5_moe.gguf import iter_gguf_weights
+
+    def write_trunk(path, merged: bool) -> str:
+        """A dense qwen35 GGUF: block 0 GDN, block 1 attention. ``merged`` writes the GDN qkv|gate and beta|alpha as one tensor
+        each, rows concatenated, as llama.cpp's current converter does (ggml-org/Qwen3.6-27B-GGUF); older files keep them split."""
+        torch.manual_seed(5)
+        raw = {"token_embd": torch.randn(V, H), "output": torch.randn(V, H)}
+        for blk in (0, 1):
+            raw.update({f"blk.{blk}.ffn_gate": torch.randn(I, H), f"blk.{blk}.ffn_up": torch.randn(I, H), f"blk.{blk}.ffn_down": torch.randn(H, I)})
+        raw.update({
+            "blk.0.attn_qkv": torch.randn(2 * KH * HD + VH * HD, H), "blk.0.attn_gate": torch.randn(VH * HD, H),
+            "blk.0.ssm_beta": torch.randn(VH, H), "blk.0.ssm_alpha": torch.randn(VH, H), "blk.0.ssm_out": torch.randn(H, VH * HD),
+            "blk.1.attn_q": torch.randn(2 * QH * AHD, H), "blk.1.attn_k": torch.randn(KVH * AHD, H),
+            "blk.1.attn_v": torch.randn(KVH * AHD, H), "blk.1.attn_output": torch.randn(H, QH * AHD),
+        })
+        if merged:
+            for into, (first, second) in (("attn_qkv_gate", ("attn_qkv", "attn_gate")), ("ssm_beta_alpha", ("ssm_beta", "ssm_alpha"))):
+                raw[f"blk.0.{into}"] = torch.cat([raw.pop(f"blk.0.{first}"), raw.pop(f"blk.0.{second}")])
+        tensors = {f"{name}.weight": (ggml_type, tuple(reversed(t.shape)), _gguf_bytes(t, ggml_type)) for name, t in raw.items()}
+        floats = {"output_norm.weight": torch.randn(H), "blk.0.ssm_conv1d.weight": torch.randn(2 * KH * HD + VH * HD, 4),
+                  "blk.0.ssm_a": -torch.rand(VH) - 0.5, "blk.0.ssm_dt.bias": torch.randn(VH), "blk.0.ssm_norm.weight": torch.randn(HD),
+                  "blk.1.attn_q_norm.weight": torch.randn(AHD), "blk.1.attn_k_norm.weight": torch.randn(AHD)}
+        for blk in (0, 1):
+            floats.update({f"blk.{blk}.attn_norm.weight": torch.randn(H), f"blk.{blk}.post_attention_norm.weight": torch.randn(H)})
+        tensors.update({name: (F32, tuple(reversed(t.shape)), _gguf_bytes(t, F32)) for name, t in floats.items()})
+        kv = {
+            "block_count": 2, "context_length": 4096, "embedding_length": H, "feed_forward_length": I,
+            "attention.head_count": QH, "attention.head_count_kv": KVH, "attention.key_length": AHD, "attention.value_length": AHD,
+            "attention.layer_norm_rms_epsilon": 1e-6, "rope.freq_base": 10000000.0, "rope.dimension_count": AHD // 4,
+            "rope.dimension_sections": [2, 3, 3, 0], "full_attention_interval": 2, "ssm.conv_kernel": 4, "ssm.state_size": HD,
+            "ssm.group_count": KH, "ssm.time_step_rank": VH, "ssm.inner_size": VH * HD,
+        }
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write_gguf(path, "qwen35", kv, tensors)
+        return str(path)
+
+    split = write_trunk(tmp_path / "split" / "m.gguf", merged=False)
+    merged = write_trunk(tmp_path / "merged" / "m.gguf", merged=True)
+    assert "blk.0.attn_qkv_gate.weight" in gguf_tensor_index(merged) and "blk.0.attn_qkv.weight" in gguf_tensor_index(split)
+    got = {}
+    for path in (split, merged):
+        got[path] = {n: t.clone() for n, t in iter_gguf_weights(path, torch.device("cpu"), include_moe_experts=False, include_non_moe=True)}
+    assert set(got[split]) == set(got[merged])
+    for name, tensor in got[split].items():
+        assert _same(got[merged][name], tensor), name
+    gdn = "model.layers.0.linear_attn"
+    assert f"{gdn}.in_proj{'' if ggml_type == BF16 else '_qkvz'}.weight" in got[merged]
+    from freetoken.layers.quantization.scheme import gguf_types
+
+    spec = get_model_spec("Qwen3_5GGUFForCausalLM")
+    for module in ("in_proj_qkvz", "in_proj_ba", "in_proj"):
+        found = []
+        for path in (split, merged):
+            scheme = checkpoint_quant_config(path, cached_load_hf_config(path), spec).scheme_for(f"{gdn}.{module}")
+            found.append(None if scheme is None else gguf_types(scheme))
+        assert found[0] == found[1], (module, found)
+        assert (found[0] is None) == (ggml_type == BF16), (module, found)
+
+
+def test_a_no_mtp_gguf_refusal_names_the_two_causes(tmp_path):
+    from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
+
+    path, _raw, _q8 = _nextn_gguf(tmp_path, moe=True, nextn_layers=0)
+    with pytest.raises(ValueError, match=r"no MTP \(nextn\) block.*--no-mtp.*Strata"):
+        Qwen3_5MTPDraft.check_source(path, path)
+
+
+def test_the_sidecar_draft_loads_under_the_sidecars_own_quant(tmp_path):
+    """`load` builds the draft's quant from the sidecar's own tensor table: the target's class
+    is the one the HF and GGUF rows share, and that name's HF row builds the draft unquantized
+    against the sidecar's packed rows."""
+    from freetoken.layers import rotary
+    from freetoken.layers.quantization.ggml_types import pad_rows, row_bytes
+    from freetoken.models.qwen3_5_moe.mtp import Qwen3_5MTPDraft
+    from freetoken.spec.mtp.proposer import with_resident_moe
+
+    for name in ("t", "q8"):
+        (tmp_path / name).mkdir()
+    trunk, _raw, _ = _nextn_gguf(tmp_path / "t", moe=False)
+    sidecar, _r, q8 = _nextn_gguf(tmp_path / "q8", moe=False, q_quantized=True)
+    (tmp_path / "cfg").mkdir()
+    (tmp_path / "cfg" / "config.json").write_text(json.dumps(_config_json(False, None)))
+    trunk_config = parse_config(cached_load_hf_config(str(tmp_path / "cfg")))
+    # the fake target carries the class name the HF and GGUF rows share
+    target = type("Qwen3_5ForConditionalGeneration", (), {})()
+    target.model = SimpleNamespace(embed_tokens=None)
+
+    saved = rotary._ROPE_DEVICE
+    rotary.set_rope_device(torch.device("cpu"))
+    rotary.get_rope.cache_clear()
+    try:
+        draft = Qwen3_5MTPDraft.load(with_resident_moe(trunk_config), target, sidecar, torch.device("cpu"), torch.bfloat16)
+    finally:
+        rotary.set_rope_device(saved)
+        rotary.get_rope.cache_clear()
+
+    state = draft.state_dict()
+    rows = 2 * QH * AHD
+    packed, float_rows = state["layers.0.self_attn.qkv_proj.weight"], state["layers.0.self_attn.qkv_proj.weight_1"]
+    assert packed.dtype is torch.uint8 and packed.shape == (rows + pad_rows(Q8_0, H), row_bytes(Q8_0, H))
+    assert _same(packed[:rows], q8)
+    assert float_rows.dtype is torch.bfloat16 and float_rows.shape == (2 * KVH * AHD, H)
+    # eh_proj stays float in the same file: one plain bf16 leaf
+    assert state["fc.weight"].dtype is torch.bfloat16
+
+
+def test_quantized_nextn_expert_banks_keep_their_packed_rows(tmp_path):
+    """The nextn experts at their shipped ggml types stay packed: gate rows before up rows
+    per expert, byte for byte as stored, the down bank in its own row width."""
+    from freetoken.layers.moe import iter_moe_layers, OffloadMoELayer
+    from freetoken.layers.quantization.ggml_types import row_bytes
+    from freetoken.models.qwen3_5_moe.gguf import nextn_expert_banks
+    from freetoken.moe.expert_banks import attach_resident_banks
+
+    path, raw, _ = _nextn_gguf(tmp_path, moe=True, experts_quantized=True)
+    draft, _state = _gguf_draft(path, moe=True, tmp_path=tmp_path)
+    moe = draft.layers.op_list[0].mlp.experts
+    assert not any(isinstance(m, OffloadMoELayer) for m in iter_moe_layers(draft))
+    banks = nextn_expert_banks(path, torch.device("cpu"))
+    attach_resident_banks([moe], banks)
+    gate_up, down = moe._expert_banks["gate_up"], moe._expert_banks["down"]
+    rb, rb_down = row_bytes(Q8_0, H), row_bytes(Q8_0, MI)
+    assert gate_up.dtype is torch.uint8 and gate_up.shape == (E, 2 * MI, rb)
+    assert down.dtype is torch.uint8 and down.shape == (E, H, rb_down)
+    for e in range(E):
+        assert torch.equal(gate_up[e, :MI].reshape(-1, rb), raw["ffn_gate_exps"][e * MI : (e + 1) * MI])
+        assert torch.equal(gate_up[e, MI:].reshape(-1, rb), raw["ffn_up_exps"][e * MI : (e + 1) * MI])
+        assert torch.equal(down[e].reshape(-1, rb_down), raw["ffn_down_exps"][e * H : (e + 1) * H])

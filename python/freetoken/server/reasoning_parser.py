@@ -8,7 +8,7 @@ text-only edge models need.
 
 DeepSeek-V4 / V3.2 inject the opening ``<think>`` at the generation prompt, so
 the model output *starts inside* the reasoning block and only ever emits the
-closing ``</think>`` (see ``tokenizer/tokenize.py``). When
+closing ``</think>`` (see ``tokenizer/renderers/dsv4.py``). When
 thinking is active the caller must construct the parser with
 ``force_reasoning=True`` so the leading text is attributed to reasoning. The
 model also sometimes skips ``</think>`` and jumps straight to the ``｜DSML｜``
@@ -396,11 +396,51 @@ class ThinkReasoningParser(BaseReasoningParser):
     chain-of-thought in think tags (Qwen3/3.5, GLM-4.x, MiniMax-M2). No DSML tool
     marker — reasoning ends at ``</think>``.
 
-    Assumes the model closes ``</think>`` before any tool call. These families do
-    so in well-formed thinking mode; unlike dsv4 there is no ``tool_start_token``
-    fallback, so a (malformed) turn that skips ``</think>`` and runs straight into
-    a tool call would fold that block into reasoning. Add a family-appropriate
-    ``tool_start_token`` (as ``DeepSeekV32ReasoningParser`` does) if that surfaces.
+    Families with a tool format that can follow an omitted ``</think>`` should
+    use a subclass with its protocol-specific ``tool_start_token``. That lets the
+    normal structured tool parser validate the block; it does not turn arbitrary
+    reasoning text into an executable call.
+    """
+
+    def __init__(
+        self,
+        force_reasoning: bool = False,
+        stream_reasoning: bool = True,
+        *,
+        tool_start_token: Optional[str] = None,
+    ) -> None:
+        super().__init__(
+            think_start_token=THINK_START_TOKEN,
+            think_end_token=THINK_END_TOKEN,
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token=tool_start_token,
+        )
+
+
+class Qwen3ReasoningParser(ThinkReasoningParser):
+    """Qwen3 reasoning with recovery for an omitted ``</think>`` before XML tools.
+
+    Qwen's chat template starts generation inside ``<think>`` and asks for
+    ``<tool_call>`` XML. Models occasionally transition directly to that block.
+    Preserve the block for the Qwen tool-call parser, which still decides whether
+    it is a valid structured call.
+    """
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token="<tool_call>",
+        )
+
+
+class Qwen4ReasoningParser(BaseReasoningParser):
+    """Qwen4 reasoning, split like the checkpoint's ``parse_assistant_response_ids``.
+
+    The prompt opens ``<think>``, or pre-closes it when thinking is off, so the output never opens a block.
+    With ``force_reasoning`` the output is reasoning up to the first ``</think>`` and content after it; without it, all content.
+    Any other tag is text, and nothing is stripped.
     """
 
     def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
@@ -410,6 +450,117 @@ class ThinkReasoningParser(BaseReasoningParser):
             force_reasoning=force_reasoning,
             stream_reasoning=stream_reasoning,
         )
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        if not self._in_reasoning:
+            return ReasoningParseResult(normal_text=text)
+        reasoning, _, content = text.partition(self.think_end_token)
+        return ReasoningParseResult(reasoning_text=reasoning, normal_text=content)
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        if not self._in_reasoning:
+            return ReasoningParseResult(normal_text=new_text)
+        text = self._buffer + new_text
+        reasoning, end, content = text.partition(self.think_end_token)
+        if end:
+            self._buffer = ""
+            self._in_reasoning = False
+            return ReasoningParseResult(reasoning_text=reasoning, normal_text=content)
+        if not self.stream_reasoning:
+            self._buffer = text
+            return ReasoningParseResult()
+        end_token = self.think_end_token
+        hold = next((k for k in range(min(len(end_token) - 1, len(text)), 0, -1) if text.endswith(end_token[:k])), 0)
+        self._buffer = text[len(text) - hold :]
+        return ReasoningParseResult(reasoning_text=text[: len(text) - hold])
+
+    def flush(self) -> ReasoningParseResult:
+        buf, self._buffer = self._buffer, ""
+        return ReasoningParseResult(reasoning_text=buf) if self._in_reasoning else ReasoningParseResult(normal_text=buf)
+
+
+def _drop_newline(text: str, *, lead: bool) -> str:
+    if lead:
+        return text[1:] if text.startswith("\n") else text
+    return text[:-1] if text.endswith("\n") else text
+
+
+def _partial_suffix(text: str, token: str) -> int:
+    """Length of the longest suffix of ``text`` that is a proper prefix of ``token``."""
+    for k in range(min(len(text), len(token) - 1), 0, -1):
+        if token.startswith(text[-k:]):
+            return k
+    return 0
+
+
+class RippleReasoningParser(BaseReasoningParser):
+    """Ripple's optional ``<think>`` block, as the checkpoint's ``inference/server/ripple_format.py`` parses it.
+
+    The model writes ``<think>\\n{reasoning}\\n</think>\\n{content}``, the layout ``chat_template.jinja``
+    renders back. Output is reasoning only when it opens with ``<think>``, and the separator newlines
+    around the block are dropped, so an assistant message sent back re-renders to the generated tokens
+    instead of gaining a newline on each side per turn.
+    """
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        # the generation prompt never opens <think>, so there is nothing to force
+        super().__init__(
+            think_start_token=THINK_START_TOKEN,
+            think_end_token=THINK_END_TOKEN,
+            stream_reasoning=stream_reasoning,
+        )
+        self._state = "start"  # start -> lead -> think -> after -> content
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        if not text.startswith(self.think_start_token):
+            return ReasoningParseResult(normal_text=text)
+        body = _drop_newline(text[len(self.think_start_token):], lead=True)
+        reasoning, end, content = body.partition(self.think_end_token)
+        if not end:  # truncated inside reasoning
+            return ReasoningParseResult(reasoning_text=reasoning)
+        return ReasoningParseResult(
+            reasoning_text=_drop_newline(reasoning, lead=False), normal_text=_drop_newline(content, lead=True)
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        self._buffer += new_text
+        reasoning, normal = "", ""
+        while self._buffer:
+            buf = self._buffer
+            if self._state == "start":
+                if buf.startswith(self.think_start_token):
+                    self._buffer, self._state = buf[len(self.think_start_token):], "lead"
+                elif self.think_start_token.startswith(buf):
+                    break
+                else:
+                    self._state = "content"
+            elif self._state == "lead":
+                self._buffer, self._state = _drop_newline(buf, lead=True), "think"
+            elif self._state == "think":
+                end = buf.find(self.think_end_token)
+                if end >= 0:
+                    reasoning += _drop_newline(buf[:end], lead=False)
+                    self._buffer, self._state = buf[end + len(self.think_end_token):], "after"
+                    continue
+                if not self.stream_reasoning:
+                    break
+                # hold back a possible "\n</think>": its newline is the separator, not reasoning
+                hold = max(_partial_suffix(buf, "\n" + self.think_end_token), _partial_suffix(buf, self.think_end_token))
+                reasoning += buf[:len(buf) - hold]
+                self._buffer = buf[len(buf) - hold:]
+                break
+            elif self._state == "after":
+                self._buffer, self._state = _drop_newline(buf, lead=True), "content"
+            else:
+                normal += buf
+                self._buffer = ""
+        return ReasoningParseResult(reasoning_text=reasoning, normal_text=normal)
+
+    def flush(self) -> ReasoningParseResult:
+        buf, self._buffer = self._buffer, ""
+        if self._state in ("lead", "think"):  # truncated inside reasoning
+            return ReasoningParseResult(reasoning_text=buf)
+        return ReasoningParseResult(normal_text=buf)
 
 
 class MiniMaxM3ReasoningParser(BaseReasoningParser):
@@ -870,18 +1021,154 @@ class MuseGlimmerReasoningParser(BaseReasoningParser):
         )
 
 
+INKLING_HEADER = "<|message_model|>"
+INKLING_END = "<|end_message|>"
+INKLING_EOS = "<|content_model_end_sampling|>"
+INKLING_TOOL_JSON = "<|content_invoke_tool_json|>"
+# content markers -> where their body goes
+INKLING_KINDS = {
+    "<|content_thinking|>": "reasoning",
+    "<|content_text|>": "content",
+    "<|content_tool_error|>": "content",
+    "<|content_invoke_tool_text|>": "content",
+    INKLING_TOOL_JSON: "tool",
+}
+INKLING_TOKENS = (INKLING_HEADER, INKLING_END, INKLING_EOS, *INKLING_KINDS)
+# longest tool name a <|message_model|> header may carry before its content marker
+INKLING_HEADER_SPAN = 256
+
+
+def _inkling_hold_len(text: str) -> int:
+    """Length of the longest suffix of ``text`` that is a proper prefix of an Inkling marker."""
+    best = 0
+    for tok in INKLING_TOKENS:
+        for k in range(min(len(tok) - 1, len(text)), best, -1):
+            if text.endswith(tok[:k]):
+                best = k
+                break
+    return best
+
+
+def _earliest(text: str, tokens) -> tuple[int, str | None]:
+    best = (len(text), None)
+    for tok in tokens:
+        pos = text.find(tok)
+        if pos != -1 and pos < best[0]:
+            best = (pos, tok)
+    return best
+
+
+class Inkling2ReasoningParser(BaseReasoningParser):
+    """Reasoning parser for Inkling 2's message segments.
+
+    The model writes its turn as segments ``<|message_model|>[name]<|content_KIND|>body<|end_message|>``
+    and ends it with ``<|content_model_end_sampling|>``. ``thinking`` bodies are reasoning;
+    ``text`` / ``tool_error`` / ``invoke_tool_text`` bodies are content, unwrapped; an
+    ``invoke_tool_json`` segment is handed to ``Inkling2Detector`` as
+    ``<|content_invoke_tool_json|>body<|end_message|>`` (its header only repeats the tool
+    name the JSON carries). Text outside any segment is content. Streaming consumes the
+    buffer as it emits, holding back only a suffix that could still grow into a marker.
+    """
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(think_start_token="", think_end_token="", force_reasoning=force_reasoning, stream_reasoning=stream_reasoning)
+        self._mode = "seek"  # "seek" (between segments) | "header" (after <|message_model|>) | "body"
+        self._kind = "content"
+        self._buffer = ""
+
+    def detect_and_parse(self, text: str) -> ReasoningParseResult:
+        clone = type(self)()
+        first = clone.parse_streaming_increment(text)
+        rest = clone.flush()
+        return ReasoningParseResult(
+            reasoning_text=first.reasoning_text + rest.reasoning_text,
+            normal_text=first.normal_text + rest.normal_text,
+        )
+
+    def parse_streaming_increment(self, new_text: str) -> ReasoningParseResult:
+        self._buffer += new_text
+        return self._drain(final=False)
+
+    def flush(self) -> ReasoningParseResult:
+        return self._drain(final=True)
+
+    def _drain(self, *, final: bool) -> ReasoningParseResult:
+        reasoning: list[str] = []
+        content: list[str] = []
+
+        def emit(kind: str, piece: str) -> None:
+            if piece:
+                (reasoning if kind == "reasoning" else content).append(piece)
+
+        def begin_body(marker: str) -> None:
+            self._kind = INKLING_KINDS[marker]
+            self._mode = "body"
+            if self._kind == "tool":
+                content.append(INKLING_TOOL_JSON)
+
+        while self._buffer:
+            buf = self._buffer
+            if self._mode == "seek":
+                pos, tok = _earliest(buf, INKLING_TOKENS)
+                if tok is None:
+                    hold = 0 if final else _inkling_hold_len(buf)
+                    emit("content", buf[: len(buf) - hold])
+                    self._buffer = buf[len(buf) - hold :]
+                    break
+                emit("content", buf[:pos])
+                self._buffer = buf[pos + len(tok) :]
+                if tok == INKLING_HEADER:
+                    self._mode = "header"
+                elif tok in INKLING_KINDS:
+                    begin_body(tok)
+                continue
+            if self._mode == "header":
+                pos, tok = _earliest(buf, INKLING_TOKENS)
+                if tok in INKLING_KINDS and pos <= INKLING_HEADER_SPAN:
+                    self._buffer = buf[pos + len(tok) :]
+                    begin_body(tok)
+                    continue
+                if tok is not None or len(buf) > INKLING_HEADER_SPAN or final:
+                    # not a header after all: what followed <|message_model|> is content
+                    self._mode = "seek"
+                    if tok is None:
+                        emit("content", buf)
+                        self._buffer = ""
+                    continue
+                break
+            # body
+            pos, tok = _earliest(buf, (INKLING_END, INKLING_EOS, INKLING_HEADER))
+            if tok is None:
+                hold = 0 if final else _inkling_hold_len(buf)
+                emit(self._kind, buf[: len(buf) - hold])
+                self._buffer = buf[len(buf) - hold :]
+                if final and self._kind == "tool":
+                    content.append(INKLING_END)
+                break
+            emit(self._kind, buf[:pos])
+            if self._kind == "tool":
+                content.append(INKLING_END)
+            self._buffer = buf[pos + len(INKLING_END) :] if tok == INKLING_END else buf[pos:]
+            self._mode = "seek"
+        return ReasoningParseResult(reasoning_text="".join(reasoning), normal_text="".join(content))
+
+
 class ReasoningParser:
     """Wraps a reasoning detector for streaming and non-streaming use."""
 
     ReasoningParserEnum: Dict[str, Type[BaseReasoningParser]] = {
+        "flint": ThinkReasoningParser,
+        "ricursive": RippleReasoningParser,
         "deepseekv32": DeepSeekV32ReasoningParser,
         "gpt_oss": GptOssHarmonyReasoningParser,
-        "qwen3": ThinkReasoningParser,
+        "qwen3": Qwen3ReasoningParser,
+        "qwen4": Qwen4ReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,
         "muse_glimmer": MuseGlimmerReasoningParser,
         "gemma4": GemmaThoughtReasoningParser,
+        "inkling2": Inkling2ReasoningParser,
     }
 
     def __init__(

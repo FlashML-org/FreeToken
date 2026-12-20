@@ -119,6 +119,16 @@ def test_local_media_requires_allowlisted_root(tmp_path):
     config = _config(allowed_local_media_path=str(tmp_path))
     assert asyncio.run(fetch_image_bytes([{"kind": "url", "data": url}], config)) == [b"fakepng"]
 
+    # RFC 8089 local authority refers to the same file as file:///... .
+    for authority in ("localhost", "LOCALHOST", "localhost."):
+        local_url = f"file://{authority}{img}"
+        assert asyncio.run(fetch_image_bytes([{"kind": "url", "data": local_url}], config)) == [b"fakepng"]
+
+    # Non-local authorities must not be interpreted as filesystem paths.
+    remote_url = f"file://remote.invalid{img}"
+    with pytest.raises(ValueError, match="no host or use localhost"):
+        asyncio.run(fetch_image_bytes([{"kind": "url", "data": remote_url}], config))
+
     # a path outside the root is rejected even with the gate on
     with pytest.raises(ValueError, match="subpath"):
         asyncio.run(fetch_image_bytes([{"kind": "url", "data": "file:///etc/hostname"}], config))
@@ -140,3 +150,44 @@ def test_image_token_budget_flags_land_in_the_multimodal_config():
         assert parse_args(["--model", "/models/anon"])[0].mm.processor_kwargs == {}
         with pytest.raises(SystemExit):  # argparse reports the bad pair and exits
             parse_args(["--model", "/models/anon", "--image-min-tokens", "2048", "--image-max-tokens", "1024"])
+
+
+@pytest.mark.parametrize("mode, parser", [("qwen4", "qwen4"), ("dsv4", "deepseekv32"), ("dsv41", "deepseekv32")])
+def test_submit_generation_prepares_encoder_requests(monkeypatch, mode, parser):
+    # The renderer's prepare_request must run before images are collected and before the parsers read the kwargs
+    from freetoken.core import SamplingParams
+    from freetoken.server import generation
+    from freetoken.tokenizer.renderers import select_renderer_class
+
+    async def resolve(refs, state):
+        return [ref["data"].encode() for ref in refs]
+
+    monkeypatch.setattr(generation, "_resolve_images", resolve)
+    sent = []
+
+    async def send_one(msg):
+        sent.append(msg)
+
+    def tool_result(call_id, image):
+        return {"role": "tool", "tool_call_id": call_id, "content": [
+            {"type": "image", "freetoken_ref": {"kind": "url", "data": image}}]}
+
+    calls = [{"id": cid, "type": "function", "function": {"name": "shot", "arguments": {}}} for cid in ("a", "b")]
+    # DSV4 folds a late system message into the tool results, which must not undo their order
+    late_system = [{"role": "system", "content": "note"}] if mode == "dsv4" else []
+    spec = generation.GenSpec(
+        messages=[{"role": "user", "content": "two screenshots"}, {"role": "assistant", "content": "", "tool_calls": calls},
+                  tool_result("b", "img-b"), *late_system, tool_result("a", "img-a")],
+        sampling_params=SamplingParams(),
+        chat_template_kwargs={"reasoning_effort": "off"},
+    )
+    state = SimpleNamespace(renderer_class=select_renderer_class(mode), new_user=lambda: 1, send_one=send_one,
+                            config=SimpleNamespace(reasoning_parser=parser))
+    asyncio.run(generation.submit_generation(spec, state))
+
+    # The encoder renders tool results in call order, so the images must follow it
+    assert sent[0].images == [b"img-a", b"img-b"]
+    # The tokenizer worker prepares the request again and must get the same messages
+    assert state.renderer_class.prepare_request(spec.messages, spec.chat_template_kwargs) == (spec.messages, spec.chat_template_kwargs)
+    # Thinking is off in the prompt, so the answer is content, not reasoning
+    assert generation._make_reasoning_parser(spec, state).parse_non_stream("5") == ("", "5")

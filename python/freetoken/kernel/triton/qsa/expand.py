@@ -9,6 +9,8 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.kernel.triton.bf16_linear import pdl_enabled
+
 
 @triton.jit
 def _expand_qsa_indices_kernel(
@@ -28,6 +30,7 @@ def _expand_qsa_indices_kernel(
     TOKEN_TOPK: tl.constexpr,
     OUTPUT_WIDTH: tl.constexpr,
     COLUMN_BLOCK: tl.constexpr,
+    USE_PDL: tl.constexpr,
 ) -> None:
     # row * stride can overflow int32 for large row counts.
     row = tl.program_id(0).to(tl.int64)
@@ -40,6 +43,8 @@ def _expand_qsa_indices_kernel(
         mask=(request >= 0) & (request < num_requests),
         other=0,
     )
+    if USE_PDL:
+        tl.extra.cuda.gdc_wait()
     complete_blocks = tl.minimum(
         tl.minimum(
             (query_position + 1) // COMPRESS_RATIO,
@@ -80,6 +85,8 @@ def _expand_qsa_indices_kernel(
         tl.where(valid, token, -1),
         mask=(row < rows) & (columns < OUTPUT_WIDTH),
     )
+    if USE_PDL:
+        tl.extra.cuda.gdc_launch_dependents()
 
 
 def expand_qsa_block_indices(
@@ -104,6 +111,7 @@ def expand_qsa_block_indices(
     if not block_indices.shape[0]:
         return out
     column_block = 256
+    pdl = pdl_enabled()
     _expand_qsa_indices_kernel[
         (block_indices.shape[0], triton.cdiv(output_width, column_block))
     ](
@@ -123,7 +131,9 @@ def expand_qsa_block_indices(
         TOKEN_TOPK=token_topk,
         OUTPUT_WIDTH=output_width,
         COLUMN_BLOCK=column_block,
+        USE_PDL=pdl,
         num_warps=4,
+        **({"launch_pdl": True} if pdl else {}),
     )
     return out
 

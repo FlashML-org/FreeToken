@@ -15,8 +15,10 @@ Design:
     Every boundary tie is kept, matching flashinfer, then the same kernel renormalizes or
     draws. No candidate buffer, data-dependent shape, or host sync is needed. Results are
     exact up to fp32 atomic summation order.
-  * If a cooperative launch is unavailable, the same exact kernel is retried with one CTA
-    per row; only parallelism changes.
+  * ``FREETOKEN_SAMPLING_LAUNCH`` picks how a row's CTAs launch: cooperative (default off
+    ROCm), plain (default on ROCm; a normal launch, taken only when the grid fits on the GPU
+    at once), or single (one CTA per row). When the multi-CTA launch is unavailable, the same
+    exact kernel runs with one CTA per row; only parallelism changes.
   * deterministic, generator and check_nan exist for flashinfer signature compatibility and are
     ignored; seed and offset are honored. Given a seed, top-k draws reproduce; top-p may pick a
     different token on rows whose cumulative mass sits within fp32 rounding of p.
@@ -31,6 +33,8 @@ import torch
 import triton
 import triton.language as tl
 
+from freetoken.env import ENV
+from freetoken.kernel.backend import is_rocm
 from freetoken.kernel.triton.autotune_cache import autotune_cache_kwargs
 
 logger = logging.getLogger(__name__)
@@ -66,6 +70,12 @@ _SM_CFGS = [
     for s in (1, 2)
 ]
 
+_IS_ROCM = is_rocm()
+# HIP limits gridDim.x * blockDim.x to less than 2**32. Bound every autotune
+# configuration using the maximum AMD wavefront size.
+_HIP_SOFTMAX_MAX_PROGRAMS = ((1 << 32) - 1) // (64 * max(cfg.num_warps for cfg in _SM_CFGS))
+_SOFTMAX_MAX_ROW_OFFSET = (1 << 31) - 1
+
 
 @triton.autotune(configs=_SM_CFGS, key=["CHUNK"], **autotune_cache_kwargs)
 @triton.jit
@@ -92,7 +102,9 @@ def _sm_partial(
         x = tl.load(logits_ptr + base + offs, mask=mask, other=-float("inf")).to(tl.float32) * inv_t
         blk_max = tl.max(x, 0)
         new_m = tl.maximum(m, blk_max)
-        d = d * tl.exp(m - new_m) + tl.sum(tl.exp(x - new_m), 0)
+        # While every logit so far is -inf, shift by 0: exp(-inf - -inf) would be NaN.
+        shift = tl.where(new_m == -float("inf"), 0.0, new_m)
+        d = d * tl.exp(m - shift) + tl.sum(tl.exp(x - shift), 0)
         m = new_m
     tl.store(pm_ptr + pid, m)
     tl.store(pl_ptr + pid, d)
@@ -147,6 +159,25 @@ def softmax(logits, temperature=None, enable_pdl=None):
         temp_arr, has_temp, temp_scalar = None, False, float(temperature)
     pm = torch.empty(B * G, device=logits.device, dtype=torch.float32)
     pl = torch.empty(B * G, device=logits.device, dtype=torch.float32)
+    if _IS_ROCM and B * G > _HIP_SOFTMAX_MAX_PROGRAMS:
+        stride = logits.stride(0)
+        # Both kernels compute the local row offset with int32 arithmetic.
+        max_indexable_rows = _SOFTMAX_MAX_ROW_OFFSET // max(1, stride) + 1
+        max_rows = min(_HIP_SOFTMAX_MAX_PROGRAMS // G, max_indexable_rows)
+        num_launches = triton.cdiv(B, max_rows)
+        rows_per_launch = triton.cdiv(B, num_launches)
+        groups_pow2 = _next_pow2(G)
+        for start in range(0, B, rows_per_launch):
+            end = min(start + rows_per_launch, B)
+            rows = slice(start, end)
+            groups = slice(start * G, end * G)
+            logits_part, pm_part, pl_part = logits[rows], pm[groups], pl[groups]
+            temp_part = temp_arr[rows] if has_temp else None
+            grid = ((end - start) * G,)
+            _sm_partial[grid](logits_part, pm_part, pl_part, temp_part, temp_scalar, has_temp, V, G, CHUNK, stride)
+            _sm_finalize[grid](logits_part, probs[rows], pm_part, pl_part, temp_part, temp_scalar, has_temp,
+                               V, G, CHUNK, stride, groups_pow2)
+        return probs
     grid = (B * G,)
     _sm_partial[grid](logits, pm, pl, temp_arr, temp_scalar, has_temp, V, G, CHUNK, logits.stride(0))
     _sm_finalize[grid](logits, probs, pm, pl, temp_arr, temp_scalar, has_temp, V, G, CHUNK,
@@ -310,7 +341,7 @@ def _topk_target(top_k, B, dev):
 
 @triton.jit
 def _row_barrier(bar_ptr, need):
-    # the row's CTAs must be co-resident (cooperative launch), or a lone CTA (G == 1) passes at once.
+    # the row's CTAs must be co-resident, or a lone CTA (G == 1) passes at once.
     # every warp's preceding atomics must be issued before thread 0 announces arrival
     tl.debug_barrier()
     tl.atomic_add(bar_ptr, 1)
@@ -523,22 +554,83 @@ def _topp_fused(
 
 _COOPERATIVE_DISABLED = set()
 _COOP_CTAS_PER_SM = 2  # the fused kernels use ~80 regs/thread at 8 warps; 4/SM fails the cooperative launch
+_LAUNCH_MODES = ("cooperative", "plain", "single")
+_PLAIN_CAPACITY = {}
+
+
+@cache
+def _launch_mode():
+    # NOTE: RDNA GPUs have 4 HW compute queues, and a cooperative launch takes one more of its own; the HW
+    # then preempts queues to time-slice them and the decode graphs run up to 2x slower, so ROCm launches plain
+    mode = str(ENV.SAMPLING_LAUNCH).strip().lower() or ("plain" if _IS_ROCM else "cooperative")
+    if mode not in _LAUNCH_MODES:
+        raise ValueError(f"FREETOKEN_SAMPLING_LAUNCH={mode!r}, expected one of {', '.join(_LAUNCH_MODES)}")
+    return mode
+
+
+def _resident_ctas_per_sm(compiled, device):
+    """CTAs of ``compiled`` one SM holds, or 0 when the device or the kernel does not report its limits."""
+    props = torch.cuda.get_device_properties(device)
+    regs = getattr(props, "regs_per_multiprocessor", 0)
+    smem = getattr(props, "shared_memory_per_multiprocessor", 0)
+    threads = getattr(props, "max_threads_per_multi_processor", 0)
+    warp, warps, n_regs = props.warp_size, compiled.metadata.num_warps, compiled.n_regs
+    if not (regs and smem and threads and n_regs):
+        return 0
+    by_regs = regs // (triton.cdiv(n_regs * warp, 256) * 256) // warps
+    by_smem = smem // (compiled.metadata.shared + 1024)
+    by_threads = threads // (warp * warps)
+    return min(by_regs, by_smem, by_threads)
+
+
+def _plain_fits(kernel, tk, B, V, G, CHUNK, stride, kwargs, device):
+    """Whether a plain launch of B * G CTAs is resident at once on an idle GPU, which the row spin barrier needs."""
+    key = (kernel, device, tuple(sorted(kwargs.items())))
+    capacity = _PLAIN_CAPACITY.get(key)
+    if capacity is None:
+        # dtypes stand in for the tensors, so nothing is allocated or drawn before the launch is decided
+        i32, f32 = torch.int32, torch.float32
+        if kernel is _topk_fused:
+            args = (f32, i32, i32, i32, f32, f32, f32, f32, i32, V, G, CHUNK, stride)
+        else:
+            args = (f32, f32, i32 if tk is not None else f32, i32, f32, f32, i32, f32, f32, f32, f32, f32, i32,
+                    V, G, CHUNK, stride)
+        compiled = kernel.warmup(*args, grid=(B * G,), **kwargs)
+        compiled._init_handles()
+        capacity = _PLAIN_CAPACITY[key] = _resident_ctas_per_sm(compiled, device) * _num_sm(device)
+        if B * G > capacity:
+            logger.warning("plain multi-CTA triton sampling does not fit on %s at once; using one CTA per row", device)
+    return B * G <= capacity
 
 
 def _fused_plan(B, V, device, force_single=False):
     if force_single:
         return 1, V
-    # the cooperative launch needs the whole grid co-resident, so cap B*G by an occupancy budget instead of _plan's one CTA per SM
+    # the multi-CTA launch needs the whole grid co-resident, so cap B*G by an occupancy budget instead of _plan's one CTA per SM
     g_by_sm = max(1, (_COOP_CTAS_PER_SM * _num_sm(device)) // B)
     g_by_chunk = max(1, triton.cdiv(V, _MIN_CHUNK))
     G = min(g_by_sm, g_by_chunk)
     return G, triton.cdiv(V, G)
 
 
-def _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single=False):
+def _fused_kwargs(kernel, tk, draw, B, G, dev, cooperative):
+    # a lone CTA per row in a single wave streams faster with more warps; with G > 1 the co-residency budget caps warps
+    wide = G == 1 and B <= _num_sm(dev)
+    common = dict(DRAW=draw, G_POW2=_next_pow2(G), BLOCK=8192 if wide else _FUSED_BLOCK, num_warps=32 if wide else 8,
+                  launch_cooperative_grid=cooperative and G > 1)
+    if kernel is _topk_fused:
+        return dict(BINS=_KBINS, **common)
+    return dict(TOPK=tk is not None, KBINS=_KBINS, PBINS=_PMBINS, **common)
+
+
+def _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single=False, cooperative=True):
     B, V = probs.shape
     dev = probs.device
     G, CHUNK = _fused_plan(B, V, dev, force_single)
+    kwargs = _fused_kwargs(kernel, tk, draw, B, G, dev, cooperative)
+    if G > 1 and not cooperative and not _plain_fits(kernel, tk, B, V, G, CHUNK, probs.stride(0), kwargs, dev):
+        G, CHUNK = _fused_plan(B, V, dev, force_single=True)
+        kwargs = _fused_kwargs(kernel, tk, draw, B, G, dev, cooperative)
     n_hist = 4 * _KBINS if (kernel is _topk_fused or tk is not None) else 0
     n_mass = 4 * _PMBINS if kernel is _topp_fused else 0
     # hist[B, n_hist] | mass[B, n_mass] | priv[B * G, n_mass] | bar/ksum/ksum_k/tok[B]
@@ -559,16 +651,11 @@ def _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single=False)
         psum, u = ksum, ksum
         res = torch.empty_like(probs)
         out, tok = res, bar
-    # a lone CTA per row in a single wave streams faster with more warps; with G > 1 the co-residency budget caps warps
-    wide = G == 1 and B <= _num_sm(dev)
-    common = dict(DRAW=draw, G_POW2=_next_pow2(G), BLOCK=8192 if wide else _FUSED_BLOCK, num_warps=32 if wide else 8,
-                  launch_cooperative_grid=G > 1)
     if kernel is _topk_fused:
-        _topk_fused[(B * G,)](probs, tk, hist, bar, ksum, psum, u, out, tok, V, G, CHUNK, probs.stride(0),
-                              BINS=_KBINS, **common)
+        _topk_fused[(B * G,)](probs, tk, hist, bar, ksum, psum, u, out, tok, V, G, CHUNK, probs.stride(0), **kwargs)
     else:
         _topp_fused[(B * G,)](probs, tp, tk if tk is not None else tp, hist, priv, mass, bar, ksum_k, ksum, psum, u, out, tok,
-                              V, G, CHUNK, probs.stride(0), TOPK=tk is not None, KBINS=_KBINS, PBINS=_PMBINS, **common)
+                              V, G, CHUNK, probs.stride(0), **kwargs)
     return res
 
 
@@ -583,8 +670,11 @@ def _is_cooperative_launch_error(exc):
 
 
 def _exact_launch(probs, kernel, tk, tp, draw, seed, offset):
+    mode = _launch_mode()
+    if mode == "plain":
+        return _fused_launch(probs, kernel, tk, tp, draw, seed, offset, cooperative=False)
     key = _cooperative_key(probs, kernel, tk, draw)
-    force_single = key in _COOPERATIVE_DISABLED
+    force_single = mode == "single" or key in _COOPERATIVE_DISABLED
     G, _ = _fused_plan(*probs.shape, probs.device, force_single)
     try:
         return _fused_launch(probs, kernel, tk, tp, draw, seed, offset, force_single)

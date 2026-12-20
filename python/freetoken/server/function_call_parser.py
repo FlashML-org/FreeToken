@@ -13,6 +13,7 @@
 
 import ast
 import json
+import math
 import os
 import logging
 import re
@@ -78,7 +79,10 @@ TOOLS_TAG_LIST = [
     "<｜DSML｜function_calls>",
     "<｜DSML｜tool_calls>",
     "<｜DSML｜invoke",
+    "<｜DSML｜ calls>",
+    "<｜DSML｜ invoke",
     "<atem:function_calls>",
+    "<|content_invoke_tool_json|>",
 ]
 
 
@@ -696,6 +700,13 @@ class InvokeParamStreamMixin:
         default; muse_glimmer collapses template-doubled ``name.name`` recipients)."""
         return name
 
+    def _ps_find_param_close(self, buf: str) -> Tuple[int, int]:
+        """Hook: (index, length) of the tag that ends the current value, or (-1, n) when the last n chars may start one."""
+        end = buf.find(self._ps_param_close)
+        if end != -1:
+            return end, len(self._ps_param_close)
+        return -1, self._ends_with_partial_token(buf, self._ps_param_close)
+
     def _ps_trim_leading(self, text: str) -> str:
         if self._ps_trim_single:
             return text[1:] if text[:1] and text[:1] in self._ps_trim else text
@@ -859,9 +870,9 @@ class InvokeParamStreamMixin:
                         continue
                     if buf:
                         self._ps_lead_trimmed = True
-                end = buf.find(self._ps_param_close)
+                end, n = self._ps_find_param_close(buf)
                 if end == -1:
-                    hold = self._ends_with_partial_token(buf, self._ps_param_close)
+                    hold = n
                     safe = buf[: len(buf) - hold] if hold else buf
                     keep = len(safe) - len(safe.rstrip(self._ps_trim))
                     emit_now = safe[: len(safe) - keep]
@@ -873,12 +884,12 @@ class InvokeParamStreamMixin:
                 tail = self._ps_trim_trailing(buf[:end])
                 _emit(self._json_escape_chunk(tail) + '"')
                 _update_prev()
-                self._buffer = buf[end + len(self._ps_param_close):]
+                self._buffer = buf[end + n:]
                 self._ps_mode = "invoke"
                 continue
 
             if mode in ("pbuf", "pskip"):
-                end = buf.find(self._ps_param_close)
+                end, n = self._ps_find_param_close(buf)
                 if end == -1:
                     break  # hold the whole value until the parameter closes
                 if mode == "pbuf":
@@ -891,7 +902,7 @@ class InvokeParamStreamMixin:
                         + json.dumps(converted, ensure_ascii=False)
                     )
                     _update_prev()
-                self._buffer = buf[end + len(self._ps_param_close):]
+                self._buffer = buf[end + n:]
                 self._ps_mode = "invoke" if mode == "pbuf" else "invoke_skip"
                 continue
 
@@ -1001,6 +1012,44 @@ class Qwen25Detector(BaseFormatDetector):
         residual = super().finish_streaming()
         held, self._normal_text_buffer = self._normal_text_buffer, ""
         return held + residual
+
+
+class RippleDetector(Qwen25Detector):
+    """Qwen 2.5 calls in Ripple's layout, as the checkpoint's ``inference/server/ripple_format.py`` parses them.
+
+    Text before the first call keeps its whitespace except the one newline ``chat_template.jinja``
+    writes before ``<tool_call>``, streamed or not, so a streamed turn re-renders to the generated tokens.
+    """
+
+    def __init__(self):
+        super().__init__()
+        self._held_newline = ""
+        self._calls_started = False
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        result = super().detect_and_parse(text, tools)
+        idx = text.find(self.bot_token)
+        if idx != -1:
+            prefix = text[:idx]
+            result.normal_text = prefix[:-1] if prefix.endswith("\n") else prefix
+        return result
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        result = super().parse_streaming_increment(new_text, tools)
+        if self._calls_started:
+            return result
+        text, self._held_newline = self._held_newline + result.normal_text, ""
+        self._calls_started = bool(result.calls) or self.current_tool_id >= 0 or self._buffer.startswith(self.bot_token)
+        if self._calls_started:
+            text = text[:-1] if text.endswith("\n") else text
+        elif text.endswith("\n"):  # undecided until the next text arrives
+            text, self._held_newline = text[:-1], "\n"
+        result.normal_text = text
+        return result
+
+    def finish_streaming(self) -> str:
+        held, self._held_newline = self._held_newline, ""
+        return held + super().finish_streaming()
 
 
 class MistralDetector(BaseFormatDetector):
@@ -1563,37 +1612,45 @@ class DeepSeekV32Detector(BaseFormatDetector):
     Reference: https://huggingface.co/deepseek-ai/DeepSeek-V3.2
     """
 
+    # the DSML tag names: (block, alternative block), invoke, parameter
+    block_tags = ("function_calls", "tool_calls")
+    invoke_tag = "invoke"
+    param_tag = "parameter"
+
     def __init__(self):
         super().__init__()
         self.dsml_token = "｜DSML｜"
-        self.bot_token = f"<{self.dsml_token}function_calls>"
-        self.eot_token = f"</{self.dsml_token}function_calls>"
-        self.alt_bot_token = f"<{self.dsml_token}tool_calls>"
-        self.alt_eot_token = f"</{self.dsml_token}tool_calls>"
-        self.invoke_start_prefix = f"<{self.dsml_token}invoke"
-        self.invoke_end_token = f"</{self.dsml_token}invoke>"
-        self.param_end_token = f"</{self.dsml_token}parameter>"
+        block, alt_block = self.block_tags
+        self.bot_token = f"<{self.dsml_token}{block}>"
+        self.eot_token = f"</{self.dsml_token}{block}>"
+        self.alt_bot_token = f"<{self.dsml_token}{alt_block}>"
+        self.alt_eot_token = f"</{self.dsml_token}{alt_block}>"
+        self.invoke_start_prefix = f"<{self.dsml_token}{self.invoke_tag}"
+        self.invoke_end_token = f"</{self.dsml_token}{self.invoke_tag}>"
+        self.param_start_prefix = f"<{self.dsml_token}{self.param_tag}"
+        self.param_end_token = f"</{self.dsml_token}{self.param_tag}>"
 
         # Regex for complete invoke extraction
-        _de = re.escape(self.dsml_token)
+        _inv = re.escape(self.dsml_token + self.invoke_tag)
+        _par = re.escape(self.dsml_token + self.param_tag)
         self.invoke_regex = re.compile(
-            rf'<{_de}invoke\s+name="([^"]+)"\s*>(.*?)</{_de}invoke>',
+            rf'<{_inv}\s+name="([^"]+)"\s*>(.*?)</{_inv}>',
             re.DOTALL,
         )
         # Regex for parameter extraction
         self.param_regex = re.compile(
-            rf'<{_de}parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)</{_de}parameter>',
+            rf'<{_par}\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>(.*?)</{_par}>',
             re.DOTALL,
         )
         # Regex for partial invoke (name known, body still streaming)
         self.partial_invoke_regex = re.compile(
-            rf'<{_de}invoke\s+name="([^"]+)"\s*>(.*)',
+            rf'<{_inv}\s+name="([^"]+)"\s*>(.*)',
             re.DOTALL,
         )
         # Streaming state machine tag regexes (anchored matches over the buffer).
-        self.invoke_open_regex = re.compile(rf'<{_de}invoke\s+name="([^"]+)"\s*>')
+        self.invoke_open_regex = re.compile(rf'<{_inv}\s+name="([^"]+)"\s*>')
         self.param_open_regex = re.compile(
-            rf'<{_de}parameter\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>'
+            rf'<{_par}\s+name="([^"]+)"(?:\s+string="(true|false)")?\s*>'
         )
 
         self._last_arguments = ""
@@ -1687,7 +1744,7 @@ class DeepSeekV32Detector(BaseFormatDetector):
 
         normal_parts: List[str] = []
         calls: List[ToolCallItem] = []
-        param_open_token = f"<{self.dsml_token}parameter"
+        param_open_token = self.param_start_prefix
 
         def _emit_args(fragment: str) -> None:
             if fragment:
@@ -2046,6 +2103,154 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
                     calls.append(item)
 
         return StreamingParseResult(normal_text=normal_text, calls=calls)
+
+
+# Value decoding of the Qwen4 checkpoint's qwen4_detector.py.
+def _qwen4_schema_type(schema: Any) -> str | None:
+    if not isinstance(schema, dict):
+        return None
+    direct = schema.get("type")
+    if isinstance(direct, str):
+        return direct.lower()
+    if isinstance(direct, list):
+        return next((str(item).lower() for item in direct if item != "null"), "null")
+    for union_key in ("anyOf", "oneOf"):
+        choices = schema.get(union_key)
+        if isinstance(choices, list):
+            types = [_qwen4_schema_type(choice) for choice in choices]
+            return next((item for item in types if item and item != "null"), None)
+    if "properties" in schema:
+        return "object"
+    if "items" in schema:
+        return "array"
+    if isinstance(schema.get("enum"), list):
+        values = [item for item in schema["enum"] if item is not None]
+        if not values:
+            return "null"
+        if all(isinstance(item, str) for item in values):
+            return "string"
+        if all(isinstance(item, bool) for item in values):
+            return "boolean"
+        if all(isinstance(item, int) and not isinstance(item, bool) for item in values):
+            return "integer"
+        if all(isinstance(item, (int, float)) and not isinstance(item, bool) for item in values):
+            return "number"
+    return None
+
+
+def _qwen4_finite(text: str) -> float:
+    value = float(text)
+    if not math.isfinite(value):
+        raise ValueError(text)
+    return value
+
+
+def _qwen4_decode_value(raw: str, schema: Any = None) -> Any:
+    kind = _qwen4_schema_type(schema)
+    if kind == "string":
+        return raw
+    try:
+        # NaN / Infinity would make the arguments invalid JSON, so they stay text
+        value = json.loads(raw, parse_constant=_qwen4_finite, parse_float=_qwen4_finite)
+    except (json.JSONDecodeError, TypeError, ValueError):
+        return raw
+    if kind == "integer":
+        if isinstance(value, int) and not isinstance(value, bool):
+            return value
+        if isinstance(value, float) and value.is_integer():
+            return int(value)
+        return raw
+    if kind == "number":
+        return value if isinstance(value, (int, float)) and not isinstance(value, bool) else raw
+    if kind == "boolean":
+        return value if isinstance(value, bool) else raw
+    if kind == "object":
+        return value if isinstance(value, dict) else raw
+    if kind == "array":
+        return value if isinstance(value, list) else raw
+    if kind == "null":
+        return None if value is None else raw
+    return value
+
+
+class Qwen4Detector(InvokeParamStreamMixin, BaseFormatDetector):
+    """Qwen4 tool calls, parsed like the checkpoint's qwen4_detector.py.
+
+    Only a ``<tool_call>`` block opens a call.
+    The newline after ``<parameter=...>`` and before ``</parameter>`` belongs to the tags.
+    A value decodes by its schema type, else as JSON when it parses.
+    """
+
+    toolcall_opener = "<tool_call>"
+    _ps_trim = ""
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "<tool_call>"
+        self.eot_token = "</tool_call>"
+        self._ps_outer_open = "<tool_call>"
+        self._ps_outer_close = "</tool_call>"
+        self._ps_invoke_open_prefix = "<function="
+        # an opening tag takes the newline after it; without one it still matches in place, once the next char has arrived
+        self._ps_invoke_open_re = re.compile(r"<function=([^>]*)>(?:\r?\n|(?!\r?\Z))")
+        self._ps_invoke_close = "</function>"
+        self._ps_param_open_prefix = "<parameter="
+        self._ps_param_open_re = re.compile(r"<parameter=([^>]*)>(?:\r?\n|(?!\r?\Z))")
+        self._ps_param_close = "\n</parameter>"
+        self._ps_reset()
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        # one pass of the streaming grammar, so a one-shot parse never disagrees with a stream
+        if self.bot_token not in text:
+            return StreamingParseResult(normal_text=text, calls=[])
+        det, chunk, normal, after_call = type(self)(), text, [], False
+        while True:
+            result = det.parse_streaming_increment(chunk, tools)
+            # the stream drops whitespace-only text after a call (generation.py suppress_ws)
+            if result.normal_text and not (after_call and not result.normal_text.strip()):
+                normal.append(result.normal_text)
+            after_call = after_call or bool(result.calls)
+            if not chunk and not result.normal_text and not result.calls:
+                break
+            chunk = ""
+        normal.append(det.finish_streaming())
+        calls = [
+            ToolCallItem(tool_index=i, name=c["name"], parameters=json.dumps(c["arguments"], ensure_ascii=False))
+            for i, c in enumerate(c for c in det.prev_tool_call_arr if c)
+        ]
+        return StreamingParseResult(normal_text="".join(normal), calls=calls)
+
+    def _schema_param_type(self, param_name: str, param_config: Dict, missing: str = "string") -> str | None:
+        # string values stream char by char; other and undeclared values buffer because they decode as JSON when it parses
+        return _qwen4_schema_type(param_config.get(param_name))
+
+    def _ps_convert_value(self, key: str, raw: str) -> Any:
+        return _qwen4_decode_value(raw.replace("\r\n", "\n"), self._ps_param_config.get(key))
+
+    @staticmethod
+    def _json_escape_chunk(text: str) -> str:
+        # values keep \n line ends, as the checkpoint's detector does; a chunk never ends in \r, since that may start an end tag
+        return json.dumps(text.replace("\r\n", "\n"), ensure_ascii=False)[1:-1]
+
+    # a value ends at "\n</parameter>"; without that newline, at a "</parameter>" that the next tag follows
+    _qwen4_value_end = re.compile(r"\r?\n</parameter>|</parameter>(?=\s*(?:<parameter=|</function>))")
+
+    def _ps_find_param_close(self, buf: str) -> Tuple[int, int]:
+        m = self._qwen4_value_end.search(buf)
+        if m:
+            return m.start(), len(m.group())
+        last = buf.rfind("</parameter>")
+        if last != -1:
+            rest = buf[last + len("</parameter>"):].lstrip()
+            if "<parameter=".startswith(rest) or "</function>".startswith(rest):
+                return -1, len(buf) - last
+        for n in range(min(len(buf), len("\r\n</parameter>") - 1), 0, -1):  # longest tail that may still grow into an end tag
+            if any(tag.startswith(buf[-n:]) for tag in ("\r\n</parameter>", "\n</parameter>", "</parameter>")):
+                return -1, n
+        return -1, 0
 
 
 class Gemma4Detector(BaseFormatDetector):
@@ -3512,6 +3717,145 @@ class MuseGlimmerDetector(InvokeParamStreamMixin, BaseFormatDetector):
         return StreamingParseResult(normal_text="".join(normal_parts).strip(), calls=calls)
 
 
+class DeepSeekV41Detector(DeepSeekV32Detector):
+    """DeepSeek-V4.1's DSML: the V3.2 grammar with every tag name led by a space and the block
+    named ``calls`` (``<｜DSML｜ calls>`` / ``<｜DSML｜ invoke name=...>`` / ``<｜DSML｜ parameter
+    ...>``, the checkpoint's ``encoding/encoding.py``)."""
+
+    block_tags = (" calls", " calls")
+    invoke_tag = " invoke"
+    param_tag = " parameter"
+
+
+class Inkling2Detector(BaseFormatDetector):
+    """Inkling 2 tool calls as ``Inkling2ReasoningParser`` hands them over:
+
+        <|content_invoke_tool_json|>{"name":"get_weather","args":{"city":"Paris"}}<|end_message|>
+
+    one block per call (the model's ``<|message_model|>name`` header is dropped upstream).
+    Streaming sends the name once ``{"name":...,"args":`` is out, as the template writes it, then
+    the raw ``args`` text as it decodes; a block of any other shape goes out whole when it closes.
+    """
+
+    toolcall_opener = "<|content_invoke_tool_json|>"
+    _head = re.compile(r'\s*\{\s*"name"\s*:\s*("(?:[^"\\]|\\.)*")\s*,\s*"(?:args|arguments)"\s*:\s*')
+    # what may still turn out to be the closing brace of the outer object
+    _tail = re.compile(r"\s*\}?\s*$")
+
+    def __init__(self):
+        super().__init__()
+        self.bot_token = "<|content_invoke_tool_json|>"
+        self.eot_token = "<|end_message|>"
+        self.tool_call_separator = ""
+        # the block being streamed: {"args_at": offset in its body, "streamed": raw args sent, "drop": unknown tool}
+        self._open: dict | None = None
+
+    def has_tool_call(self, text: str) -> bool:
+        return self.bot_token in text
+
+    def _call(self, body: str, tools: List[Tool]) -> Optional[ToolCallItem]:
+        try:
+            obj = json.loads(body)
+        except json.JSONDecodeError:
+            logger.warning(f"inkling2: tool call body is not JSON: {body[:200]!r}")
+            return None
+        if not isinstance(obj, dict) or not isinstance(obj.get("name"), str):
+            logger.warning(f"inkling2: tool call without a name: {body[:200]!r}")
+            return None
+        name = obj["name"]
+        indices = self._get_tool_indices(tools)
+        if name not in indices:
+            logger.warning(f"Model attempted to call undefined function: {name}")
+            if not _should_forward_unknown_tool(name):
+                return None
+        args = obj.get("args", obj.get("arguments", {}))
+        return ToolCallItem(tool_index=indices.get(name, -1), name=name, parameters=json.dumps(args, ensure_ascii=False))
+
+    def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
+        idx = text.find(self.bot_token)
+        if idx == -1:
+            return StreamingParseResult(normal_text=text.replace(self.eot_token, ""), calls=[])
+        pattern = rf"{re.escape(self.bot_token)}(.*?){re.escape(self.eot_token)}"
+        calls = [call for body in re.findall(pattern, text, re.DOTALL) if (call := self._call(body, tools)) is not None]
+        return StreamingParseResult(normal_text=text[:idx].replace(self.eot_token, ""), calls=calls)
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        self._buffer += new_text
+        normal: list[str] = []
+        calls: list[ToolCallItem] = []
+        while True:
+            buf = self._buffer
+            start = buf.find(self.bot_token)
+            if start == -1:
+                hold = self._ends_with_partial_token(buf, self.bot_token)
+                normal.append(buf[: len(buf) - hold])
+                self._buffer = buf[len(buf) - hold :]
+                break
+            normal.append(buf[:start])
+            body_at = start + len(self.bot_token)
+            end = buf.find(self.eot_token, body_at)
+            if end == -1:
+                self._buffer = buf[start:]
+                self._stream_args(buf[body_at:], tools, calls)
+                break
+            self._buffer = buf[end + len(self.eot_token) :]
+            self._close_block(buf[body_at:end], tools, calls)
+            if calls:
+                break  # text after a call goes out on the next drain step, after the call
+        return StreamingParseResult(normal_text="".join(normal).replace(self.eot_token, ""), calls=calls)
+
+    def _stream_args(self, body: str, tools: List[Tool], calls: list[ToolCallItem]) -> None:
+        if self._open is None:
+            m = self._head.match(body)
+            if m is None:
+                return
+            name = json.loads(m.group(1))
+            drop = name not in self._get_tool_indices(tools)
+            if drop:
+                logger.warning(f"Model attempted to call undefined function: {name}")
+                drop = not _should_forward_unknown_tool(name)
+            self._open = {"args_at": m.end(), "streamed": "", "drop": drop}
+            if drop:
+                return
+            self.prev_tool_call_arr.append({"name": name, "arguments": {}})
+            self.streamed_args_for_tool.append("")
+            calls.append(ToolCallItem(tool_index=len(self.prev_tool_call_arr) - 1, name=name, parameters=""))
+        if self._open["drop"]:
+            return
+        args = body[self._open["args_at"] :]
+        args = args[: len(args) - self._ends_with_partial_token(args, self.eot_token)]
+        self._send_args(self._open, args[: self._tail.search(args).start()], calls)
+
+    def _send_args(self, block: dict, ready: str, calls: list[ToolCallItem]) -> None:
+        fragment = ready[len(block["streamed"]) :]
+        if fragment:
+            block["streamed"] = ready
+            self.streamed_args_for_tool[-1] = ready
+            calls.append(ToolCallItem(tool_index=len(self.prev_tool_call_arr) - 1, parameters=fragment))
+
+    def _close_block(self, body: str, tools: List[Tool], calls: list[ToolCallItem]) -> None:
+        opened, self._open = self._open, None
+        if opened is None:
+            call = self._call(body, tools)
+            if call is None:
+                return
+            ordinal = len(self.prev_tool_call_arr)
+            self.prev_tool_call_arr.append({"name": call.name, "arguments": json.loads(call.parameters)})
+            self.streamed_args_for_tool.append(call.parameters)
+            calls.append(ToolCallItem(tool_index=ordinal, name=call.name, parameters=""))
+            calls.append(ToolCallItem(tool_index=ordinal, parameters=call.parameters))
+            return
+        if opened["drop"]:
+            return
+        args = body[opened["args_at"] :]
+        args = args[: self._tail.search(args).start()]
+        self._send_args(opened, args, calls)
+        try:
+            self.prev_tool_call_arr[-1]["arguments"] = json.loads(args)
+        except json.JSONDecodeError:
+            logger.warning(f"inkling2: tool call body is not JSON: {body[:200]!r}")
+
+
 class FunctionCallParser:
     """
     Parser for function/tool calls in model outputs.
@@ -3523,10 +3867,12 @@ class FunctionCallParser:
 
     ToolCallParserEnum: Dict[str, Type[BaseFormatDetector]] = {
         "deepseekv32": DeepSeekV32Detector,
+        "deepseekv41": DeepSeekV41Detector,
         "gemma4": Gemma4Detector,
         "gpt-oss": GptOssDetector,
         "gpt_oss": GptOssDetector,
         "glm47": Glm47Detector,
+        "inkling2": Inkling2Detector,
         "llama3": Llama32Detector,
         "minimax": MiniMaxDetector,
         "minimax_m3": MiniMaxM3Detector,
@@ -3535,6 +3881,8 @@ class FunctionCallParser:
         "qwen": Qwen25Detector,
         "qwen25": Qwen25Detector,
         "qwen3_coder": Qwen3CoderDetector,
+        "qwen4": Qwen4Detector,
+        "ricursive": RippleDetector,
     }
 
     def __init__(self, tools: List[Tool], tool_call_parser: str, turn_starts_open: bool = False):

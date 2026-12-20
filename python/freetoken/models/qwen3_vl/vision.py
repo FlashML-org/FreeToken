@@ -7,16 +7,9 @@ from typing import TYPE_CHECKING, List
 
 import torch
 import torch.nn.functional as F
-from freetoken.distributed import get_tp_info
-from freetoken.layers import (
-    BaseOP,
-    LinearColParallelMerged,
-    LinearOProj,
-    LinearQKVMerged,
-    LinearRowParallel,
-    OPList,
-)
-from freetoken.utils import div_even
+from freetoken.layers import BaseOP, LinearReplicated, OPList
+from freetoken.layers.quantization import without_online
+from freetoken.utils import init_logger
 
 from freetoken.models.weight_stream import BlockWeightStreamer
 
@@ -24,6 +17,8 @@ if TYPE_CHECKING:
     from freetoken.layers.quantization import QuantConfig
     from freetoken.message import MMItem
     from .config import VisionConfig
+
+logger = init_logger(__name__)
 
 
 class VisionLayerNorm(BaseOP):
@@ -42,14 +37,10 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
 
-_warned_rope_fallback = False
-
-
 def _apply_vision_rope(
     q: torch.Tensor, k: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, head_dim: int
 ) -> None:
     """In-place 2D rope through the NeoX text kernel: the [c,c]/[s,s] layout is the half-rotation layout and positions index per-token cache rows."""
-    global _warned_rope_fallback
     S = q.shape[0]
     try:
         from freetoken.kernel.triton.rope import apply_rope_with_cos_sin_cache_inplace
@@ -60,11 +51,7 @@ def _apply_vision_rope(
         return
     except ImportError:
         # only a missing triton falls back; a CUDA error must not re-run eager on a half-rotated q/k
-        if not _warned_rope_fallback:
-            _warned_rope_fallback = True
-            from freetoken.utils import init_logger
-
-            init_logger(__name__).warning("vision rope triton kernel unavailable; using eager")
+        logger.warning_once("vision rope triton kernel unavailable; using eager")
     half = cache.shape[1] // 2
     cos = torch.cat((cache[:, :half], cache[:, :half]), dim=-1).unsqueeze(-2)
     sin = torch.cat((cache[:, half:], cache[:, half:]), dim=-1).unsqueeze(-2)
@@ -73,16 +60,15 @@ def _apply_vision_rope(
 
 
 class VisionAttention(BaseOP):
+    # the tower stays whole on every rank under --tp: each rank encodes the images it serves
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = ""):
-        self.num_heads = div_even(vc.num_heads, get_tp_info().size)
+        self.num_heads = vc.num_heads
         self.head_dim = vc.hidden_size // vc.num_heads
-        self.qkv = LinearQKVMerged(
-            vc.hidden_size, self.head_dim, vc.num_heads, vc.num_heads, has_bias=True,
-            quant_config=quant_config, prefix=f"{prefix}.qkv",
+        h = vc.hidden_size
+        self.qkv = LinearReplicated(
+            h, 3 * h, has_bias=True, output_sizes=[h, h, h], quant_config=quant_config, prefix=f"{prefix}.qkv",
         )
-        self.proj = LinearOProj(
-            vc.hidden_size, vc.hidden_size, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.proj"
-        )
+        self.proj = LinearReplicated(h, h, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.proj")
 
     def attend(
         self, qkv: torch.Tensor, cache: torch.Tensor, positions: torch.Tensor, lengths: List[int]
@@ -110,10 +96,10 @@ class VisionAttention(BaseOP):
 
 class VisionMLP(BaseOP):
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = ""):
-        self.linear_fc1 = LinearColParallelMerged(
-            vc.hidden_size, [vc.intermediate_size], has_bias=True, quant_config=quant_config, prefix=f"{prefix}.linear_fc1"
+        self.linear_fc1 = LinearReplicated(
+            vc.hidden_size, vc.intermediate_size, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.linear_fc1"
         )
-        self.linear_fc2 = LinearRowParallel(
+        self.linear_fc2 = LinearReplicated(
             vc.intermediate_size, vc.hidden_size, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.linear_fc2"
         )
 
@@ -196,10 +182,10 @@ class VisionPatchMerger(BaseOP):
         merged = vc.hidden_size * vc.spatial_merge_size**2
         # the DeepStack mergers normalize the 2x2-merged vector, the final merger each patch
         self.norm = VisionLayerNorm(merged if use_postshuffle_norm else vc.hidden_size)
-        self.linear_fc1 = LinearColParallelMerged(
-            merged, [merged], has_bias=True, quant_config=quant_config, prefix=f"{prefix}.linear_fc1"
+        self.linear_fc1 = LinearReplicated(
+            merged, merged, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.linear_fc1"
         )
-        self.linear_fc2 = LinearRowParallel(
+        self.linear_fc2 = LinearReplicated(
             merged, vc.out_hidden_size, has_bias=True, quant_config=quant_config, prefix=f"{prefix}.linear_fc2"
         )
         self._merged = merged
@@ -220,6 +206,8 @@ class Qwen3VLVisionModel(BaseOP):
     """
 
     def __init__(self, vc: VisionConfig, *, quant_config: QuantConfig | None = None, prefix: str = "visual"):
+        # the blocks stream to the GPU in one shared layout, which entropy-sized online buffers break
+        quant_config = without_online(quant_config)
         self.patch_embed = VisionConv3dPatchEmbed(vc)
         self.pos_embed = _EmbeddingParams(vc.num_position_embeddings, vc.hidden_size)
         self.blocks = OPList(

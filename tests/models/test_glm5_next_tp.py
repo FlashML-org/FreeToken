@@ -1,25 +1,19 @@
-"""GLM-5.3-Flash tensor parallelism: the shard contract and the reader that feeds it.
+"""Check the GLM-5.3-Flash TP layout against a synthetic two-layer checkpoint.
 
-Every split tensor must be exactly 1/tp of its TP=1 shape on one axis, and every other tensor must
-keep its full shape: the MLA latent (q_a / kv_a), the DSA indexer, the KDA f_a|g_a bottleneck and
-o_norm, norms, mHC and the router are replicated so every rank reads the same latent and picks the
-same blocks. The reader is the only place the checkpoint is cut, so it is checked end to end: each
-rank's tensors must match the rank model's declared shapes, and the ranks' slices must tile the
-TP=1 tensors -- per part for the fused KDA projections, which are cut before they are fused.
-
-CPU-only: shapes come from a meta-device build, weights from a tiny on-disk checkpoint.
+Each rank must load the exact tensors its model declares. Reassemble the sharded
+parts of each projection and check the replicated KDA bottlenecks separately.
 """
 
 from __future__ import annotations
 
 import json
 import os
+from unittest.mock import patch
 
 import pytest
 import torch
-
 import freetoken.distributed.info as info_mod
-from freetoken.distributed import DistributedInfo
+from freetoken.distributed import DistributedInfo, ParallelGroup, parallel_state, shard_weights
 
 HIDDEN, VOCAB, INTER = 64, 128, 96
 HEADS, QLORA, KVLORA, NOPE, V = 4, 48, 32, 32, 32
@@ -31,7 +25,7 @@ P = KDA_H * KDA_D
 def _text_config() -> dict:
     return {
         "hidden_size": HIDDEN, "intermediate_size": INTER, "num_hidden_layers": 2,
-        "num_attention_heads": HEADS, "vocab_size": VOCAB, "hidden_act": "silu",
+        "num_attention_heads": HEADS, "num_key_value_heads": HEADS, "vocab_size": VOCAB, "hidden_act": "silu",
         "rms_norm_eps": 1e-5, "max_position_embeddings": 4096, "tie_word_embeddings": False,
         "q_lora_rank": QLORA, "kv_lora_rank": KVLORA, "qk_nope_head_dim": NOPE,
         "qk_rope_head_dim": 0, "v_head_dim": V, "mla_use_nope": True,
@@ -71,16 +65,6 @@ FUSED = {
 }
 
 
-def _set_tp(size: int, rank: int = 0) -> None:
-    info_mod._TP_INFO = DistributedInfo(rank, size)
-
-
-@pytest.fixture(autouse=True)
-def _restore_tp():
-    yield
-    _set_tp(1)
-
-
 def _config():
     from freetoken.models.glm5_next.config import parse_config
     from freetoken.utils.hf import RawConfigShim
@@ -91,8 +75,7 @@ def _config():
 def _shapes(tp: int, rank: int = 0) -> dict[str, tuple[int, ...]]:
     from freetoken.models.glm5_next.model import Glm5NextForCausalLM
 
-    _set_tp(tp, rank)
-    with torch.device("meta"):
+    with parallel_state(tp=ParallelGroup(rank, tp)), torch.device("meta"):
         model = Glm5NextForCausalLM(_config())
     return {k: tuple(v.shape) for k, v in model.state_dict().items()}
 
@@ -108,7 +91,9 @@ def test_every_tensor_is_split_on_its_axis_or_replicated(tp):
     for key, shape in full.items():
         axis = _split_axis(key)
         want = list(shape)
-        if axis is not None:
+        if key.endswith("self_attn.in_proj.weight"):
+            want[0] = (3 * P + KDA_H) // tp + 2 * KDA_D
+        elif axis is not None:
             want[axis] //= tp
         assert local[key] == tuple(want), f"{key}: TP={tp} shape {local[key]}, expected {tuple(want)}"
 
@@ -158,12 +143,15 @@ def _write_checkpoint(root: str) -> None:
 
 
 def _load(root: str, tp: int, rank: int) -> dict[str, torch.Tensor]:
+    from freetoken.models.glm5_next.model import Glm5NextForCausalLM
     from freetoken.models.glm5_next.weight import iter_weights
-    from freetoken.utils import hf
 
-    _set_tp(tp, rank)
-    hf.cached_load_hf_config.cache_clear() if hasattr(hf.cached_load_hf_config, "cache_clear") else None
-    return dict(iter_weights(root, torch.device("cpu"), include_moe_experts=False, include_non_moe=True, include_vision=False))
+    group = ParallelGroup(rank, tp)
+    with parallel_state(tp=group), patch.object(info_mod, "_TP_INFO", DistributedInfo(rank, tp)):
+        with torch.device("meta"):
+            model = Glm5NextForCausalLM(_config())
+        weights = iter_weights(root, torch.device("cpu"), include_moe_experts=False, include_non_moe=True, include_vision=False)
+        return dict(shard_weights(model, weights, group))
 
 
 @pytest.mark.parametrize("tp", [2, 4])
@@ -185,11 +173,34 @@ def test_reader_shards_match_the_rank_model_and_tile_the_full_tensors(tmp_path, 
             continue
         if key in FUSED:
             sizes = FUSED[key]
+            if key.endswith("self_attn.in_proj.weight"):
+                # The final f_a and g_a rows remain intact on every rank.
+                assert all(torch.equal(w[key][-2 * KDA_D:], whole[-2 * KDA_D:]) for w in ranks)
+                whole = whole[:-2 * KDA_D]
             local_sizes = [s // tp for s in sizes]
-            parts = [torch.cat([w[key].split(local_sizes, dim=0)[i] for w in ranks], dim=0) for i in range(len(sizes))]
+            parts = [torch.cat([w[key][:sum(local_sizes)].split(local_sizes, dim=0)[i] for w in ranks], dim=0) for i in range(len(sizes))]
             assert torch.equal(torch.cat(parts, dim=0), whole), f"{key}: ranks do not tile each fused part"
         else:
             assert torch.equal(torch.cat([w[key] for w in ranks], dim=axis), whole), f"{key}: ranks do not tile axis {axis}"
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires a CUDA BF16 matmul")
+def test_row_projection_rounds_after_reduction():
+    from freetoken.models.glm5_next.mlp import GlmRowParallel
+
+    group = ParallelGroup(0, 2)
+    layer = GlmRowParallel(4, 1, has_bias=False, group=group)
+    layer.weight = torch.ones((1, 2), device="cuda", dtype=torch.bfloat16)
+    x = torch.tensor([[1.0, 1 / 256]], device="cuda", dtype=torch.bfloat16)
+    # Rounding this shard to BF16 first would lose the residual after cancellation.
+    with patch.object(group, "all_reduce", side_effect=lambda y: y - 1) as reduce:
+        partial = layer.forward(x, reduce=False)
+        reduce.assert_not_called()
+        assert partial.dtype == x.dtype and partial.item() == 1.0
+        result = layer.forward(x)
+        reduce.assert_called_once()
+        assert reduce.call_args.args[0].dtype == torch.float32
+        assert result.dtype == x.dtype and result.item() == 1 / 256
 
 
 @pytest.mark.parametrize("rank", range(4))
@@ -197,7 +208,7 @@ def test_nvfp4_expert_pieces_pack_into_the_ranks_bank(rank):
     """The Triton NVFP4 kernel's rank-local layout must hold exactly the reader's rank slices."""
     from freetoken.layers.quantization.moe.base import MoEConfig
     from freetoken.layers.quantization.moe.nvfp4 import TritonNvfp4MoEKernel
-    from freetoken.models.nvfp4_banks import shard_nvfp4_piece
+    from freetoken.layers.quantization.moe.shard import ExpertSlicing, Interval
 
     tp, full_i, hidden = 4, 128, 64
     local_i, fp8 = full_i // tp, torch.float8_e4m3fn
@@ -212,10 +223,13 @@ def test_nvfp4_expert_pieces_pack_into_the_ranks_bank(rank):
         "gate_scale": payload((full_i, hidden // 16), 49, fp8), "up_scale": payload((full_i, hidden // 16), 65, fp8),
         "down_scale": payload((hidden, full_i // 16), 81, fp8),
     }
-    pieces = {role: shard_nvfp4_piece(role, t, rank=rank, tp_size=tp).unsqueeze(0) for role, t in src.items()}
+    pieces = {role: t.unsqueeze(0) for role, t in src.items()}
     pieces.update({g: torch.full((1, 1), 0.5, dtype=torch.float16) for g in ("gate_global", "up_global", "down_global")})
-    cfg = MoEConfig(num_experts=1, hidden=hidden, intermediate=full_i, top_k=2, tp_rank=rank, tp_size=tp, strategy="offload")
+    cfg = MoEConfig(num_experts=1, hidden=hidden, intermediate=full_i, top_k=1, strategy="offload")
     kernel = TritonNvfp4MoEKernel()
+    slicing = ExpertSlicing(kernel, cfg)
+    pieces = slicing.slice_pieces(pieces, Interval.split(full_i, tp)[rank])
+    cfg = slicing.config_at(local_i)
     out = {role: torch.zeros((1, *spec.shape), dtype=spec.dtype) for role, spec in kernel.layout(cfg).items()}
     kernel.pack(pieces, cfg, out)
 

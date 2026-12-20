@@ -17,6 +17,7 @@ import numpy as np
 import pytest
 import torch
 
+from freetoken.attention.linear import FLAMetadata
 from freetoken.models.config import ModelConfig
 from freetoken.models.qwen4_exp.config import parse_config
 from freetoken.models.qwen4_exp.ple import (
@@ -29,7 +30,7 @@ from freetoken.models.qwen4_exp.ple import (
     short_conv_reference,
 )
 
-from .common import EOS, VOCAB, hash_constants, requires_cuda, toy_hf_config
+from .common import EOS, VOCAB, fresh_ctx, hash_constants, requires_cuda, toy_hf_config
 
 _HF_REF_PYTHON = os.environ.get("FREETOKEN_QWEN4_HF_PYTHON", "")
 _HF_REF_SCRIPT = Path(__file__).with_name("ple_hf_ref.py")
@@ -369,14 +370,10 @@ def _state_pool(config, num_slots=8):
 
 def _track_batch(req, tokens, pool):
     """Prefill batch whose FLAMetadata carries the hybrid-radix track indices for ``req``."""
-    import freetoken.core as core
     from freetoken.attention.linear import build_fla_metadata
-    from freetoken.core import Context, set_global_ctx
 
-    core._GLOBAL_CTX = None  # test-only: build_fla_metadata reads the state pool off the ctx
-    set_global_ctx(Context(page_size=64, linear_state_pool=pool))
     batch = _fake_batch([req], decode=False, input_ids=tokens)
-    batch.fla_metadata = build_fla_metadata(batch, torch.device("cpu"))
+    batch.fla_metadata = build_fla_metadata(batch, torch.device("cpu"), pool)
     return batch
 
 
@@ -407,7 +404,7 @@ def test_track_snapshot_equals_a_prefill_stopped_at_the_boundary():
     batch = _track_batch(req, tokens, pool)
 
     fla = batch.fla_metadata
-    assert fla.track_dst.tolist() == [dst]
+    assert fla.track_dst.tolist() == [dst] and fla.track_src.tolist() == [live]
     assert req.mamba_last_track_seqlen == CHUNK_SIZE
     assert fla.track_boundary_row.tolist() == [CHUNK_SIZE]
 
@@ -561,8 +558,9 @@ def _fake_batch(reqs, *, decode, input_ids, positions=None, table_idx=None, devi
         is_prefill=not decode,
         input_ids=torch.tensor(input_ids, dtype=torch.int64, device=device),
         positions=None if positions is None else torch.tensor(positions, dtype=torch.int32, device=device),
-        linear_table_idx=(
-            None if table_idx is None else torch.tensor(table_idx, dtype=torch.int32, device=device)
+        fla_metadata=None if table_idx is None else FLAMetadata(
+            cu_seqlens=torch.arange(len(table_idx) + 1, dtype=torch.int32, device=device),
+            cache_indices=torch.tensor(table_idx, dtype=torch.int32, device=device),
         ),
     )
 
@@ -625,6 +623,66 @@ def test_context_matches_the_token_history_across_chunks_and_decode():
         cached += 1
 
 
+@requires_cuda
+@pytest.mark.parametrize("accepted", [(1, 4), (2, 1), (4, 3)])
+def test_verify_commit_matches_stepwise_decode(accepted):
+    """A verify forward over k+1 rows per request leaves the PLE state as it was; committing n rows leaves the conv history and n-gram context of n decode steps, and every row's conv output is its decode step's, bitwise."""
+    from freetoken.attention.linear import FLAMetadata
+    from freetoken.core import Batch, Req, SamplingParams
+    from freetoken.kvcache.linear_state_pool import LinearStatePool
+    from freetoken.models.qwen4_exp.config import PLE_CONV_STATE, PLE_NGRAM_STATE
+
+    torch.manual_seed(19)
+    config = _config()
+    args = config.qwen4_args
+    device = torch.device("cuda")
+    layer = _make_layer(config, device="cuda")
+    pool = LinearStatePool(config.linear_attention_group(), 6, torch.float32, device, tp_size=1, slot_states=config.slot_states)
+    fresh_ctx(linear_state_pool=pool)
+    rows, slots = 4, [3, 1]
+    bs = len(slots)
+    conv = pool.slot_state(PLE_CONV_STATE, layer.layer_id)
+    context = pool.slot_state(PLE_NGRAM_STATE)
+    conv.copy_(torch.randn_like(conv))
+    context.copy_(torch.randint(8, VOCAB, context.shape, device=device, dtype=context.dtype))
+    conv0, context0 = conv.clone(), context.clone()
+    tokens = torch.tensor([[11, EOS, 12, 13], [14, 15, 16, EOS]], dtype=torch.int32, device=device)
+    x = torch.randn(bs, rows, args.ple_state_width, device=device)
+    slot_ids = torch.tensor(slots, dtype=torch.int32, device=device)
+
+    def batch(phase, input_ids, extend):
+        reqs = [Req(input_ids=torch.zeros(8 + extend, dtype=torch.int32), table_idx=slot, cached_len=8, output_len=8,
+                    uid=i, sampling_params=SamplingParams(), cache_handle=None) for i, slot in enumerate(slots)]
+        b = Batch(reqs=reqs, phase=phase, rows_per_req=extend)
+        b.padded_reqs, b.input_ids = reqs, input_ids
+        b.fla_metadata = FLAMetadata(
+            cu_seqlens=torch.arange(bs + 1, dtype=torch.int32, device=device) * extend, cache_indices=slot_ids)
+        return b
+
+    want, after = [], []
+    for t in range(rows):
+        meta = build_ple_metadata(batch("decode", tokens[:, t].contiguous(), 1), args, device)
+        want.append(layer._short_conv(x[:, t].contiguous(), meta, conv))
+        commit_ngram_context(meta, None)
+        after.append((conv.clone(), context.clone()))
+    conv.copy_(conv0)
+    context.copy_(context0)
+
+    pool.attach_verify_scratch(bs, rows)
+    meta = build_ple_metadata(batch("verify", tokens.view(-1), rows), args, device)
+    got = layer._short_conv(x.view(bs * rows, -1), meta, conv)
+    pool.verify_handler(PLE_NGRAM_STATE).stash(meta)
+    assert torch.equal(conv, conv0) and torch.equal(context, context0)
+    assert torch.equal(got.view(bs, rows, -1), torch.stack(want, dim=1))
+
+    pool.commit_verify(slots, list(accepted))
+    for slot, n in zip(slots, accepted):
+        assert torch.equal(conv[slot], after[n - 1][0][slot]), f"conv history of slot {slot} after {n} rows"
+        assert torch.equal(context[slot], after[n - 1][1][slot]), f"n-gram context of slot {slot} after {n} rows"
+    others = [s for s in range(conv.shape[0]) if s not in slots]
+    assert torch.equal(conv[others], conv0[others]) and torch.equal(context[others], context0[others])
+
+
 # --------------------------------------------------------------------------------------
 # CUDA graph + prefetch overlap
 # --------------------------------------------------------------------------------------
@@ -648,7 +706,8 @@ def test_decode_graph_replay_matches_eager():
     batch = SimpleNamespace(
         padded_reqs=[None] * bs, is_decode=True, is_prefill=False,
         input_ids=torch.randint(0, VOCAB, (bs,), device="cuda", dtype=torch.int32),
-        positions=positions, linear_table_idx=slots,
+        positions=positions,
+        fla_metadata=FLAMetadata(cu_seqlens=torch.arange(bs + 1, dtype=torch.int32, device="cuda"), cache_indices=slots),
     )
     R = torch.randn(bs, args.ple_state_width, device="cuda", dtype=torch.bfloat16)
     states0 = torch.randn(bs + 1, args.ple_state_width, args.ple_conv_state_len,
@@ -695,3 +754,49 @@ def test_decode_graph_replay_matches_eager():
     graph.replay()
     torch.cuda.synchronize()
     assert torch.equal(static_out, replayed)
+
+
+# --------------------------------------------------------------------------------------
+# hash constants of a llama.cpp GGUF (Qwen4-35B-A3B's header, ggml-org Q4_K_M)
+# --------------------------------------------------------------------------------------
+
+QWEN4_GGUF_KV = {
+    "block_count": 40, "context_length": 1048576, "embedding_length": 2048, "attention.head_count": 16,
+    "attention.head_count_kv": 2, "rope.dimension_sections": [11, 11, 10, 0], "rope.freq_base": 10000000.0,
+    "attention.layer_norm_rms_epsilon": 1e-6, "expert_count": 256, "expert_used_count": 8,
+    "attention.key_length": 256, "attention.value_length": 256, "expert_feed_forward_length": 512,
+    "expert_shared_feed_forward_length": 512, "ssm.conv_kernel": 4, "ssm.state_size": 128, "ssm.group_count": 16,
+    "ssm.time_step_rank": 32, "ssm.inner_size": 4096, "full_attention_interval": 4, "rope.dimension_count": 64,
+    "hyper_connection.count": 4, "hyper_connection.low_rank": 256, "attention.indexer.head_count": 4,
+    "attention.indexer.key_length": 128, "attention.indexer.top_k": 2048, "attention.compress_ratios": [0, 0, 0, 4] * 10,
+    "ple.layers": [1], "ple.ngram_size": 3, "ple.heads_per_ngram": 8, "ple.conv_kernel": 4, "ple.eos_token_id": 248044,
+    "ple.image_token_id": 248056, "embedding_length_per_layer_input": 128,
+    "ple.layer_multipliers": [23703573157769, 20109073645365, 8052911324071],
+    "ple.head_offsets": [0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771, 80000960, 90001183,
+                         100001412, 110001659, 120001912, 130002173, 140002444, 150002747],
+    "ple.head_vocab_sizes": [10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189, 10000223,
+                             10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339],
+}
+
+
+def test_gguf_ngram_base_derives_the_files_own_hash_constants(monkeypatch):
+    """--use-dummy-weight derives the n-gram head sizes from the config's base (model.load_host_tables); from a Qwen4 GGUF
+    they must come out as the file's own lists. Red with Qwen3.8's base of 2e7 hard-coded for every qwen4exp file."""
+    import freetoken.models.qwen4_exp.gguf as qwen4_gguf
+    from freetoken.models.gguf.config import GgufConfigShim
+    from freetoken.models.qwen4_exp.ple import derive_ngram_hash_constants
+
+    monkeypatch.setattr(qwen4_gguf, "check_scales", lambda path: None)
+    monkeypatch.setattr(qwen4_gguf, "gguf_tensor_index", lambda path: {})
+    shim = GgufConfigShim(architectures=["Qwen4ExpGGUFForCausalLM"], model_path="", model_type="qwen4exp",
+                          metadata={f"qwen4exp.{k}": v for k, v in QWEN4_GGUF_KV.items()}, vocab_size=248320,
+                          tie_word_embeddings=False)
+    config = qwen4_gguf.parse_gguf_config(shim)
+    args = config.qwen4_args
+    multipliers, sizes, offsets = derive_ngram_hash_constants(
+        vocab_size=config.vocab_size, ngram_size=args.ngram_size, num_ngram_heads=args.num_ngram_heads,
+        ngram_vocab_size_base=args.ngram_vocab_size_base, ple_layer_index=0,
+    )
+    assert sizes == QWEN4_GGUF_KV["ple.head_vocab_sizes"]
+    assert offsets == QWEN4_GGUF_KV["ple.head_offsets"]
+    assert multipliers == QWEN4_GGUF_KV["ple.layer_multipliers"]

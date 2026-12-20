@@ -1,13 +1,24 @@
 from __future__ import annotations
 
-from typing import List
+from typing import ClassVar, List
 
 import torch
-from freetoken.distributed import DistributedCommunicator, get_tp_info
+from freetoken.distributed import ParallelGroup, ShardPart, ShardSpec, get_parallel
 from freetoken.utils import div_even
 
 from .base import BaseOP
 from .quantization import LayerKind, QuantConfig, quant_method_for
+from .quantization.linear.base import Segments
+
+
+def _register_split(layer: BaseOP, axis: int, full_size: int, group: ParallelGroup, segments: Segments | None = None) -> None:
+    # split_layout raises for formats that cannot be split, and those still serve one GPU
+    if group.size == 1:
+        return
+    for name, (dim, parts) in layer.quant_method.split_layout(layer, axis, segments or (ShardPart(full_size),)).items():
+        layer.register_shard(name, ShardSpec(dim, None if segments is None else parts))
+    if axis == 1 and layer.bias is not None:
+        layer.register_shard("bias", ShardSpec(once=True))
 
 
 class _LinearTPImpl(BaseOP):
@@ -17,6 +28,8 @@ class _LinearTPImpl(BaseOP):
     the layer's ``prefix``; without a config the layer is plain bf16."""
 
     quant_layer_kind = LayerKind.LINEAR
+    # the dim this layer type splits across its group: 0 = output rows, 1 = input columns, None = whole on every rank
+    split_axis: ClassVar[int | None] = None
 
     def __init__(
         self,
@@ -29,7 +42,10 @@ class _LinearTPImpl(BaseOP):
         output_sizes: List[int] | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
+        segments: Segments | None = None,
     ):
+        self._group = group
         self.full_input_size = full_isize
         self.full_output_size = full_osize
         self.local_input_size = local_isize
@@ -43,6 +59,9 @@ class _LinearTPImpl(BaseOP):
         self.quant_method = quant_method_for(quant_config, self, prefix)
         self.quant_method.create_weights(self)
         self.bias = torch.empty(local_osize) if has_bias else None
+        if self.split_axis is not None:
+            full = full_osize if self.split_axis == 0 else full_isize
+            _register_split(self, self.split_axis, full, group, segments)
 
     def finalize(self) -> None:
         self.quant_method.finalize(self)
@@ -63,6 +82,7 @@ class LinearReplicated(_LinearTPImpl):
         output_size: int,
         has_bias: bool,
         *,
+        output_sizes: List[int] | None = None,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
     ):
@@ -72,12 +92,15 @@ class LinearReplicated(_LinearTPImpl):
             local_isize=input_size,
             local_osize=output_size,
             has_bias=has_bias,
+            output_sizes=output_sizes,
             quant_config=quant_config,
             prefix=prefix,
         )
 
 
 class LinearColParallelMerged(_LinearTPImpl):
+    split_axis = 0
+
     def __init__(
         self,
         input_size: int,
@@ -86,19 +109,55 @@ class LinearColParallelMerged(_LinearTPImpl):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
     ):
-        # check that all output sizes are divisible by tp_size
-        tp_info = get_tp_info()
-        tp_output_sizes = [div_even(size, tp_info.size) for size in output_sizes]
+        group = group or get_parallel().tp
+        tp_output_sizes = [div_even(size, group.size) for size in output_sizes]
         output_size = sum(output_sizes)
         tp_output_size = sum(tp_output_sizes)
         super().__init__(
             input_size, output_size, input_size, tp_output_size, has_bias,
             output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
+            group=group, segments=tuple(ShardPart(size) for size in output_sizes),
+        )
+
+
+class LinearColParallel(_LinearTPImpl):
+    """Single column-parallel linear projection sharded along output rows (axis 0).
+
+    When ``num_heads`` is given, shards by head (replicating one head per rank when ``num_heads < group.size``).
+    """
+
+    split_axis = 0
+
+    def __init__(
+        self,
+        input_size: int,
+        output_size: int,
+        has_bias: bool,
+        *,
+        num_heads: int | None = None,
+        quant_config: QuantConfig | None = None,
+        prefix: str = "",
+        group: ParallelGroup | None = None,
+    ):
+        group = group or get_parallel().tp
+        segments: Segments | None = None
+        if num_heads is not None:
+            local_heads = div_even(num_heads, group.size, allow_replicate=True)
+            local_output_size = local_heads * div_even(output_size, num_heads)
+            segments = (ShardPart(output_size, max_ways=num_heads),)
+        else:
+            local_output_size = div_even(output_size, group.size)
+        super().__init__(
+            input_size, output_size, input_size, local_output_size, has_bias,
+            quant_config=quant_config, prefix=prefix, group=group, segments=segments,
         )
 
 
 class LinearQKVMerged(_LinearTPImpl):
+    split_axis = 0
+
     def __init__(
         self,
         hidden_size: int,
@@ -109,23 +168,33 @@ class LinearQKVMerged(_LinearTPImpl):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
     ):
-        tp_info = get_tp_info()
+        group = group or get_parallel().tp
 
-        local_num_qo = div_even(num_qo_heads, tp_info.size)
-        local_num_kv = div_even(num_kv_heads, tp_info.size, allow_replicate=True)
+        local_num_qo = div_even(num_qo_heads, group.size)
+        local_num_kv = div_even(num_kv_heads, group.size, allow_replicate=True)
+        full_q, full_kv = num_qo_heads * head_dim, num_kv_heads * head_dim
         full_isize = hidden_size
-        full_osize = (num_qo_heads + 2 * num_kv_heads) * head_dim
+        full_osize = full_q + 2 * full_kv
         local_isize = hidden_size
         local_osize = (local_num_qo + 2 * local_num_kv) * head_dim
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
             output_sizes=[local_num_qo * head_dim, local_num_kv * head_dim, local_num_kv * head_dim],
             quant_config=quant_config, prefix=prefix,
+            group=group,
+            segments=(
+                ShardPart(full_q),
+                ShardPart(full_kv, max_ways=num_kv_heads),
+                ShardPart(full_kv, max_ways=num_kv_heads),
+            ),
         )
 
 
 class LinearOProj(_LinearTPImpl):
+    split_axis = 1
+
     def __init__(
         self,
         input_size: int,
@@ -134,27 +203,26 @@ class LinearOProj(_LinearTPImpl):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
     ):
-        tp_info = get_tp_info()
+        group = group or get_parallel().tp
         full_isize = input_size
         full_osize = output_size
-        local_isize = div_even(input_size, tp_info.size)
+        local_isize = div_even(input_size, group.size)
         local_osize = output_size
-        self._comm = DistributedCommunicator()
-        self._tp_size = tp_info.size
         super().__init__(
             full_isize, full_osize, local_isize, local_osize, has_bias,
-            quant_config=quant_config, prefix=prefix,
+            quant_config=quant_config, prefix=prefix, group=group,
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         y = self.quant_method.apply(self, x)
-        if self._tp_size > 1:
-            y = self._comm.all_reduce(y)
-        return y
+        return self._group.all_reduce(y)
 
 
 class LinearRowParallel(_LinearTPImpl):
+    split_axis = 1
+
     def __init__(
         self,
         input_size: int,
@@ -163,19 +231,19 @@ class LinearRowParallel(_LinearTPImpl):
         *,
         quant_config: QuantConfig | None = None,
         prefix: str = "",
+        group: ParallelGroup | None = None,
     ):
-        tp_info = get_tp_info()
-        local_input_size = div_even(input_size, tp_info.size)
+        group = group or get_parallel().tp
+        local_input_size = div_even(input_size, group.size)
         local_output_size = output_size
-        self._comm = DistributedCommunicator()
-        self._tp_size = tp_info.size
         super().__init__(
             input_size, output_size, local_input_size, local_output_size, has_bias,
-            quant_config=quant_config, prefix=prefix,
+            quant_config=quant_config, prefix=prefix, group=group,
         )
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
+        """``reduce=False`` returns this rank's partial sum, for a caller that folds it into a later all-reduce."""
         y = self.quant_method.apply(self, x)
-        if self._tp_size > 1:
-            y = self._comm.all_reduce(y)
+        if reduce:
+            y = self._group.all_reduce(y)
         return y

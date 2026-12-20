@@ -68,13 +68,8 @@ def single_gpu_arg(value: str) -> str:
     return entries[0]
 
 
-def _nvml_uuids() -> "list[str] | None":
-    """Full GPU UUIDs in physical (nvidia-smi) order, or None when NVML is unavailable.
-
-    Own ctypes loader instead of torch's _raw_device_uuid_nvml: that helper only knows the Linux library name, raises (not None) when the library is missing, and is private API.
-    NVML exports are cdecl on every platform, so CDLL is right on Windows too (same as nvidia-ml-py).
-    None on any failure -- no library, a stub library without the _v2 symbols, WSL, a dead device -- and callers fall back.
-    """
+def _load_nvml():
+    """Load the NVML shared library via ctypes, or None when unavailable."""
     import ctypes
 
     if os.name == "nt":
@@ -85,16 +80,34 @@ def _nvml_uuids() -> "list[str] | None":
         ]
     else:
         candidates = ["libnvidia-ml.so.1"]
+    for name in candidates:
+        try:
+            return ctypes.CDLL(name)
+        except OSError:
+            continue
+    return None
+
+
+def _nvml_init(lib) -> bool:
+    """Initialize NVML, preferring nvmlInit_v2 (lazy per-GPU init) over legacy v1."""
+    init = getattr(lib, "nvmlInit_v2", None) or getattr(lib, "nvmlInit", None)
+    return init is not None and init() == 0
+
+
+def _nvml_uuids() -> "list[str] | None":
+    """Full GPU UUIDs in physical (nvidia-smi) order, or None when NVML is unavailable.
+
+    Own ctypes loader instead of torch's _raw_device_uuid_nvml: that helper only knows the Linux library name, raises (not None) when the library is missing, and is private API.
+    NVML exports are cdecl on every platform, so CDLL is right on Windows too (same as nvidia-ml-py).
+    None on any failure -- no library, a stub library without the _v2 symbols, WSL, a dead device -- and callers fall back.
+    """
+    import ctypes
+
+    lib = _load_nvml()
+    if lib is None:
+        return None
     try:
-        for name in candidates:
-            try:
-                lib = ctypes.CDLL(name)
-                break
-            except OSError:
-                continue
-        else:
-            return None
-        if lib.nvmlInit() != 0:
+        if not _nvml_init(lib):
             return None
         try:
             count = ctypes.c_int()
@@ -114,6 +127,44 @@ def _nvml_uuids() -> "list[str] | None":
             lib.nvmlShutdown()
     except (OSError, AttributeError):
         return None
+
+
+def is_full_nvlink(uuids: Sequence[str | None]) -> bool:
+    """True iff every distinct pair in uuids has NVLink P2P connectivity; False on any NVML failure."""
+    if len(uuids) <= 1:
+        return True
+    if any(not u for u in uuids) or len(set(uuids)) != len(uuids):
+        return False
+    import ctypes
+
+    lib = _load_nvml()
+    if lib is None:
+        return False
+    # nvmlGpuP2PCapsIndex_t::NVML_P2P_CAPS_INDEX_NVLINK == 2, NVML_P2P_STATUS_OK == 0
+    nvlink_cap = ctypes.c_uint(2)
+    try:
+        if not _nvml_init(lib):
+            return False
+        try:
+            handles = []
+            for u in uuids:
+                assert u is not None
+                handle = ctypes.c_void_p()
+                if lib.nvmlDeviceGetHandleByUUID(ctypes.c_char_p(u.encode("ascii")), ctypes.byref(handle)) != 0:
+                    return False
+                handles.append(handle)
+            status = ctypes.c_int(-1)
+            for i in range(len(handles)):
+                for j in range(i + 1, len(handles)):
+                    if lib.nvmlDeviceGetP2PStatus(handles[i], handles[j], nvlink_cap, ctypes.byref(status)) != 0:
+                        return False
+                    if status.value != 0:
+                        return False
+            return True
+        finally:
+            lib.nvmlShutdown()
+    except (OSError, AttributeError, UnicodeEncodeError):
+        return False
 
 
 def _match_uuid(spec: str, uuids: "list[str]", where: str) -> str:

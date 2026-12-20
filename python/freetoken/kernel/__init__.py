@@ -15,7 +15,6 @@ from .pinned import copy_to_pinned_tensor, create_pinned_tensor_like
 from .pynccl import PyNCCLCommunicator, init_pynccl
 from .radix import fast_compare_key
 from .store import store_cache
-from .tensor import test_tensor
 
 __all__ = [
     "indexing",
@@ -23,7 +22,6 @@ __all__ = [
     "update_copy_flag_jit",
     "fast_compare_key",
     "store_cache",
-    "test_tensor",
     "init_pynccl",
     "PyNCCLCommunicator",
     "fused_moe_kernel_triton",

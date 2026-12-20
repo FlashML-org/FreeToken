@@ -101,18 +101,23 @@ _SCRATCH_CHUNK_BYTES = 128 << 20
 # program to finish a tile's K-slices reduces the partials in-kernel, which removes the
 # separate reduce-kernel launch (a ~2us tail on every M==1 decode linear). Counters are
 # allocated zeroed and every kernel resets its slot after reducing, so the buffer is
-# reusable across launches and CUDA-graph replays with no per-call memset. Shared across
-# layers; safe because decode linears are serialized on one stream. Cached per exact size
-# so graph-captured launches keep a stable address.
+# reusable across launches and CUDA-graph replays with no per-call memset.
+# The linears of one stream run one at a time and share them; each stream gets its own, as two streams can run at once. Cached per exact size so graph-captured launches keep a stable address.
 _SPLITK_COUNTERS: dict = {}
+# counters first made inside a capture: only that graph runs their zero fill
+_ZEROED_IN_GRAPH: set = set()
 
 
 def _splitk_counters(n: int, device: torch.device) -> torch.Tensor:
-    key = (device, n)
+    key = (device, torch.cuda.current_stream(device).cuda_stream, n)
     c = _SPLITK_COUNTERS.get(key)
     if c is None:
-        c = torch.zeros(n, dtype=torch.int32, device=device)
-        _SPLITK_COUNTERS[key] = c
+        c = _SPLITK_COUNTERS[key] = torch.zeros(n, dtype=torch.int32, device=device)
+        if torch.cuda.is_current_stream_capturing():
+            _ZEROED_IN_GRAPH.add(key)
+    elif key in _ZEROED_IN_GRAPH:
+        # another graph may replay before that one, so every use zeros them first
+        c.zero_()
     return c
 
 
@@ -158,7 +163,7 @@ def _nvfp4_gemv_kernel(
     a_ptr,        # [K] activation (compute dtype), contiguous
     packed_ptr,   # [N, K // 8] int32 (8 fp4 codes per word, nibble j -> k = 8*w + j)
     scale_ptr,    # [N, K // 16] fp8-e4m3 per-16 block scale
-    gscale_ptr,   # [N] fp16 per-output-row global scale (weight_scale_2)
+    gscale_ptr,   # [N] fp32 per-output-row global scale (weight_scale_2)
     out_ptr,      # [N] out dtype
     N, K,
     stride_pn, stride_pkw,
@@ -226,7 +231,7 @@ def _nvfp4_gemv_splitk_kernel(
     a_ptr,        # [K] activation (compute dtype), contiguous
     packed_ptr,   # [N, K // 8] int32
     scale_ptr,    # [N, K // 16] fp8-e4m3
-    gscale_ptr,   # [N] fp16 per-output-row global scale
+    gscale_ptr,   # [N] fp32 per-output-row global scale
     part_ptr,     # [SPLIT_K, N] fp32 partial sums (pre-global-scale)
     counter_ptr,  # [cdiv(N, BLOCK_N)] int32 arrival counters, zeroed (self-resetting)
     out_ptr,      # [N] out dtype
@@ -311,7 +316,7 @@ def _gemv(a: torch.Tensor, packed_i32: torch.Tensor, scale: torch.Tensor,
           gscale: torch.Tensor, out_dtype: torch.dtype, transposed: bool) -> torch.Tensor:
     """M==1 W4A16 GEMV. ``a`` [K] compute-dtype; ``packed_i32`` logical [N, K//8] int32
     (row-major or a K-major transposed view); ``scale`` logical [N, K//16] fp8; ``gscale``
-    [N] fp16. Picks split-K so small ``N`` (shared expert) still fills the SMs; large ``N``
+    [N] fp32. Picks split-K so small ``N`` (shared expert) still fills the SMs; large ``N``
     (lm_head) stays single-pass (split_k=1)."""
     out_tl = _TL_DTYPE[out_dtype if out_dtype in _TL_DTYPE else torch.bfloat16]
     N = packed_i32.shape[0]
@@ -389,7 +394,7 @@ def _nvfp4_gemm_kernel(
     a_ptr,        # [M, K] activations
     packed_ptr,   # logical [N, K // 8] int32 (row- or K-major via strides)
     scale_ptr,    # logical [N, K // 16] fp8-e4m3
-    gscale_ptr,   # [N] fp16
+    gscale_ptr,   # [N] fp32
     c_ptr,        # [M, N] output (written when SPLIT_K == 1)
     part_ptr,     # [SPLIT_K, M, N] fp32 partials (written when SPLIT_K > 1)
     M, N, K, K_WORDS, tiles_per,
@@ -612,7 +617,7 @@ def _gemm_inkernel(a: torch.Tensor, packed_i32: torch.Tensor, scale: torch.Tenso
 def _nvfp4_dequant_rows_kernel(
     packed_ptr,   # [N, K // 8] int32
     scale_ptr,    # [N, K // 16] fp8-e4m3
-    gscale_ptr,   # [N] fp16
+    gscale_ptr,   # [N] fp32
     out_ptr,      # [N, K] compute dtype
     K_WORDS,
     stride_pn, stride_pkw,
@@ -646,7 +651,7 @@ def _nvfp4_dequant_rows_kernel(
 def _nvfp4_dequant_cols_kernel(
     packed_ptr,   # K-major: element (n, kw) at kw * stride_pkw + n (stride_pn == 1)
     scale_ptr,
-    gscale_ptr,   # [N] fp16
+    gscale_ptr,   # [N] fp32
     out_ptr,      # [n_rows, K] compute dtype, row-major
     N, K_WORDS,
     stride_pn, stride_pkw,
@@ -781,7 +786,7 @@ def nvfp4_dense_linear(
     weight_global: torch.Tensor, bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """``y = x @ dequant(weight)^T`` on the checkpoint-native row-major layout.
-    ``weight`` [N, K//2] uint8, ``weight_scale`` [N, K//16] fp8-e4m3, ``weight_global`` [N] fp16."""
+    ``weight`` [N, K//2] uint8, ``weight_scale`` [N, K//16] fp8-e4m3, ``weight_global`` [N] fp32."""
     return _linear_impl(
         x, weight.view(torch.int32), weight_scale, weight_global, bias, x.dtype, transposed=False
     )

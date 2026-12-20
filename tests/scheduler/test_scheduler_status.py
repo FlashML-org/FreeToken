@@ -37,10 +37,10 @@ def _decode_batch(n):
 
 def test_prefill_line_reports_tokens_and_throughput():
     rep, logs, clock = _reporter()
-    clock["t"] = 0.5  # 30 new tokens over 0.5s -> 60 tok/s
+    clock["t"] = 40.0  # the idle time before the batch must not count
     rep.report_batch(
         _prefill_batch(new_tokens=30, cached_tokens=12, n_seqs=2),
-        running_reqs=2, queue_reqs=1, kv_used_pages=50, kv_total_pages=200, page_size=16,
+        running_reqs=2, queue_reqs=1, kv_used_pages=50, kv_total_pages=200, page_size=16, prefill_s=0.5,
     )
     assert len(logs) == 1
     line = logs[0]
@@ -159,3 +159,13 @@ def test_usage_ratio_guard():
     assert _usage_ratio(0, 0) == 0.0
     assert _usage_ratio(5, 0) == 0.0
     assert _usage_ratio(5, 10) == 0.5
+
+
+def test_moe_stats_line_follows_each_decode_line():
+    logs: list[str] = []
+    calls = []
+    rep = SchedulerStatusReporter(log=logs.append, clock=lambda: 1.0, decode_log_interval=2, moe_stats=lambda: calls.append(1) or "MoE decode, x")
+    for _ in range(4):
+        rep.report_batch(_decode_batch(1), running_reqs=1, queue_reqs=0, kv_used_pages=1, kv_total_pages=10, page_size=1)
+    assert len(calls) == 2
+    assert [line.split(",")[0] for line in logs] == ["Decode batch", "MoE decode"] * 2

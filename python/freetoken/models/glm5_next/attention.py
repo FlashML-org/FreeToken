@@ -31,13 +31,15 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import torch
-from freetoken.layers.quantization import QuantKind
+from freetoken.layers.quantization import QuantKind, without_online
 from freetoken.core import get_global_ctx
-from freetoken.distributed import get_tp_info
-from freetoken.layers import BaseOP, LinearColParallelMerged, LinearReplicated, LinearRowParallel, RMSNorm
+from freetoken.distributed import get_parallel
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, RMSNorm
 # Shared with GLM-5.2 (weight.py imports privately from the same package).
 from freetoken.models.glm_moe_dsa.attention import _IdxLayerNorm
-from freetoken.utils import div_even, nvtx_annotate
+from freetoken.utils import nvtx_annotate
+
+from .mlp import GlmRowParallel
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -95,11 +97,11 @@ class Glm5NextIndexer(BaseOP):
 class Glm5NextAttention(BaseOP):
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
+        tp = get_parallel().tp
         self.layer_id = layer_id
-        # The indexer and the MLA latent (q_a / kv_a) stay replicated: every rank must select the same
-        # blocks and reads the same latent KV. Heads split: q_b / kv_b column-parallel, o_proj row-parallel.
         self.indexer = Glm5NextIndexer(config, layer_id, prefix=f"{prefix}.indexer")
-        self.num_heads = div_even(args.num_heads, get_tp_info().size)
+        # under --tp N each rank attends N-th of the heads over the whole latent and the outputs sum
+        self.num_heads = args.num_heads // tp.size
         self.qk_nope_head_dim = args.qk_nope_head_dim
         self.qk_rope_head_dim = args.qk_rope_head_dim  # 0 (NoPE)
         self.qk_head_dim = args.qk_head_dim
@@ -115,8 +117,8 @@ class Glm5NextAttention(BaseOP):
             quant_config=config.quant, prefix=f"{prefix}.q_a_proj",
         )
         self.q_a_layernorm = RMSNorm(args.q_lora_rank, eps=args.norm_eps)
-        self.q_b_proj = LinearColParallelMerged(
-            args.q_lora_rank, [args.num_heads * self.qk_head_dim], has_bias=False,
+        self.q_b_proj = LinearColParallel(
+            args.q_lora_rank, args.num_heads * self.qk_head_dim, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.q_b_proj",
         )
         # NoPE: kv_a projects to bare ckv (no +qk_rope_head_dim rows).
@@ -126,14 +128,14 @@ class Glm5NextAttention(BaseOP):
         )
         self.kv_a_layernorm = RMSNorm(self.kv_lora_rank, eps=args.norm_eps)
         # the MLA absorption reads kv_b_proj.weight as bmm operands, so only an unquantized scheme is served
-        self.kv_b_proj = LinearColParallelMerged(
+        self.kv_b_proj = LinearColParallel(
             self.kv_lora_rank,
-            [args.num_heads * (self.qk_nope_head_dim + self.v_head_dim)],
+            args.num_heads * (self.qk_nope_head_dim + self.v_head_dim),
             has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.kv_b_proj",
+            quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj",
         )
         assert self.kv_b_proj.quant_method.kind is QuantKind.NONE, f"{prefix}.kv_b_proj: a quantized kv_b_proj needs a dequantized copy for the MLA absorption"
-        self.o_proj = LinearRowParallel(
+        self.o_proj = GlmRowParallel(
             args.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
@@ -170,26 +172,31 @@ class Glm5NextAttention(BaseOP):
 
         c_kv = self.kv_a_layernorm.forward(self.kv_a_proj_with_mqa.forward(x))
 
-        # Absorb kv_b's k-part into the query: q_nope[H,T,nope] @ W_uk[H,nope,lora].
-        q_absorbed = torch.bmm(q_nope.transpose(0, 1).contiguous(), w_uk).transpose(0, 1)
-
         indexer_inputs = (
             self.indexer.compute(x, q_a_resid)
             if getattr(ctx.attn_backend, "dsa_enabled", False)
             else None
         )
 
+        # Absorb kv_b's k-part into the query: q_nope[H,T,nope] @ W_uk[H,nope,lora].
+        # The [H,T,lora] output serves downstream as a transposed view; the dels free
+        # the q_b_proj output, the next-widest transient, before attention runs.
+        q_absorbed = torch.bmm(q_nope.transpose(0, 1), w_uk)
+        del q, q_nope, q_a_resid
+
         # Zero-width rope halves: cat/scatter no-ops in the backend.
-        q_pe = q.new_empty(t, self.num_heads, 0)
-        k_rope = q.new_empty(t, 0)
+        q_pe = q_absorbed.new_empty(t, self.num_heads, 0)
+        k_rope = q_absorbed.new_empty(t, 0)
         o_latent = ctx.attn_backend.mla_forward(
-            q_absorbed.contiguous(), q_pe, c_kv.contiguous(), k_rope,
+            q_absorbed.transpose(0, 1), q_pe, c_kv, k_rope,
             self.layer_id, ctx.batch, indexer_inputs=indexer_inputs,
         )  # [T, H, kv_lora_rank]
+        del q_absorbed
 
         # Absorb kv_b's v-part onto the output: o_latent[H,T,lora] @ W_uv_t[H,lora,v].
-        o = torch.bmm(o_latent.transpose(0, 1).contiguous(), w_uv).transpose(0, 1)
-        return self.o_proj.forward(o.reshape(t, self.num_heads * self.v_head_dim))
+        o = torch.bmm(o_latent.transpose(0, 1), w_uv)
+        del o_latent
+        return self.o_proj.forward(o.transpose(0, 1).reshape(t, self.num_heads * self.v_head_dim))
 
 
 __all__ = ["Glm5NextAttention", "Glm5NextIndexer"]

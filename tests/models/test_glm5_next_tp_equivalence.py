@@ -1,7 +1,7 @@
 """GLM-5.3-Flash under real TP: the sharded model must compute what the TP=1 model computes.
 
 The shape test (test_glm5_next_tp.py) pins how tensors are cut; this runs the cut model. Each rank
-loads the same tiny checkpoint through the TP-aware reader onto its own GPU and runs a hybrid
+loads the same tiny checkpoint through the shared sharding plan onto its own GPU and runs a hybrid
 KDA + DSA prefill and a decode with real NCCL collectives; rank 0's logits must match a TP=1 run of
 the same weights. A wrong head order, a missed all-reduce or a double-counted residual moves the
 logits far outside bf16 round-off.
@@ -42,7 +42,9 @@ def _run_rank(rank: int, tp: int, ckpt: str, init_file: str, out: str) -> None:
     import freetoken.models.glm5_next.kda as kda_mod
     import freetoken.models.glm5_next.model as model_mod
     from freetoken.attention.dsa_indexer_kpool import Glm5NextDSABackend
-    from freetoken.distributed import set_tp_info
+    from freetoken.distributed import (
+        ParallelGroup, ParallelState, TorchDistributedImpl, set_parallel_state, set_tp_info, shard_weights,
+    )
     from freetoken.kvcache.dsa_pool import KpoolDSAKVCache
     from freetoken.kvcache.linear_state_pool import LinearStatePool
     from freetoken.models.glm5_next.weight import iter_weights
@@ -53,6 +55,8 @@ def _run_rank(rank: int, tp: int, ckpt: str, init_file: str, out: str) -> None:
     torch.cuda.set_device(rank)
     dist.init_process_group("nccl", init_method=f"file://{init_file}", rank=rank, world_size=tp)
     set_tp_info(rank=rank, size=tp)
+    group = ParallelGroup(rank, tp, impl=TorchDistributedImpl())
+    set_parallel_state(ParallelState(tp=group))
     dev = torch.device("cuda", rank)
     config = shapes._config()
 
@@ -64,7 +68,8 @@ def _run_rank(rank: int, tp: int, ckpt: str, init_file: str, out: str) -> None:
     finally:
         torch.set_default_dtype(prev[0])
         torch.set_default_device(prev[1])
-    weights = dict(iter_weights(ckpt, dev, include_moe_experts=False, include_non_moe=True, include_vision=False))
+    raw = iter_weights(ckpt, dev, include_moe_experts=False, include_non_moe=True, include_vision=False)
+    weights = dict(shard_weights(model, raw, group))
     state = model.state_dict()
     model.load_state_dict({k: v.to(dev, state[k].dtype) for k, v in weights.items()})
 

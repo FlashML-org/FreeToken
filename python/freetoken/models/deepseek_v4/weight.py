@@ -78,12 +78,16 @@ def iter_weights(
     *,
     include_moe_experts: bool = True,
     include_non_moe: bool = True,
+    include_vision: bool = True,
 ):
     """Stream resident (non-expert) weights as ``(name, tensor)`` keyed to engine params.
 
     Routed MXFP4 experts come from the offload cache, so ``include_moe_experts`` must be
     False (DeepSeek-V4 only runs ``--moe-strategy offload``). Tensors yielded in checkpoint
     dtype (fp8 + e8m0 preserved); ``wo_a`` dequantized to bf16 to match the reference einsum.
+    ``include_vision`` (the engine's active-encoder set) drops the ``visual.*`` tower
+    tensors; the router biases stay in either way, since the gate builds
+    them on any vision checkpoint.
     """
     if include_moe_experts:
         raise ValueError(
@@ -111,6 +115,9 @@ def iter_weights(
         yield "model.head.weight", get("head.weight")
         for nm in ("hc_head_fn", "hc_head_base", "hc_head_scale"):
             yield f"model.{nm}", get(nm)
+
+        if include_vision:
+            yield from _iter_vision(reader, args)
 
         for L in range(args.n_layers):
             a = f"layers.{L}.attn"
@@ -147,8 +154,13 @@ def iter_weights(
             yield f"model.{g}.weight", get(f"{g}.weight")
             if L < args.n_hash_layers:
                 yield f"model.{g}.tid2eid", get(f"{g}.tid2eid")
+                if args.vision_n_layers > 0:
+                    # a vision checkpoint gives its hash layers a text bias too
+                    yield f"model.{g}.bias", get(f"{g}.bias")
             else:
                 yield f"model.{g}.bias", get(f"{g}.bias")
+            if args.vision_n_layers > 0:
+                yield f"model.{g}.bias_vl", get(f"{g}.bias_vl")
             for proj in ("w1", "w2", "w3"):
                 src = f"layers.{L}.ffn.shared_experts.{proj}"
                 yield from linear(src, f"model.{src}")
@@ -158,6 +170,58 @@ def iter_weights(
                 "hc_ffn_base", "hc_attn_scale", "hc_ffn_scale",
             ):
                 yield f"model.layers.{L}.{nm}", get(f"layers.{L}.{nm}")
+    finally:
+        reader.close()
+
+
+# --------------------------------------------------------------------------------------
+# Vision tower.
+# --------------------------------------------------------------------------------------
+# The wrapper mounts the tower, the aligner and the sentinels under one ``visual``
+# container, so every engine-side name carries the ``visual.`` prefix the shared
+# VISION_KEY_PREFIXES filter matches; the checkpoint's unprefixed names
+# (``vision.*``, ``aligner.*``, ``image_*``) are renamed here on load.
+_VISION_BLOCK_SUFFIXES = (
+    "norm1.weight",
+    "attn.wqkv.weight",
+    "attn.wqkv.bias",
+    "attn.wo.weight",
+    "attn.wo.bias",
+    "norm2.weight",
+    "mlp.w1.weight",
+    "mlp.w2.weight",
+)
+_VISION_TAIL = (
+    "vision.patch_embed.proj.weight",
+    "vision.patch_embed.proj.bias",
+    "vision.norm.weight",
+    "aligner.w1.weight",
+    "aligner.w1.bias",
+    "aligner.w2.weight",
+    "aligner.w2.bias",
+    "image_start",
+    "image_end",
+    "image_newline",
+    "image_pad",
+)
+
+
+def _iter_vision(reader, args: DeepseekV4Args):
+    if args.vision_n_layers <= 0:
+        return
+    for L in range(args.vision_n_layers):
+        for suffix in _VISION_BLOCK_SUFFIXES:
+            yield f"visual.vision.blocks.{L}.{suffix}", reader.get(f"vision.blocks.{L}.{suffix}")
+    for name in _VISION_TAIL:
+        yield f"visual.{name}", reader.get(name)
+
+
+def iter_vision_weights(model_path: str, device):
+    """The vision tower alone, for the engine's encoder-only load and the FTW converter."""
+    args = load_args(model_path, max_batch_size=1)
+    reader = _ShardReader(model_path, _weight_map(model_path), device)
+    try:
+        yield from _iter_vision(reader, args)
     finally:
         reader.close()
 
@@ -173,22 +237,21 @@ _PROJ_ROLE = {"w1": "gate", "w3": "up", "w2": "down"}
 _KIND_SUFFIX = {"weight": "", "scale": "_scale"}
 
 
-def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, parallel: bool | None = False, workers: int = 8, chunk: int = 8 << 20):
+def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, layers=None, parallel: bool | None = False, workers: int = 8, chunk: int = 8 << 20):
     """Routed experts, one piece per expert: ``{gate, up, down}`` e2m1 pairs and their e8m0
     ``_scale`` companions (``w1`` / ``w3`` / ``w2``). The MTP layer's experts are skipped."""
     if kind is not QuantKind.MXFP4:
         return None
-    if get_tp_info().size > 1:
-        raise NotImplementedError("DeepSeek-V4 expert banks support TP=1 only")
     from freetoken.models.weight import iter_expert_tensors_parallel
     from freetoken.moe.expert_pieces import per_expert_pieces
 
     args = load_args(model_path, max_batch_size=1)
     L, E = args.n_layers, args.n_routed_experts
+    keep = None if layers is None else set(layers)
 
     def locate(raw_name: str):
         m = _EXPERT_RE.match(raw_name)
-        if m is None or int(m["layer"]) >= L:
+        if m is None or int(m["layer"]) >= L or (keep is not None and int(m["layer"]) not in keep):
             return None
         return int(m["layer"]), int(m["expert"]), _PROJ_ROLE[m["proj"]] + _KIND_SUFFIX[m["kind"]]
 
@@ -199,7 +262,7 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, parallel: bo
     def _serial():
         reader = _ShardReader(model_path, _weight_map(model_path), torch.device("cpu"))
         try:
-            for li in tqdm(range(L), desc="Loading DSV4 experts (serial)", disable=not get_tp_info().is_primary()):
+            for li in tqdm(range(L) if keep is None else sorted(keep), desc="Loading DSV4 experts (serial)", disable=not get_tp_info().is_primary()):
                 for e in range(E):
                     base = f"layers.{li}.ffn.experts.{e}"
                     for proj in ("w1", "w3", "w2"):
@@ -212,4 +275,4 @@ def iter_expert_pieces(model_path: str, config, kind: QuantKind, *, parallel: bo
     return per_expert_pieces(_serial(), locate, tensors_per_expert=6)
 
 
-__all__ = ["iter_weights", "iter_expert_pieces"]
+__all__ = ["iter_weights", "iter_expert_pieces", "iter_vision_weights"]

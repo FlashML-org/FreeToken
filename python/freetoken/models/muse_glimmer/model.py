@@ -10,7 +10,7 @@ from freetoken.layers import (
     GemmaPlusOneRMSNormFused,
     GemmaRMSNorm,
     LinearColParallelMerged,
-    LinearReplicated,
+    LinearRowParallel,
     OPList,
     ParallelLMHead,
     RMSNorm,
@@ -39,7 +39,7 @@ class MuseGlimmerMLP(BaseOP):
             quant_config=config.quant,
             prefix=f"{prefix}.gate_up_proj",
         )
-        self.down_proj = LinearReplicated(
+        self.down_proj = LinearRowParallel(
             config.intermediate_size, config.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.down_proj",
         )
@@ -105,6 +105,8 @@ class MuseGlimmerModel(BaseOP):
         self.embed_tokens = VocabParallelEmbedding(
             num_embeddings=config.vocab_size,
             embedding_dim=config.hidden_size,
+            quant_config=config.quant,
+            prefix=f"{prefix}.embed_tokens",
         )
         # NormedEmbedding: a weightless RMSNorm on top of the embeddings. Kept separate
         # from the embedding matrix (the reference cannot fold it either -- the DFlash

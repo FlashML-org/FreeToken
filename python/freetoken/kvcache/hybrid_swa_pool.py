@@ -1,14 +1,16 @@
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass
-from typing import Sequence
+from typing import ClassVar, Sequence
 
 import torch
 from freetoken.distributed import get_tp_info
-from freetoken.models.config import KVCacheGroupSpec
+from freetoken.models.config import KVCacheGroupSpec, WindowStateSpec
 from freetoken.utils import align_ceil, div_even
 
-from .base import BaseKVCachePool
+from .base import BaseKVCachePool, WindowPoolSpec
+from .format import NONE, ROW_SCALE_FORMATS, KVFormat
 
 
 @dataclass(frozen=True)
@@ -23,10 +25,30 @@ class _KVGroupStorage:
     k_buffer: torch.Tensor
     v_buffer: torch.Tensor
     storage_shape: tuple[int, int, int]
+    scale_buffer: torch.Tensor | None
+    head_dim: int
+    dtype: torch.dtype
+
+
+@dataclass
+class _StateTier:
+    """One window state's rows, reached from a full slot like the SWA KV; row 0 is the "no row" sentinel."""
+
+    spec: WindowStateSpec
+    rows: torch.Tensor     # [layers, num_rows, *shape]
+    mapping: torch.Tensor  # full slot -> row, 0 = none
+    free: torch.Tensor
+
+
+def ordered_window_states(model_config) -> tuple[WindowStateSpec, ...]:
+    """The model's window states longest window first: tier 2, 3, ... of the SWA radix tree."""
+    return tuple(sorted(model_config.window_states, key=lambda spec: -spec.window))
 
 
 class HybridSWAKVCache(BaseKVCachePool):
     """SGLang-style wrapper for hybrid full/SWA attention KV storage."""
+
+    kv_formats: ClassVar[frozenset[str]] = ROW_SCALE_FORMATS
 
     def __init__(
         self,
@@ -37,7 +59,11 @@ class HybridSWAKVCache(BaseKVCachePool):
         dtype: torch.dtype,
         device: torch.device,
         num_swa_tokens: int | None = None,
+        kv_format: KVFormat = NONE,
+        window_states: Sequence[WindowStateSpec] = (),
+        num_state_rows: Sequence[int] = (),
     ) -> None:
+        self.kv_format = kv_format
         specs = {group.name: group for group in groups if group.num_layers > 0}
         if set(specs) != {"full", "swa"}:
             raise ValueError(f"HybridSWAKVCache requires full and swa groups, got {sorted(specs)}")
@@ -63,6 +89,7 @@ class HybridSWAKVCache(BaseKVCachePool):
             inner_size=page_size,
             dtype=dtype,
             device=device,
+            kv_format=kv_format,
         )
         self.swa_kv_pool = self._allocate_group(
             specs["swa"],
@@ -71,14 +98,22 @@ class HybridSWAKVCache(BaseKVCachePool):
             inner_size=1,
             dtype=dtype,
             device=device,
+            kv_format=kv_format,
         )
         self._storages = {
             "full": self.full_kv_pool,
             "swa": self.swa_kv_pool,
         }
         self.layers_mapping = self._build_layers_mapping(num_layers, specs)
+        self._shared_layers = frozenset(layer_id for spec in specs.values() for layer_id, _ in spec.shared_layers)
         if self._swa_paged:
             self._init_swa_paged_state()
+        self.window_states = tuple(window_states)
+        assert len(num_state_rows) == len(self.window_states), "one row count per window state"
+        assert not self.window_states or page_size == 1, "window states are per token"
+        assert all(a.window > b.window for a, b in zip(self.window_states, self.window_states[1:]))
+        self._state_tiers: list[_StateTier] = []
+        self._alloc_state_tiers(num_state_rows)
 
     @staticmethod
     def _allocate_group(
@@ -88,19 +123,11 @@ class HybridSWAKVCache(BaseKVCachePool):
         inner_size: int,
         dtype: torch.dtype,
         device: torch.device,
+        kv_format: KVFormat = NONE,
     ) -> _KVGroupStorage:
         local_kv_heads = div_even(spec.num_kv_heads, tp_size, allow_replicate=True)
-        buffer = torch.empty(
-            (2, spec.num_layers, outer_size, inner_size, local_kv_heads, spec.head_dim),
-            device=device,
-            dtype=dtype,
-        )
-        return _KVGroupStorage(
-            buffer=buffer,
-            k_buffer=buffer[0],
-            v_buffer=buffer[1],
-            storage_shape=(outer_size * inner_size, local_kv_heads, spec.head_dim),
-        )
+        geom = (spec.num_layers, local_kv_heads, spec.head_dim, device, dtype)
+        return HybridSWAKVCache._alloc_group(geom, outer_size, inner_size, kv_format)
 
     @staticmethod
     def _build_layers_mapping(
@@ -114,6 +141,11 @@ class HybridSWAKVCache(BaseKVCachePool):
                 if mapping[layer_id] is not None:
                     raise ValueError(f"KV layer id {layer_id} appears in more than one group")
                 mapping[layer_id] = _LayerRef(group=group_name, index=local_index)
+        for group_name in ("full", "swa"):
+            for layer_id, source in specs[group_name].shared_layers:
+                if source not in specs[group_name].layer_ids or mapping[layer_id] is not None:
+                    raise ValueError(f"KV-shared layer {layer_id} cannot read layer {source}'s {group_name} slab")
+                mapping[layer_id] = mapping[source]
 
         missing = [layer_id for layer_id, ref in enumerate(mapping) if ref is None]
         if missing:
@@ -171,22 +203,81 @@ class HybridSWAKVCache(BaseKVCachePool):
         self._swa_free = self._swa_free[n:]
         self.full_to_swa_index_mapping[full_indices.to(torch.int64)] = swa.to(torch.int64)
 
-    def free_swa(self, full_indices: torch.Tensor) -> None:
+    def free_swa(self, full_indices: torch.Tensor, all_mapped: bool = False) -> None:
         """Return the swa slots backing ``full_indices`` to the free-list and reset their
         mapping entries to the 0 sentinel. Never touches the full pool; idempotent over the
-        sentinel (already-freed entries are filtered by ``> 0``). == sglang free_swa."""
+        sentinel (already-freed entries are filtered by ``> 0``). == sglang free_swa.
+        ``all_mapped``: every entry holds a live slot, so skip the filter and its device sync."""
         assert self._swa_paged, "free_swa requires the global-paged SWA mode"
         if full_indices.numel() == 0:
             return
         fi = full_indices.to(torch.int64)
         swa = self.full_to_swa_index_mapping[fi]
-        swa = swa[swa > 0]
+        if not all_mapped:
+            swa = swa[swa > 0]
         if swa.numel():
             self._swa_free = torch.cat([self._swa_free, swa.to(torch.int32)])
-        self.full_to_swa_index_mapping[fi] = 0
+        self.full_to_swa_index_mapping.index_fill_(0, fi, 0)
 
     def swa_available_size(self) -> int:
         return int(self._swa_free.numel())
+
+    # ---- window states: tier 2, 3, ... of the SWA radix (tier 1 is the SWA KV above) ----
+
+    def _alloc_state_tiers(self, num_state_rows: Sequence[int]) -> None:
+        n, dev = self._full_num_tokens, self._device
+        self._state_tiers = []
+        for spec, num_rows in zip(self.window_states, num_state_rows):
+            self._state_tiers.append(_StateTier(
+                spec=spec,
+                rows=torch.zeros((len(spec.layer_ids), num_rows, *spec.shape), dtype=spec.dtype or self._dtype, device=dev),
+                mapping=torch.zeros(n + self._page_size, dtype=torch.int64, device=dev),
+                free=torch.arange(1, num_rows, dtype=torch.int32, device=dev),
+            ))
+
+    def _tier(self, level: int) -> _StateTier:
+        assert level >= 2, "tier 1 is the SWA KV (alloc_swa / free_swa)"
+        return self._state_tiers[level - 2]
+
+    def alloc_window(self, level: int, full_indices: torch.Tensor) -> None:
+        """Give each full slot a row of tier ``level`` (1 = the SWA KV); the caller checks ``window_available_size`` first."""
+        if level == 1:
+            return self.alloc_swa(full_indices)
+        tier = self._tier(level)
+        n = int(full_indices.numel())
+        if n == 0:
+            return
+        if n > tier.free.numel():
+            raise RuntimeError(f"{tier.spec.name} rows exhausted: need {n}, have {int(tier.free.numel())}")
+        tier.mapping[full_indices.to(torch.int64)] = tier.free[:n].to(torch.int64)
+        tier.free = tier.free[n:]
+
+    def free_window(self, level: int, full_indices: torch.Tensor, all_mapped: bool = False) -> None:
+        """Return the tier-``level`` rows behind ``full_indices``; idempotent over the sentinel unless ``all_mapped`` (see free_swa)."""
+        if level == 1:
+            return self.free_swa(full_indices, all_mapped)
+        if full_indices.numel() == 0:
+            return
+        tier = self._tier(level)
+        fi = full_indices.to(torch.int64)
+        rows = tier.mapping[fi]
+        if not all_mapped:
+            rows = rows[rows > 0]
+        if rows.numel():
+            tier.free = torch.cat([tier.free, rows.to(torch.int32)])
+        tier.mapping.index_fill_(0, fi, 0)
+
+    def window_available_size(self, level: int) -> int:
+        return self.swa_available_size() if level == 1 else int(self._tier(level).free.numel())
+
+    def window_capacity(self, level: int) -> int:
+        """Allocatable rows of tier ``level`` (the sentinel excluded)."""
+        return (self._swa_num_tokens if level == 1 else int(self._tier(level).rows.shape[1])) - 1
+
+    def state_rows(self, name: str) -> tuple[torch.Tensor, torch.Tensor]:
+        """``(rows [layers, num_rows, *shape], full slot -> row mapping)`` of window state ``name``."""
+        tier = next(t for t in self._state_tiers if t.spec.name == name)
+        return tier.rows, tier.mapping
 
     @property
     def swa_paged(self) -> bool:
@@ -200,6 +291,17 @@ class HybridSWAKVCache(BaseKVCachePool):
         ref = self.layers_mapping[index]
         return self._storages[ref.group].v_buffer[ref.index]
 
+    def _scale(self, slab: int, index: int) -> torch.Tensor | None:
+        ref = self.layers_mapping[index]
+        scales = self._storages[ref.group].scale_buffer
+        return None if scales is None else scales[slab, ref.index]
+
+    def k_scale(self, index: int) -> torch.Tensor | None:
+        return self._scale(0, index)
+
+    def v_scale(self, index: int) -> torch.Tensor | None:
+        return self._scale(1, index)
+
     def store_kv(
         self,
         k: torch.Tensor,
@@ -207,16 +309,29 @@ class HybridSWAKVCache(BaseKVCachePool):
         out_loc: torch.Tensor,
         layer_id: int,
     ) -> None:
-        from freetoken.kernel import store_cache
-
+        if layer_id in self._shared_layers:
+            return  # its source layer stored these rows earlier in the same forward
         ref = self.layers_mapping[layer_id]
         storage = self._storages[ref.group]
         indices = out_loc
         if ref.group == "swa":
             indices = self.translate_loc_from_full_to_swa(out_loc)
+        k_cache = storage.k_buffer[ref.index].view(storage.storage_shape)
+        v_cache = storage.v_buffer[ref.index].view(storage.storage_shape)
+        if self.kv_format.quantized:
+            from freetoken.kernel.triton.kv_rows import store_kv_rows
+
+            store_kv_rows(
+                self.kv_format, k, v, indices, k_cache, v_cache,
+                storage.scale_buffer[0, ref.index], storage.scale_buffer[1, ref.index],
+            )
+            return
+
+        from freetoken.kernel import store_cache
+
         store_cache(
-            k_cache=storage.k_buffer[ref.index].view(storage.storage_shape),
-            v_cache=storage.v_buffer[ref.index].view(storage.storage_shape),
+            k_cache=k_cache,
+            v_cache=v_cache,
             indices=indices,
             k=k,
             v=v,
@@ -246,26 +361,39 @@ class HybridSWAKVCache(BaseKVCachePool):
     def _group_geometry(group: _KVGroupStorage) -> tuple:
         # Everything the realloc needs that does NOT pin the old buffer alive: layer count,
         # kv heads, head_dim, device, dtype. (Plain ints + device/dtype handles, no tensor.)
-        _, num_layers, _old_outer, _old_inner, local_kv_heads, head_dim = group.buffer.shape
-        return (num_layers, local_kv_heads, head_dim, group.buffer.device, group.buffer.dtype)
+        _, num_layers, _old_outer, _old_inner, local_kv_heads, _elem_dim = group.buffer.shape
+        return (num_layers, local_kv_heads, group.head_dim, group.buffer.device, group.dtype)
 
     @staticmethod
-    def _alloc_group(geom: tuple, outer_size: int, inner_size: int) -> _KVGroupStorage:
+    def _alloc_group(geom: tuple, outer_size: int, inner_size: int, kv_format: KVFormat = NONE) -> _KVGroupStorage:
         # Only the outer (page/token) dimension changes; the rest comes from ``geom``.
         num_layers, local_kv_heads, head_dim, device, dtype = geom
-        buffer = torch.empty(
-            (2, num_layers, outer_size, inner_size, local_kv_heads, head_dim),
+        elem_dim = kv_format.elem_dim(head_dim)
+        new = torch.zeros if kv_format.quantized else torch.empty
+        buffer = new(
+            (2, num_layers, outer_size, inner_size, local_kv_heads, elem_dim),
             device=device,
-            dtype=dtype,
+            dtype=kv_format.elem_tensor_dtype(dtype),
         )
+        scale_buffer = None
+        if kv_format.scale_dtype is not None:
+            scale_buffer = torch.zeros(
+                (2, num_layers, outer_size * inner_size, local_kv_heads, kv_format.scale_dim(head_dim)),
+                device=device,
+                dtype=kv_format.scale_store_dtype,
+            )
         return _KVGroupStorage(
             buffer=buffer,
             k_buffer=buffer[0],
             v_buffer=buffer[1],
-            storage_shape=(outer_size * inner_size, local_kv_heads, head_dim),
+            storage_shape=(outer_size * inner_size, local_kv_heads, elem_dim),
+            scale_buffer=scale_buffer,
+            head_dim=head_dim,
+            dtype=dtype,
         )
 
-    def rebuild(self, num_full_pages: int, num_swa_tokens: int | None = None) -> None:
+    def rebuild(self, num_full_pages: int, num_swa_tokens: int | None = None,
+                num_state_rows: Sequence[int] = ()) -> None:
         """Reallocate both group buffers IN PLACE for new sizes.
 
         ``page_size`` (the full group's inner dim) and group geometry are read from the
@@ -283,17 +411,30 @@ class HybridSWAKVCache(BaseKVCachePool):
         self.full_kv_pool = None
         self.swa_kv_pool = None
         self._storages = {}
+        assert len(num_state_rows) == len(self.window_states), "one row count per window state"
+        self._state_tiers = []
         if self._device.type == "cuda":
             torch.cuda.synchronize(self._device)
             torch.cuda.empty_cache()
-        self.full_kv_pool = self._alloc_group(full_geom, outer_size=num_full_pages, inner_size=page_size)
-        self.swa_kv_pool = self._alloc_group(swa_geom, outer_size=self._swa_num_tokens, inner_size=1)
+        self.full_kv_pool = self._alloc_group(full_geom, outer_size=num_full_pages, inner_size=page_size, kv_format=self.kv_format)
+        self.swa_kv_pool = self._alloc_group(swa_geom, outer_size=self._swa_num_tokens, inner_size=1, kv_format=self.kv_format)
         self._storages = {"full": self.full_kv_pool, "swa": self.swa_kv_pool}
         if self._swa_paged:
             # Reset the full->swa mapping (all 0) + swa free-list (all free) to the new
             # geometry, atomic with the buffer realloc. The fresh empty SWA radix tree built
             # by CacheManager.rebuild is then consistent by construction (idle-only).
             self._init_swa_paged_state()
+        self._alloc_state_tiers(num_state_rows)
+
+    @classmethod
+    def window_spec(cls, config) -> WindowPoolSpec | None:
+        if config.cache_type != "swa_radix":
+            return None
+        return WindowPoolSpec(1, _swa_pool_floor(config))
+
+    @property
+    def window_pages(self) -> int:
+        return self.swa_num_tokens - 1
 
     @classmethod
     def kv_cost(cls, config, *, num_swa_pages: int | None = None) -> tuple[int, int, int, int]:
@@ -312,7 +453,7 @@ class HybridSWAKVCache(BaseKVCachePool):
         cache_per_page = 0
         fixed_cache_size = 0
         for spec in config.model_config.kv_cache_group_specs():
-            per_token = spec_kv_bytes_per_token(spec, config)
+            per_token = spec_kv_bytes_per_token(spec, config, getattr(config, "kv_format", NONE))
             if not spec.is_swa:
                 cache_per_page += per_token * config.page_size
                 continue
@@ -328,28 +469,45 @@ class HybridSWAKVCache(BaseKVCachePool):
             else:
                 cache_per_page += int(per_token * config.page_size * config.swa_full_tokens_ratio)
                 fixed_cache_size += per_token * _swa_pool_floor(config)  # concurrency floor
+        for spec in ordered_window_states(config.model_config):
+            per_row = _state_row_bytes(config, spec)
+            cache_per_page += 8 * config.page_size  # full slot -> row mapping
+            if config.cache_type != "swa_radix":
+                fixed_cache_size += per_row * _naive_state_num_rows(config, spec)
+            elif swa_pin is not None:
+                fixed_cache_size += per_row * _state_num_rows(config, spec, max(_swa_pool_floor(config), int(swa_pin)) + 1)
+            else:
+                # bounds _state_num_rows over max(floor, ratio x full), as the window pool above does
+                frac = _state_window_share(config, spec)
+                cache_per_page += int(per_row * config.page_size * config.swa_full_tokens_ratio * frac)
+                fixed_cache_size += per_row * (_state_per_req_floor(config, spec) * config.max_running_req
+                                               + math.ceil(frac * _swa_pool_floor(config)) + 2)
         return cache_per_page, fixed_cache_size, config.page_size, 0
 
     def rebuild_from_config(
         self, config, num_pages: int, *, num_swa_pages: int | None = None
     ) -> None:
         # radix sizes the window by ratio (cross-request reuse), naive by concurrency x window.
-        num_swa_tokens = (
-            _swa_paged_num_tokens(config, num_pages + 1, num_swa_pages=num_swa_pages)
-            if config.cache_type == "swa_radix"
-            else _naive_swa_num_tokens(config)
-        )
+        if config.cache_type == "swa_radix":
+            num_swa_tokens = _swa_paged_num_tokens(config, num_pages + 1, num_swa_pages=num_swa_pages)
+        else:
+            num_swa_tokens = _naive_swa_num_tokens(config)
         # +1 for the dummy page (matches create_kvcache_pool)
-        self.rebuild(num_full_pages=num_pages + 1, num_swa_tokens=num_swa_tokens)
+        self.rebuild(num_full_pages=num_pages + 1, num_swa_tokens=num_swa_tokens,
+                     num_state_rows=state_num_rows(config, num_swa_tokens))
 
     def unit_bytes(self) -> tuple[int, int]:
+        def group_bytes(group: _KVGroupStorage) -> int:
+            scales = group.scale_buffer
+            scale_bytes = 0 if scales is None else int(scales.numel() * scales.element_size())
+            return int(group.buffer.numel() * group.buffer.element_size()) + scale_bytes
+
         full = self.full_kv_pool.buffer
-        swa = self.swa_kv_pool.buffer
         full_tokens = int(full.shape[2]) * int(full.shape[3])
-        return (
-            int(full.numel() * full.element_size()) // full_tokens,
-            int(swa.numel() * swa.element_size()) // self._swa_num_tokens,
-        )
+        swa = group_bytes(self.swa_kv_pool) // self._swa_num_tokens
+        # the window-state rows grow with the window pool (kv_cost)
+        swa += sum(int(t.rows.numel() * t.rows.element_size()) for t in self._state_tiers) // self._swa_num_tokens
+        return group_bytes(self.full_kv_pool) // full_tokens, swa
 
 
 # ---- SWA pool sizing (pure arithmetic; the pool family's geometry formulas) ----
@@ -371,19 +529,26 @@ def _swa_per_req_swa_floor(config) -> int:
 
       - the trailing window the prefill-boundary commit locks -- window + retain gap, page-rounded
         (_cache_req_swa splits the committed node there so inc_lock pins that and no more);
-      - its own decode tail up to the first out-of-window free: the driver runs only every
-        _SWA_EVICTION_INTERVAL forwards and floors its frees at the committed length, so the
-        request grows window + 2 pages + one interval before it can reclaim anything.
+      - its own decode tail: window + 2 pages + interval * decode_rows_per_req +
+        decode_rows_per_req, the most that slides out between two frees plus one verify step's
+        rows;
 
     Neither is reachable by evict_swa, so the pool must hold both for every running request."""
-    from freetoken.scheduler.cache import _SWA_EVICTION_INTERVAL, _SWA_RETAIN_GAP
+    from freetoken.scheduler.cache import _SWA_EVICTION_INTERVAL
 
     window = next(g.sliding_window for g in config.model_config.kv_cache_group_specs() if g.is_swa)
+    return _per_req_floor(config, window, _SWA_EVICTION_INTERVAL)
+
+
+def _per_req_floor(config, window: int, interval: int) -> int:
+    from freetoken.scheduler.cache import _SWA_RETAIN_GAP
+
     ps = config.page_size
     locked = ((window + _SWA_RETAIN_GAP + ps - 1) // ps) * ps
-    floor = locked + window + _SWA_EVICTION_INTERVAL + 2 * ps
+    rows = getattr(config, "decode_rows_per_req", 1)
+    floor = locked + window + interval * rows + rows + 2 * ps
     if getattr(config, "special_token_ckpt", False):
-        floor += window + _SWA_RETAIN_GAP + _SWA_EVICTION_INTERVAL
+        floor += window + _SWA_RETAIN_GAP + interval * rows
     return floor
 
 
@@ -393,6 +558,45 @@ def _swa_pool_floor(config) -> int:
     reserves the decode growth of the requests already running, so a full batch can drive the
     pool to zero -- and the alloc_swa that then raises has no handler above it."""
     return config.max_running_req * _swa_per_req_swa_floor(config)
+
+
+def _state_per_req_floor(config, spec: WindowStateSpec) -> int:
+    """One request's non-evictable rows of a window state, as _swa_per_req_swa_floor for the KV."""
+    from freetoken.scheduler.cache import _STATE_EVICTION_INTERVAL
+
+    return _per_req_floor(config, spec.window, _STATE_EVICTION_INTERVAL)
+
+
+def _state_window_share(config, spec: WindowStateSpec) -> float:
+    """Rows of the state per window-pool token: a cached resume point keeps window + retain gap of each."""
+    from freetoken.scheduler.cache import _SWA_RETAIN_GAP
+
+    window = config.model_config.swa_attention_group().sliding_window
+    return (spec.window + _SWA_RETAIN_GAP) / (window + _SWA_RETAIN_GAP)
+
+
+def _state_row_bytes(config, spec: WindowStateSpec) -> int:
+    item = torch.empty((), dtype=spec.dtype or config.dtype).element_size()
+    return len(spec.layer_ids) * math.prod(spec.shape) * item
+
+
+def _state_num_rows(config, spec: WindowStateSpec, num_swa_tokens: int) -> int:
+    """Radix: the running requests' floor + as many cached resume points as the window pool holds (+1 sentinel)."""
+    floor = _state_per_req_floor(config, spec) * config.max_running_req
+    return floor + math.ceil(_state_window_share(config, spec) * (num_swa_tokens - 1)) + 1
+
+
+def _naive_state_num_rows(config, spec: WindowStateSpec) -> int:
+    return (config.max_running_req + 1) * _state_per_req_floor(config, spec) + 1
+
+
+def state_num_rows(config, num_swa_tokens: int) -> tuple[int, ...]:
+    """Row counts of the model's window states, in ``ordered_window_states`` order."""
+    radix = config.cache_type == "swa_radix"
+    return tuple(
+        _state_num_rows(config, spec, num_swa_tokens) if radix else _naive_state_num_rows(config, spec)
+        for spec in ordered_window_states(config.model_config)
+    )
 
 
 def _swa_paged_num_tokens(config, num_full_pages: int, num_swa_pages: int | None = None) -> int:

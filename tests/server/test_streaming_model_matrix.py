@@ -67,10 +67,20 @@ CALL_BLOCKS = {
         '<｜DSML｜parameter name="filePath" string="true">/tmp/test_calc.py</｜DSML｜parameter>'
         "</｜DSML｜invoke></｜DSML｜function_calls>"
     ),
+    "deepseekv41": (
+        '<｜DSML｜ calls>\n<｜DSML｜ invoke name="read">\n'
+        '<｜DSML｜ parameter name="filePath" string="true">/tmp/test_calc.py</｜DSML｜ parameter>\n'
+        "</｜DSML｜ invoke>\n</｜DSML｜ calls>"
+    ),
     "qwen25": '<tool_call>\n{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}\n</tool_call>',
+    "ricursive": '<tool_call>\n{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}\n</tool_call>',
     "qwen3_coder": (
         "<tool_call><function=read><parameter=filePath>/tmp/test_calc.py</parameter>"
         "</function></tool_call>"
+    ),
+    "qwen4": (
+        "<tool_call>\n<function=read>\n<parameter=filePath>\n/tmp/test_calc.py\n</parameter>\n"
+        "</function>\n</tool_call>"
     ),
     "glm47": (
         "<tool_call>read<arg_key>filePath</arg_key><arg_value>/tmp/test_calc.py</arg_value></tool_call>"
@@ -99,13 +109,18 @@ CALL_BLOCKS = {
         "<atem:parameter name=\"filePath\">/tmp/test_calc.py</atem:parameter>\n"
         "</atem:invoke>\n</atem:function_calls><|eot|>"
     ),
+    # as Inkling2ReasoningParser hands it over: the <|message_model|>read header is dropped upstream
+    "inkling2": '<|content_invoke_tool_json|>{"name":"read","args":{"filePath":"/tmp/test_calc.py"}}<|end_message|>',
 }
 
 # Substrings that must never leak into user-visible content.
 MARKUP_MARKERS = {
     "deepseekv32": ["｜DSML｜"],
+    "deepseekv41": ["｜DSML｜"],
     "qwen25": ["<tool_call>", "</tool_call>"],
+    "ricursive": ["<tool_call>", "</tool_call>"],
     "qwen3_coder": ["<tool_call>", "<function="],
+    "qwen4": ["<tool_call>", "<function="],
     "glm47": ["<arg_key>", "<arg_value>", "</tool_call>"],
     "gemma4": ["<|tool_call>", "<tool_call|>"],
     "minimax": ["<minimax:tool_call>", "<invoke"],
@@ -114,14 +129,19 @@ MARKUP_MARKERS = {
     "llama3": ["<|python_tag|>"],
     "gpt_oss": ["<|channel|>", "to=functions."],
     "muse_glimmer": ["<atem:", "<|message|>", "<|eot|>"],
+    "inkling2": ["<|content_invoke_tool_json|>", "<|end_message|>", "<|message_model|>"],
 }
 
 # (tool_call_parser, reasoning_parser, think_open, think_close) per reasoning-capable
 # family, mirroring args.py auto-inference. think_open == "" when the chat template
 # opens the block implicitly (model emits only the closing marker).
 REASONING_FAMILIES = {
+    "flint": ("glm47", "flint", "<think>", "</think>"),
+    "ricursive": ("ricursive", "ricursive", "<think>", "</think>"),
     "dsv4": ("deepseekv32", "deepseekv32", "", "</think>"),
+    "dsv4.1": ("deepseekv41", "deepseekv32", "", "</think>"),
     "qwen3.5": ("qwen3_coder", "qwen3", "", "</think>"),
+    "qwen4": ("qwen4", "qwen4", "", "</think>"),
     "qwen": ("qwen25", "qwen3", "", "</think>"),
     "glm4.7": ("glm47", "glm", "", "</think>"),
     "minimax-m2": ("minimax", "minimax", "", "</think>"),
@@ -131,6 +151,7 @@ REASONING_FAMILIES = {
     "gemma4": ("gemma4", "gemma4", "<|channel>thought\n", "<channel|>"),
     "gpt-oss": ("gpt_oss", "gpt_oss", None, None),  # harmony channels; custom fixture
     "muse-glimmer": ("muse_glimmer", "muse_glimmer", None, None),  # ATEM channels; custom fixture
+    "inkling2": ("inkling2", "inkling2", None, None),  # message segments; custom fixture
 }
 
 
@@ -291,6 +312,15 @@ def _reasoning_fixture(name):
             + CALL_BLOCKS[tool]
         )
         return tool, reasoning, text
+    if name == "inkling2":
+        # the model writes the role token of every segment and ends its turn with the sampling end
+        text = (
+            f"<|message_model|><|content_thinking|>{THINKING}<|end_message|>"
+            f"<|message_model|><|content_text|>{ANSWER}<|end_message|>"
+            f'<|message_model|>read<|content_invoke_tool_json|>{{"name":"read","args":{json.dumps(READ_ARGS)}}}<|end_message|>'
+            "<|content_model_end_sampling|>"
+        )
+        return tool, reasoning, text
     text = f"{think_open}{THINKING}{think_close}{ANSWER} {CALL_BLOCKS[tool]}"
     return tool, reasoning, text
 
@@ -312,6 +342,27 @@ def test_reasoning_generation_level(name):
     assert full.reasoning.strip() == THINKING
     assert full.content.strip() == ANSWER
     assert [c.name for c in full.tool_calls] == ["read"]
+
+
+def test_qwen3_missing_think_closer_recovers_structured_tool_call():
+    # Qwen's template pre-opens <think>. A model can skip its closing tag and
+    # transition directly to a valid XML call; recover the boundary before the
+    # tool parser runs, without treating reasoning itself as executable.
+    text = THINKING + CALL_BLOCKS["qwen3_coder"]
+    events = _stream_events(_random_chunks(text, 23), "qwen3_coder", "qwen3")
+    _assert_stream_invariants(events, "qwen3_coder")
+    assert _reasoning(events).strip() == THINKING
+    calls = _calls(events)
+    assert len(calls) == 1
+    assert calls[0].name == "read"
+    assert json.loads(calls[0].parameters) == READ_ARGS
+    assert events[-1].finish_reason == "tool_calls"
+
+    full = _full_result(text, "qwen3_coder", "qwen3")
+    assert full.reasoning.strip() == THINKING
+    assert full.content == ""
+    assert [call.name for call in full.tool_calls] == ["read"]
+    assert full.finish_reason == "tool_calls"
 
 
 async def _aiter(items):
@@ -425,6 +476,10 @@ ARGS_STREAMING_BLOCKS = {
         f"<tool_call><function=read><parameter=filePath>{LONG_VALUE}</parameter>"
         "</function></tool_call>"
     ),
+    "qwen4": (
+        f"<tool_call>\n<function=read>\n<parameter=filePath>\n{LONG_VALUE}\n</parameter>\n"
+        "</function>\n</tool_call>"
+    ),
     "glm47": (
         f"<tool_call>read<arg_key>filePath</arg_key><arg_value>{LONG_VALUE}</arg_value></tool_call>"
     ),
@@ -443,6 +498,7 @@ ARGS_STREAMING_BLOCKS = {
         f"<atem:parameter name=\"filePath\">{LONG_VALUE}</atem:parameter>\n"
         "</atem:invoke>\n</atem:function_calls><|eot|>"
     ),
+    "inkling2": f'<|content_invoke_tool_json|>{{"name":"read","args":{json.dumps({"filePath": LONG_VALUE})}}}<|end_message|>',
 }
 
 
@@ -664,8 +720,8 @@ def test_empty_arguments_call_emitted_exactly_once(tool, block):
 
 @pytest.mark.parametrize(
     "family",
-    ["qwen25", "qwen3_coder", "glm47", "gemma4", "minimax", "minimax_m3",
-     "deepseekv32", "gpt_oss", "muse_glimmer"],
+    ["qwen25", "qwen3_coder", "qwen4", "glm47", "gemma4", "minimax", "minimax_m3",
+     "deepseekv32", "gpt_oss", "muse_glimmer", "inkling2"],
 )
 def test_call_then_trailing_text_in_one_chunk_keeps_order(family):
     # Worst case: the whole generation arrives as ONE chunk. Text after the call

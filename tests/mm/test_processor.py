@@ -9,7 +9,7 @@ import pytest
 import torch
 
 from freetoken.message import MMItem
-from freetoken.mm import MM_PAD_SHIFT_VALUE
+from freetoken.mm import MM_PAD_SHIFT_VALUE, mm_pad_value
 from freetoken.mm.config import MultimodalConfig
 from freetoken.mm.processor import MMProcessor, PromptReplacement, image_positions
 from freetoken.mm.processors.gemma4 import Gemma4MMProcessor, Gemma4UnifiedMMProcessor
@@ -17,6 +17,7 @@ from freetoken.mm.processors.glm5_next import Glm5NextMMProcessor
 from freetoken.mm.processors.muse_glimmer import MuseGlimmerMMProcessor
 from freetoken.mm.processors.minimax_m3 import IMAGE_END_ID, IMAGE_START_ID, MiniMaxM3MMProcessor
 from freetoken.mm.processors.qwen_vl import QwenVLMMProcessor
+from freetoken.mm.processors.deepseek_v4 import DSV4MMProcessor
 
 PLACEHOLDER = 7
 BOI, SOFT, EOI = 90, 91, 92
@@ -390,6 +391,42 @@ def test_minimax_token_budget_becomes_pixel_bounds_and_the_span_gets_start_end_t
     assert dummy.feature.shape == (4, 1176) and dummy.num_tokens == 1
 
 
+def test_inkling2_pads_to_whole_cells_and_cuts_them_in_raster_order():
+    import numpy as np
+    from PIL import Image
+
+    from freetoken.mm.processors.inkling2 import Inkling2MMProcessor
+
+    # the checkpoint config names no image_token_id; the processor falls back to <|image_pad|>
+    hf = SimpleNamespace(architectures=["Inkling2LoopForConditionalGeneration"],
+                         vision_config=SimpleNamespace(native_patch_size=20, adapter_merge_size=2))
+    pixels = np.random.default_rng(0).integers(0, 256, size=(53, 87, 3), dtype=np.uint8)
+    proc = Inkling2MMProcessor(hf, "/nonexistent", MultimodalConfig())
+    (item,) = proc.process([Image.fromarray(pixels)])
+    assert item.grid_thw == [1, 2, 3] and proc.prompt_replacement(item).full == [200054] * 6
+    # no resize: bottom/right padding at -1 on the 0-255 scale, each 40x40 cell one row of the feature
+    padded = np.full((80, 120, 3), -1.0, dtype=np.float32)
+    padded[:53, :87] = pixels
+    want = torch.from_numpy((padded / 255.0 - 0.5) / 0.5).bfloat16()
+    for r in range(2):
+        for c in range(3):
+            assert torch.equal(item.feature[r * 3 + c], want[r * 40 : (r + 1) * 40, c * 40 : (c + 1) * 40])
+    capped = Inkling2MMProcessor(hf, "/nonexistent", MultimodalConfig(image_max_tokens=4))
+    (small,) = capped.process([Image.fromarray(pixels)])
+    _, rows, cols = small.grid_thw
+    assert rows * cols <= 4 and small.feature.shape[0] == rows * cols
+    # a transparent pixel shows the checkerboard behind it, a half-transparent one a blend
+    rgba = np.zeros((16, 16, 4), dtype=np.uint8)
+    rgba[0, 0] = (255, 255, 255, 0)
+    rgba[0, 8] = (255, 255, 255, 0)
+    rgba[8, 8] = (0, 0, 0, 128)
+    rgba[15, 0] = (10, 20, 30, 255)
+    (item,) = proc.process([Image.fromarray(rgba, "RGBA")])
+    got = ((item.feature[0].float() * 0.5 + 0.5) * 255).round()
+    assert got[0, 0].tolist() == [204] * 3 and got[0, 8].tolist() == [153] * 3
+    assert got[8, 8].tolist() == [102] * 3 and got[15, 0].tolist() == [10, 20, 30]
+
+
 def test_registry_resolves_by_architecture(monkeypatch):
     import freetoken.utils
     from freetoken.mm.processor import get_mm_processor
@@ -415,3 +452,103 @@ def test_registry_resolves_by_architecture(monkeypatch):
     assert get_mm_processor("/text-only") is None
     assert get_mm_processor("/unknown-vlm") is None
     assert get_mm_processor("/missing") is None  # a config that fails to load means no vision
+
+
+def _dsv4_config(**over):
+    """The vision dims sit at the top level of a deepseek_v4 checkpoint config."""
+    base = dict(
+        vision_n_layers=32,
+        vision_dim=1024,
+        vision_n_heads=16,
+        vision_inter_dim=2816,
+        vision_patch_size=14,
+        vision_rope_theta=10000.0,
+        vision_downsample_ratio=3,
+        vision_max_n_token=384,
+        vision_min_pixels=147456,
+        vision_max_wh_ratio=8,
+        hidden_size=4096,
+    )
+    return SimpleNamespace(**{**base, **over})
+
+
+def _dsv4_image(width, height):
+    from PIL import Image
+
+    return Image.new("RGB", (width, height))
+
+
+def test_dsv4_block_length_and_hash_follow_the_insertion_offset():
+    from freetoken.models.deepseek_v4.config import IMAGE_TOKEN_ID
+    from freetoken.models.deepseek_v4.vision import build_image_block
+
+    proc = DSV4MMProcessor(_dsv4_config(), "/nonexistent", MultimodalConfig())
+    assert proc.placeholder == [IMAGE_TOKEN_ID]
+    (item,) = proc.process([_dsv4_image(640, 480)])
+    assert (item.n_vit_h, item.n_vit_w, item.n_llm_h, item.n_llm_w) == (35, 46, 12, 16)
+
+    repl = proc.prompt_replacement(item, 0)
+    at_zero, hash_zero = len(repl.full), item.hash
+    assert at_zero == len(build_image_block(12, 16, 0)[0]) == 209
+    assert repl.full == [IMAGE_TOKEN_ID] * at_zero
+    # the block's sentinels are embeddings too, so the whole span takes image rows
+    assert repl.embed_spans() == [[0, at_zero]]
+    assert item.pad_value == mm_pad_value(item.hash) and item.pad_value >= MM_PAD_SHIFT_VALUE
+
+    # the lead pads align the block to a compression stride, so a later offset is a shorter
+    # block AND a different content hash: one alignment's rows must never serve another's
+    repl = proc.prompt_replacement(item, 2)
+    assert len(repl.full) == at_zero - 2 and item.hash != hash_zero
+    assert item.pad_value == mm_pad_value(item.hash) >= MM_PAD_SHIFT_VALUE
+
+
+def test_dsv4_dummy_item_is_the_smallest_encodable_block():
+    from freetoken.models.deepseek_v4.vision import build_image_block
+
+    proc = DSV4MMProcessor(_dsv4_config(), "/nonexistent", MultimodalConfig())
+    (dummy,) = proc.dummy_items(torch.bfloat16, torch.device("cpu"))
+    dummy.validate()
+    assert dummy.feature.shape == (36, 3, 14, 14)  # a 6x6 patch grid, one 2x2 merge grid
+    assert dummy.num_tokens == len(build_image_block(2, 2, 0)[0]) == 13
+
+
+def test_a_text_only_checkpoint_config_has_no_dsv4_processor():
+    proc = DSV4MMProcessor
+    with pytest.raises(ValueError):
+        proc(_dsv4_config(vision_n_layers=0), "/nonexistent", MultimodalConfig())
+
+
+def test_dsv4_apply_passes_each_block_the_offset_it_lands_at():
+    """Only the DSV4 block depends on its position, so its own apply computes the offset."""
+    from freetoken.models.deepseek_v4.config import IMAGE_TOKEN_ID
+    from freetoken.models.deepseek_v4.vision import build_image_block
+
+    proc = DSV4MMProcessor(_dsv4_config(), "/nonexistent", MultimodalConfig())
+    buf = io.BytesIO()
+    _dsv4_image(640, 480).save(buf, format="PNG")
+    raw = buf.getvalue()
+    ids = torch.tensor([1, IMAGE_TOKEN_ID, 2, IMAGE_TOKEN_ID, 3], dtype=torch.int32)
+    out = proc.apply(ids, [raw, raw])
+    first, second = out.mm_items
+    assert (first.n_llm_h, first.n_llm_w) == (12, 16)
+    # the first placeholder sits at 1, the second after the text between plus the first block
+    assert first.start == first.offsets[0][0] == 1
+    assert second.start == second.offsets[0][0]
+    assert first.num_tokens == len(build_image_block(12, 16, first.start)[0])
+    assert second.num_tokens == len(build_image_block(12, 16, second.start)[0])
+    # apply fills the embedding slots with each block's content pad id, not the placeholder
+    for item in (first, second):
+        lo, hi = item.offsets[0]
+        assert set(out.input_ids[lo:hi].tolist()) == {item.pad_value}
+    assert IMAGE_TOKEN_ID not in out.input_ids.tolist()
+
+
+def test_dsv4_image_max_tokens_lowers_the_checkpoints_block_cap():
+    from freetoken.models.deepseek_v4.vision import build_image_block
+
+    big = DSV4MMProcessor(_dsv4_config(), "/nonexistent", MultimodalConfig())
+    capped = DSV4MMProcessor(_dsv4_config(), "/nonexistent", MultimodalConfig(image_max_tokens=64))
+    (a,) = big.process([_dsv4_image(1600, 1200)])
+    (b,) = capped.process([_dsv4_image(1600, 1200)])
+    assert b.n_llm_h * b.n_llm_w < a.n_llm_h * a.n_llm_w
+    assert len(build_image_block(b.n_llm_h, b.n_llm_w, 0)[0]) <= 64

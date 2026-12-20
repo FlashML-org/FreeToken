@@ -39,6 +39,7 @@ class EmulationMxfp8LinearKernel(LinearKernel):
 @register_method(QuantKind.MXFP8, LayerKind.LINEAR)
 class Mxfp8LinearMethod(LinearMethod):
     candidates = (TritonMxfp8LinearKernel, EmulationMxfp8LinearKernel)
+    split_dims = {"weight": (0, 1), "weight_scale_inv": (0, 1)}
 
     def create_weights(self, layer: Any) -> None:
         g = self.cfg

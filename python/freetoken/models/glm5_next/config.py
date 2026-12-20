@@ -24,7 +24,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -35,6 +35,9 @@ from freetoken.models.config import (
 )
 
 from .args import load_args
+
+if TYPE_CHECKING:
+    from freetoken.distributed import ParallelGroup
 
 
 @dataclass(frozen=True)
@@ -251,4 +254,51 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
 
 
-__all__ = ["VisionConfig", "parse_config", "parse_vision_config"]
+def validate_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    """Validate GLM-5.3's geometry and checkpoint compatibility under ``tp`` before GPU allocation."""
+    a, n = model_config.glm5_args, tp.size
+    if n == 1:
+        return
+    shared = model_config.moe_intermediate_size * max(1, model_config.n_shared_experts)
+    splits = {  # what splits -> its parts per rank must be whole
+        f"{a.num_heads} MLA heads": a.num_heads % n == 0,
+        f"{a.linear_num_heads} KDA heads": a.linear_num_heads % n == 0,
+        f"the {model_config.intermediate_size}-wide dense MLPs": model_config.intermediate_size % n == 0,
+        f"the {shared}-wide shared expert": shared % n == 0,
+        f"a {model_config.vocab_size}-token vocab": model_config.vocab_size % n == 0,
+    }
+    for what, ok in splits.items():
+        if not ok:
+            raise ValueError(f"GLM-5.3 cannot split {what} {n} ways; pass a --tp that does")
+    if model_path is not None:
+        from freetoken.distributed.plan import validate_split_expert_checkpoint
+
+        validate_split_expert_checkpoint(model_path)
+        import json
+        from freetoken.utils import download_hf_weight
+
+        index = os.path.join(download_hf_weight(model_path), "model.safetensors.index.json")
+        if os.path.exists(index):
+            with open(index) as f:
+                names = json.load(f)["weight_map"]
+            # the zai-org release stores the dense projections as fp8 with 128x128 block scales, whose blocks the head
+            # splits (KDA's beta: 64 rows) do not align with
+            fp8 = next((n for n in names if n.endswith(".weight_scale_inv") and ".mlp.experts." not in n), None)
+            if fp8 is not None:
+                raise ValueError(
+                    f"GLM-5.3 tensor parallelism splits bf16 dense weights; {model_path} stores {fp8}, serve it with --tp 1"
+                )
+
+
+def validate_gguf_parallel(tp: ParallelGroup, model_config: Any, model_path: str | None = None) -> None:
+    if tp.size > 1:
+        raise ValueError("GLM-5.3 GGUF files serve --tp 1 only: their ggml experts cannot be sliced across GPUs")
+
+
+__all__ = [
+    "VisionConfig",
+    "parse_config",
+    "parse_vision_config",
+    "validate_parallel",
+    "validate_gguf_parallel",
+]

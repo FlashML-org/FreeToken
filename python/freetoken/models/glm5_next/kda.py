@@ -11,7 +11,7 @@ State lives in ``ctx.linear_state_pool`` exactly like GDN: the conv state is the
 merged q|k|v stream (width 3*H*D == the pool's ``2*K*dk + V*dv``) and the
 recurrent state is one [D, D] matrix per head, stored in the KERNEL's [V, K]
 layout (coincides with the pool's [K, V] declaration because D_k == D_v; same
-convention as GDN, see qwen3_5_moe/gdn.py).
+convention as GDN, see layers/linear_attn/gdn.py).
 
 Kernels: ``fused_recurrent_kda`` decodes with in-kernel gate/beta/l2norm and
 per-slot state read/write (slot 0 is its NULL sentinel == the pool's padding
@@ -27,13 +27,59 @@ from typing import TYPE_CHECKING
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.distributed import ShardPart, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
-from freetoken.distributed import get_tp_info
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallelMerged, LinearReplicated, LinearRowParallel
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel
+from freetoken.layers.linear import _LinearTPImpl
+from freetoken.layers.quantization.linear.base import Segments
 from freetoken.utils import div_even, nvtx_annotate
+
+from .mlp import GlmRowParallel
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
+
+
+# KDA's fused projections, in the one order the loader concatenates them (weight.py) and the op splits/shards them:
+# (checkpoint name, rows, split by head). Rows are "proj" (heads x head_dim), "heads" (one per head) or "head_dim"
+# (a low-rank width that feeds every head, so it stays whole).
+KDA_IN_PROJ = (
+    ("q_proj", "proj", True), ("k_proj", "proj", True), ("v_proj", "proj", True), ("b_proj", "heads", True),
+    ("f_a_proj", "head_dim", False), ("g_a_proj", "head_dim", False),
+)
+KDA_CONV = (("q_conv1d", "proj", True), ("k_conv1d", "proj", True), ("v_conv1d", "proj", True))
+# the conv runs over in_proj's leading q|k|v rows as one stream
+assert [n.removesuffix("_proj") for n, _, _ in KDA_IN_PROJ[: len(KDA_CONV)]] == [
+    n.removesuffix("_conv1d") for n, _, _ in KDA_CONV
+]
+
+
+def kda_segments(table, num_heads: int, head_dim: int) -> Segments:
+    """``ShardPart``s of a fused KDA projection over ``num_heads`` heads."""
+    rows = {"proj": num_heads * head_dim, "heads": num_heads, "head_dim": head_dim}
+    return tuple(ShardPart(rows[kind], max_ways=None if split else 1) for _, kind, split in table)
+
+
+class _KdaInProjLinear(_LinearTPImpl):
+    """GLM-5.3 KDA fused q|k|v|b|f_a|g_a input projection: q|k|v|b split by head across TP; low-rank f_a|g_a stay whole."""
+
+    split_axis = 0
+
+    def __init__(
+        self,
+        input_size: int,
+        segments: Segments,
+        *,
+        quant_config=None,
+        prefix: str = "",
+    ):
+        group = get_parallel().tp
+        tp_output_sizes = [div_even(part.size, part.ways_for(group.size)) for part in segments]
+        super().__init__(
+            input_size, sum(part.size for part in segments), input_size, sum(tp_output_sizes), has_bias=False,
+            output_sizes=tp_output_sizes, quant_config=quant_config, prefix=prefix,
+            group=group, segments=segments,
+        )
 
 
 class _DepthwiseConv1d(BaseOP):
@@ -47,44 +93,55 @@ class _DepthwiseConv1d(BaseOP):
 class Glm5NextKDA(BaseOP):
     """KDA op; state is held in ``ctx.linear_state_pool`` keyed by the request's
     linear slot (``FLAMetadata.cache_indices``). Parameter names follow the
-    checkpoint modulo load-time fusions (see weight.py): ``in_proj`` is q|k|v|b
-    concatenated, ``in_proj_fg`` is f_a|g_a, ``conv1d`` is q|k|v conv concatenated.
-
-    Under TP a rank owns whole heads: q|k|v|b, the f_b/g_b up-projections, the conv
-    channels, A_log and dt_bias split per head, o_proj is row-parallel. The rank-128
-    f_a/g_a bottleneck and the per-head-dim o_norm stay replicated."""
+    checkpoint modulo two load-time fusions (see weight.py): ``in_proj`` is
+    q|k|v|b|f_a|g_a concatenated, ``conv1d`` is q|k|v conv concatenated."""
 
     def __init__(self, config: ModelConfig, layer_id: int, *, prefix: str = ""):
         args = config.glm5_args
+        tp = get_parallel().tp
         self.layer_id = layer_id
-        self.num_heads = div_even(args.linear_num_heads, get_tp_info().size)  # this rank's heads
+        # under --tp N each rank runs N-th of the heads, with their state, and the outputs sum
+        self.num_heads = args.linear_num_heads // tp.size
         self.head_dim = args.linear_head_dim
         self.proj_size = self.num_heads * self.head_dim  # H * D
-        full_p = args.linear_num_heads * self.head_dim
-        self.conv_dim = 3 * self.proj_size  # merged q|k|v stream
+        self.conv_dim = sum(part.size for part in kda_segments(KDA_CONV, self.num_heads, self.head_dim))  # merged q|k|v stream
         self.conv_kernel_size = args.linear_conv_kernel_dim
         self.lower_bound = args.linear_lower_bound
         self.scale = self.head_dim**-0.5
 
         p, h, d = self.proj_size, self.num_heads, self.head_dim
-        # q|k|v|b split by head; the f_a|g_a bottleneck is not per-head, so it is a replicated GEMM
-        self.in_proj = LinearColParallelMerged(
-            args.hidden_size, [full_p, full_p, full_p, args.linear_num_heads], has_bias=False,
-            quant_config=config.quant, prefix=f"{prefix}.in_proj",
-        )
-        self.in_proj_fg = LinearReplicated(
-            args.hidden_size, 2 * d, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.in_proj_fg",
+        full_in_proj = kda_segments(KDA_IN_PROJ, args.linear_num_heads, d)
+        # one fused input GEMM over q|k|v|b|f_a|g_a (KDA_IN_PROJ): this rank's heads of q|k|v|b, the whole f_a|g_a
+        self._in_proj_split = [part.size for part in kda_segments(KDA_IN_PROJ, h, d)]
+        # the forward reads q|k|v as the one conv stream, then b, f_a, g_a
+        self._stream_split = [self.conv_dim, *self._in_proj_split[len(KDA_CONV):]]
+        self.in_proj = _KdaInProjLinear(
+            args.hidden_size,
+            full_in_proj,
+            quant_config=config.quant,
+            prefix=f"{prefix}.in_proj",
         )
         # Low-rank gate up-projections (128 -> 8192): forget gate and output gate.
-        self.f_b_proj = LinearColParallelMerged(d, [full_p], has_bias=False, quant_config=config.quant, prefix=f"{prefix}.f_b_proj")
-        self.g_b_proj = LinearColParallelMerged(d, [full_p], has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj")
+        full_proj = args.linear_num_heads * d
+        self.f_b_proj = LinearColParallel(
+            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.f_b_proj",
+        )
+        self.g_b_proj = LinearColParallel(
+            d, full_proj, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.g_b_proj",
+        )
         self.conv1d = _DepthwiseConv1d(self.conv_dim, self.conv_kernel_size)
+        self.conv1d.register_shard("weight", ShardSpec(0, kda_segments(KDA_CONV, args.linear_num_heads, d)))
         # Gate params stay fp32 (exp/sigmoid precision; the kernels read fp32).
         # models/weight.py exempts *.A_log / *.dt_bias from the model-dtype downcast.
         self.A_log = torch.empty(h, dtype=torch.float32)
         self.dt_bias = torch.empty(p, dtype=torch.float32)
+        self.register_shard("A_log", ShardSpec(0))
+        self.register_shard("dt_bias", ShardSpec(0))
         self.o_norm = GatedRMSNorm(d, eps=args.norm_eps, activation="sigmoid")
-        self.o_proj = LinearRowParallel(full_p, args.hidden_size, has_bias=False, quant_config=config.quant, prefix=f"{prefix}.o_proj")
+        self.o_proj = GlmRowParallel(
+            full_proj, args.hidden_size, has_bias=False,
+            quant_config=config.quant, prefix=f"{prefix}.o_proj",
+        )
 
     def _conv_weight(self) -> torch.Tensor:
         return self.conv1d.weight.squeeze(1)  # [conv_dim, kernel]
@@ -92,7 +149,7 @@ class Glm5NextKDA(BaseOP):
     def _write_track_snapshot(self, pool, li, conv_in, h, fla) -> None:
         """Hybrid-radix: snapshot recurrent + conv state at the chunk-aligned track
         boundary into a donatable pool slot (same contract as GDN, see
-        qwen3_5_moe/gdn.py). h rows are the kernel's per-chunk [V, K] states --
+        layers/linear_attn/gdn.py). h rows are the kernel's per-chunk [V, K] states --
         a direct copy into the pool's [K, V] slots (D_k == D_v)."""
         rec = pool.recurrent_states[li]
         rec.index_copy_(0, fla.track_dst, h[0, fla.track_h_row].to(rec.dtype))
@@ -113,11 +170,11 @@ class Glm5NextKDA(BaseOP):
         if fla is None:
             from freetoken.attention.linear import build_fla_metadata
 
-            fla = build_fla_metadata(batch, hidden_states.device)
+            fla = build_fla_metadata(batch, hidden_states.device, pool)
             batch.fla_metadata = fla
 
-        conv_in, b = torch.split(self.in_proj.forward(hidden_states), [self.conv_dim, h], dim=-1)
-        f_a, g_a = torch.split(self.in_proj_fg.forward(hidden_states), [d, d], dim=-1)
+        proj = self.in_proj.forward(hidden_states)
+        conv_in, b, f_a, g_a = torch.split(proj, self._stream_split, dim=-1)
         g1 = self.f_b_proj.forward(f_a)  # raw forget-gate logits [T, H*D]
         g2 = self.g_b_proj.forward(g_a)  # output-gate logits [T, H*D]
         li = pool.local_index(self.layer_id)

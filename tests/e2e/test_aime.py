@@ -23,6 +23,11 @@ Env knobs:
   FREETOKEN_TEST_MOE_CACHE_AUTO 1 sizes the MoE cache from free VRAM instead of MOE_CACHE_SIZE
   FREETOKEN_TEST_KV_RESERVE     KV token floor reserved before auto-cache fills experts
   FREETOKEN_TEST_MEM_RATIO      offload memory ratio (default 0.9)
+  FREETOKEN_TEST_SPEC_ALGORITHM speculative decoding method (mtp, dflash, dspark); each sample prints its accept len (tokens committed per verify step, the bonus token included)
+  FREETOKEN_TEST_SPEC_DRAFT_PATH  draft checkpoint (--speculative-draft-model-path)
+  FREETOKEN_TEST_SPEC_NUM_STEPS draft tokens per step (0 = the method's default)
+  FREETOKEN_TEST_SPEC_MIN_ACCEPT  accept len every sample must reach (default 0, no floor)
+  FREETOKEN_TEST_MAX_EXTEND_TOKENS  prefill chunk size (default 8192; e.g. 64 chunks the prompt)
 
 fp8 / offload recipe: point FREETOKEN_TEST_MODEL at the fp8 checkpoint dir and set
 FREETOKEN_TEST_MOE_CACHE_SIZE (e.g. 8192).
@@ -34,14 +39,15 @@ import json
 import os
 import re
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 import torch
-from transformers import AutoTokenizer
 
 from freetoken.core import SamplingParams
 from freetoken.llm import LLM
+from freetoken.utils import load_tokenizer
 
 pytestmark = pytest.mark.needs_weights
 
@@ -154,14 +160,15 @@ def recommended_sampling(model_dir: Path) -> tuple[SamplingParams, int]:
     return sp, n_samples
 
 
-def format_chat(tokenizer, messages: list[dict]) -> str:
-    """The thinking-mode prompt: the checkpoint's chat template, or DeepSeek-V4's encoder module."""
-    from freetoken.tokenizer.tokenize import _apply_dsv4_chat_encoder, _load_dsv4_encoder_if_needed
+def format_chat(tokenizer, model_path: Path, messages: list[dict]) -> str:
+    """The thinking-mode prompt as ft serve renders it: the checkpoint's chat encoder (Qwen4, DeepSeek-V4 / V4.1) or its chat template."""
+    from freetoken.tokenizer.renderers import JinjaRenderer, resolve_tokenizer_mode, select_renderer
 
-    encoder = _load_dsv4_encoder_if_needed(tokenizer)
-    if encoder is not None:
-        return _apply_dsv4_chat_encoder(encoder, messages, None, {"enable_thinking": True})
-    return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+    renderer = select_renderer(tokenizer, resolve_tokenizer_mode(str(model_path)))
+    if isinstance(renderer, JinjaRenderer):
+        return tokenizer.apply_chat_template(messages, tokenize=False, add_generation_prompt=True, enable_thinking=True)
+    messages, kwargs = renderer.prepare_request(messages, {"enable_thinking": True})
+    return renderer.render_text(messages, None, kwargs)
 
 
 def build_llm(model_path: Path) -> LLM:
@@ -175,8 +182,10 @@ def build_llm(model_path: Path) -> LLM:
         # (DSV4 -> dsv4_sparse, SWA models -> triton).
         attention_backend="auto",
         max_running_req=1,
-        max_extend_tokens=8192,
+        max_extend_tokens=int(os.environ.get("FREETOKEN_TEST_MAX_EXTEND_TOKENS", "8192")),
     )
+    if kv_cache_dtype := os.environ.get("FREETOKEN_TEST_KV_CACHE_DTYPE"):
+        kwargs["kv_cache_dtype"] = kv_cache_dtype
     if quant_backend := os.environ.get("FREETOKEN_TEST_QUANT_BACKEND"):
         kwargs["quant_backend"] = quant_backend  # --quant-backend syntax, e.g. moe.nvfp4=b12x
     cache_size = int(os.environ.get("FREETOKEN_TEST_MOE_CACHE_SIZE", "0"))
@@ -194,34 +203,29 @@ def build_llm(model_path: Path) -> LLM:
             max_seq_len_override=max_tokens() + 2048,
             cuda_graph_max_bs=1,
         )
+    if algorithm := os.environ.get("FREETOKEN_TEST_SPEC_ALGORITHM"):
+        kwargs.update(
+            speculative_algorithm=algorithm,
+            speculative_draft_model_path=os.environ.get("FREETOKEN_TEST_SPEC_DRAFT_PATH") or None,
+            speculative_num_steps=int(os.environ.get("FREETOKEN_TEST_SPEC_NUM_STEPS", "0")),
+        )
     return LLM(**kwargs)
 
 
-def visible_gpu_index() -> int:
-    visible = os.environ.get("CUDA_VISIBLE_DEVICES")
-    if not visible:
-        return 0
-    first = visible.split(",", 1)[0].strip()
-    return int(first)
+def accept_len(llm: LLM) -> float | None:
+    """Tokens committed per verify step since the last call, the bonus token included, as the decode log's accept len; None without speculative decoding."""
+    steps, tokens = llm.status_reporter.take_spec_counts()
+    return tokens / steps if steps else None
 
 
 def free_gpu_memory_gib() -> float:
+    # A child respects UUID visibility and CUDA_DEVICE_ORDER without initializing
+    # the engine's parent process, on both CUDA and ROCm.
     result = subprocess.run(
-        [
-            "nvidia-smi",
-            "--query-gpu=index,memory.free",
-            "--format=csv,noheader,nounits",
-        ],
-        check=True,
-        text=True,
-        capture_output=True,
+        [sys.executable, "-c", "import torch; print(torch.cuda.mem_get_info(0)[0])"],
+        check=True, text=True, capture_output=True,
     )
-    target = visible_gpu_index()
-    for line in result.stdout.splitlines():
-        index, free_mib = [part.strip() for part in line.split(",", 1)]
-        if int(index) == target:
-            return int(free_mib) / 1024
-    raise RuntimeError(f"GPU {target} is not visible in nvidia-smi")
+    return int(result.stdout.strip()) / (1 << 30)
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="AIME e2e needs CUDA")
@@ -255,16 +259,19 @@ def test_aime():
     except ValueError as e:
         pytest.fail(f"FREETOKEN_AIME_REQ={req_value!r}: {e}")
 
-    tokenizer = AutoTokenizer.from_pretrained(str(model_path), trust_remote_code=True)
+    # the server's loader: it reads GGUF tokenizers and Qwen4's tokenizer-compat/
+    tokenizer = load_tokenizer(str(model_path))
     # Build the engine once and reuse it across every selected problem.
     llm = build_llm(model_path)
     sampling, n_samples = recommended_sampling(model_path)
+    min_accept = float(os.environ.get("FREETOKEN_TEST_SPEC_MIN_ACCEPT", "0"))
 
     failures: list[tuple[int, list[str | None], str]] = []
+    low_accept: list[str] = []
     for idx in selected:
         row = rows[idx]
         prompt, expected = row["prompt"], str(row["answer"])
-        formatted_prompt = format_chat(tokenizer, [{"role": "user", "content": prompt}])
+        formatted_prompt = format_chat(tokenizer, model_path, [{"role": "user", "content": prompt}])
         # Decode at the model's recommended params and check pass@N: the expected answer must
         # appear in at least one of N samples (single greedy/sampled runs are brittle -- see
         # recommended_sampling docstring).
@@ -272,6 +279,11 @@ def test_aime():
         for _ in range(n_samples):
             outputs = llm.generate([formatted_prompt], sampling)
             answers.append(extract_answer(str(outputs[0]["text"])))
+            accept = accept_len(llm)
+            if accept is not None:
+                print(f"req {idx + 1}: {len(outputs[0]['token_ids'])} tokens, accept len {accept:.2f}, answer {answers[-1]}")
+            if min_accept and (accept or 0.0) < min_accept:
+                low_accept.append(f"req {idx + 1}: accept len {accept or 0.0:.2f}")
         if expected not in answers:
             failures.append((idx + 1, answers, expected))
 
@@ -279,3 +291,4 @@ def test_aime():
         f"  req {req_id}: answers={answers} expected={expected}"
         for req_id, answers, expected in failures
     )
+    assert not low_accept, f"accept len below FREETOKEN_TEST_SPEC_MIN_ACCEPT={min_accept}:\n" + "\n".join(f"  {line}" for line in low_accept)
