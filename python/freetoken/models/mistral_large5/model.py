@@ -294,7 +294,8 @@ class _IndexerLayerNorm(BaseOP):
         self.bias = torch.zeros(dim, dtype=torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return F.layer_norm(x, (self.dim,), self.weight.float(), self.bias.float(), self.eps).to(x.dtype)
+        # F.layer_norm insists weight matches the input dtype, so upcast x too
+        return F.layer_norm(x.float(), (self.dim,), self.weight.float(), self.bias.float(), self.eps).to(x.dtype)
 
 
 class Indexer(BaseOP):
@@ -336,8 +337,7 @@ def _select_prefill(scores: torch.Tensor, *, start_pos: int, seqlen: int, topk: 
     device = scores.device
     n = scores.shape[-1]
     live = (start_pos + torch.arange(1, seqlen + 1, device=device)).unsqueeze(1)
-    blk = torch.arange(n, device=device).repeat(seqlen, 1)
-    scores = scores + torch.where(blk >= live, float("-inf"), 0)
+    scores = scores.masked_fill(torch.arange(n, device=device) >= live, float("-inf"))
     picks = scores.topk(min(topk, n), dim=-1)[1]
     return torch.where(picks >= live, -1, picks)
 
@@ -401,8 +401,8 @@ class SparseMQA(BaseOP):
         off = 0
         for req in batch.reqs:
             el, dl = int(req.extend_len), int(req.device_len)
-            rows = page_table[req.table_idx, :dl].long()
-            k_hist = slab[rows]
+            rows = page_table[req.table_idx, :dl].int()
+            k_hist = slab[rows.long()]
             for c0 in range(0, el, 1024):
                 m = min(1024, el - c0)
                 logits = indexer_logits(
@@ -411,8 +411,9 @@ class SparseMQA(BaseOP):
                     w_idx[off + c0:off + c0 + m].unsqueeze(0),
                 )[0]
                 picks = _select_prefill(logits, start_pos=dl - el + c0, seqlen=m, topk=self.topk)
-                gathered = rows.unsqueeze(0).expand(m, -1).gather(1, picks.clamp(min=0))
-                sel[off + c0:off + c0 + m] = gathered.int().masked_fill(picks < 0, -1)
+                gathered = rows.unsqueeze(0).expand(m, -1).gather(1, picks.clamp(min=0).long())
+                # early requests select fewer than topk rows; the rest stays -1
+                sel[off + c0:off + c0 + m, :picks.shape[1]] = gathered.int().masked_fill(picks < 0, -1)
             off += el
         return sel
 

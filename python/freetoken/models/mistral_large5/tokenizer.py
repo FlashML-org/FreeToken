@@ -9,6 +9,7 @@ effort) needs mistral_common >= 1.13.
 from __future__ import annotations
 
 import json
+from collections import OrderedDict
 from typing import Any
 
 from freetoken.utils.hf import optional_hf_file
@@ -21,35 +22,49 @@ _IMAGE_SENTINEL = "\ue000\ue001"
 
 class _TekkenChatTokenizer:
     """MistralCommonBackend whose chat template accepts the server's bare
-    ``{"type": "image"}`` parts: they render as one [IMG] placeholder token."""
+    ``{"type": "image"}`` parts.
+
+    The server renders with ``tokenize=False`` and then re-encodes the text, but
+    tekken ``encode`` is plain BPE with no special-token handling: every control
+    token (``[INST]``, ``[IMG]``) would shatter back into text fragments. So the
+    render path computes ids once through the tokenized-template path (where
+    specials stay atomic), splices image placeholders in, and pairs them with
+    the rendered text; the matching ``encode`` returns the stored ids.
+    """
 
     def __init__(self, tokenizer: Any, image_token_id: int) -> None:
         object.__setattr__(self, "_tk", tokenizer)
         self._image_token_id = image_token_id
+        self._pair: OrderedDict[str, list[int]] = OrderedDict()
         try:
-            enc = tokenizer("x", add_special_tokens=False)
+            enc = tokenizer(_IMAGE_SENTINEL, add_special_tokens=False)
         except TypeError:
             enc = None
         if enc is not None and "input_ids" in enc:
-            # probe: text encodes verbatim; MistralCommonBackend.encode prepends BOS
-            sent = tokenizer(_IMAGE_SENTINEL, add_special_tokens=False)["input_ids"]
+            self._sentinel_ids = list(enc["input_ids"])
         else:
-            sent = list(tokenizer.encode(_IMAGE_SENTINEL))
-            bos = getattr(tokenizer, "bos_token_id", None)
-            if bos is not None and sent and sent[0] == bos:
-                sent = sent[1:]
-        self._sentinel_ids = list(sent)
+            self._sentinel_ids = list(tokenizer.encode(_IMAGE_SENTINEL))
+        self._image_surface = self._find_image_surface(tokenizer, image_token_id)
+
+    @classmethod
+    def _find_image_surface(cls, tokenizer: Any, image_token_id: int) -> str:
+        # a readable placeholder in the rendered text; the real ids come from
+        # the paired encode, not from round-tripping this string
+        for cand in (lambda: tokenizer.convert_ids_to_tokens(image_token_id), lambda: tokenizer.decode([image_token_id])):
+            try:
+                surface = cand()
+            except Exception:  # backend may lack either API; next candidate covers it
+                continue
+            if surface:
+                return surface
+        raise ValueError(
+            f"image token id {image_token_id} has no surface form"
+        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tk, name)
 
-    def apply_chat_template(
-        self,
-        messages: list[dict],
-        tokenize: bool = True,
-        add_generation_prompt: bool = True,
-        **kwargs: Any,
-    ) -> Any:
+    def _render_image_parts(self, messages: list[dict]) -> list[dict]:
         rendered = []
         for message in messages:
             content = message.get("content")
@@ -64,6 +79,9 @@ class _TekkenChatTokenizer:
                 ]
                 message = {**message, "content": content}
             rendered.append(message)
+        return rendered
+
+    def _ids(self, rendered: list[dict], add_generation_prompt: bool, **kwargs: Any) -> list[int]:
         ids = self._tk.apply_chat_template(
             rendered,
             tokenize=True,
@@ -72,15 +90,55 @@ class _TekkenChatTokenizer:
         )
         if not isinstance(ids, list):
             ids = list(ids["input_ids"])  # BatchEncoding is not a dict subclass
-        sent, out, i = self._sentinel_ids, [], 0
+        # BPE may merge the sentinel's edge chars with adjacent text, so match
+        # the context-stable core and leave merged edge tokens as harmless
+        # whitespace-like remnants next to the image placeholder
+        sent = self._sentinel_ids
+        core = sent[1:-1] if len(sent) >= 4 else sent
+        if not core:
+            return ids
+        out, i = [], 0
         while i < len(ids):
-            if ids[i : i + len(sent)] == sent:
+            if ids[i : i + len(core)] == core:
                 out.append(self._image_token_id)
-                i += len(sent)
+                i += len(core)
             else:
                 out.append(ids[i])
                 i += 1
-        return out if tokenize else self._tk.decode(out)
+        return out
+
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        tokenize: bool = True,
+        add_generation_prompt: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        rendered = self._render_image_parts(messages)
+        ids = self._ids(rendered, add_generation_prompt, **kwargs)
+        if tokenize:
+            return ids
+        text = self._tk.apply_chat_template(
+            rendered,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        text = text.replace(_IMAGE_SENTINEL, self._image_surface)
+        if len(self._pair) >= 16:
+            self._pair.popitem(last=False)
+        self._pair[text] = ids
+        return text
+
+    def encode(self, text: str, **kwargs: Any) -> Any:
+        ids = self._pair.get(text)
+        if ids is None:
+            return self._tk.encode(text, **kwargs)
+        if kwargs.get("return_tensors") == "pt":
+            import torch
+
+            return torch.tensor([ids], dtype=torch.int64)
+        return list(ids)
 
 
 def load_tekken_tokenizer(model_path: str) -> Any:

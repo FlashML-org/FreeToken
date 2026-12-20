@@ -31,6 +31,21 @@ _FP32_LEAVES = {
     "write_logit",
     "retention_logit",
 }
+# engine RMSNorm weights are declared F32 while this export stores them bf16;
+# o_norm / indexer q_input_norm / k_norm are bf16 params that upcast at use
+_F32_NORM_LEAVES = {
+    "attention_norm",
+    "routed_expert_norm",
+    "ffn_norm",
+    "shortcut_moe_pre_norm",
+    "norm",
+    "mtp_norm",
+    "mtp_norm_e",
+    "mtp_norm_h",
+    # the engine keeps embedding and head weights in F32
+    "embed_tokens",
+    "lm_head",
+}
 _SKIP_PREFIXES = (
     "mtp_",
     "vision_encoder.",
@@ -59,7 +74,8 @@ def _dequant_fp8(weight: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
 
 
 def _is_fp32_leaf(name: str) -> bool:
-    return name.rsplit(".", 1)[-1] in _FP32_LEAVES
+    leaf = name.removesuffix(".weight").rsplit(".", 1)[-1]
+    return leaf in _F32_NORM_LEAVES or name.rsplit(".", 1)[-1] in _FP32_LEAVES
 
 
 def iter_weights(
@@ -118,6 +134,18 @@ def iter_weights(
 
 
 _VISION_ATTN_RE = re.compile(r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.(wq|wk|wv)\.weight$")
+# vision linears and norms get no quant_config, so the engine declares them F32
+_VISION_F32_LEAVES = {
+    "attention_norm",
+    "ffn_norm",
+    "out_proj",
+    "qkv_proj",
+    "gate_proj",
+    "up_proj",
+    "down_proj",
+    "w_in",
+    "w_out",
+}
 _VISION_RENAMES = {
     "patch_conv.weight": "vision.patch_conv_weight",
     "ln_pre.weight": "vision.ln_pre_weight",
@@ -156,7 +184,15 @@ def _iter_vision(names: dict[str, str], device: torch.device) -> Iterator[tuple[
         if _VISION_ATTN_RE.match(name):
             fused.add(name)
             continue
-        yield _vision_name(name), load(name)
+        out = _vision_name(name)
+        leaf = out.removesuffix(".weight").rsplit(".", 1)[-1]
+        tensor = load(name)
+        if leaf == "patch_conv_weight" and tensor.ndim == 4:
+            # engine runs the stem patch embedding as a flat matmul over c*ph*pw
+            tensor = tensor.flatten(1)
+        if leaf in _VISION_F32_LEAVES:
+            tensor = tensor.to(torch.float32)
+        yield out, tensor
     by_block: dict[int, dict[str, str]] = {}
     for name in fused:
         idx, role = _VISION_ATTN_RE.match(name).groups()  # type: ignore[union-attr]
@@ -164,7 +200,7 @@ def _iter_vision(names: dict[str, str], device: torch.device) -> Iterator[tuple[
     for idx in sorted(by_block):
         roles = by_block[idx]
         qkv = torch.cat([load(roles[r]) for r in ("wq", "wk", "wv")], dim=0)
-        yield f"vision.transformer.{idx}.attention.qkv_proj.weight", qkv
+        yield f"vision.transformer.{idx}.attention.qkv_proj.weight", qkv.to(torch.float32)
 
 
 _EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.w([12])\.(weight|weight_scale)$")
