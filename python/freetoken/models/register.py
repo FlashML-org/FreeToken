@@ -53,7 +53,7 @@ _QWEN_VL_PROCESSOR = "freetoken.mm.processors.qwen_vl:QwenVLMMProcessor"
 _QWEN_VL_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
 _ML5_PROCESSOR = "freetoken.mm.processors.mistral_large5:MistralLarge5MMProcessor"
 # the mistral3-lineage ViT under vision_encoder; projector weights sit at the ckpt top level
-_ML5_ENCODERS = (EncoderSpec("vision", "vision_config", ("image",)),)
+_ML5_ENCODERS = (EncoderSpec("vision", "vision_encoder", ("image",)),)
 _DFLASH2 = ("dflash", "freetoken.models.dflash:DFlash2DraftModel")
 _QWEN3_5_DRAFTS = (("mtp", "freetoken.models.qwen3_5_moe.mtp:Qwen3_5MTPDraft"), _DFLASH2)
 _QWEN4_EXP_DRAFTS = (("mtp", "freetoken.models.qwen4_exp.mtp:Qwen4ExpMTPDraft"), _DFLASH2)

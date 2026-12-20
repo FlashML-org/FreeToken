@@ -156,6 +156,14 @@ def load_generation_sampling(model_path: str) -> dict[str, Any]:
             out["top_p"] = float(v)
         return out
 
+    # Mistral5 checkpoints ship no generation_config.json (native params.json
+    # only), so the official README defaults are family-level here: the model
+    # needs sampled decoding, and greedy decoding loops on its reasoning.
+    try:
+        if cached_load_hf_config(model_path).to_dict().get("model_type") == "mistral_large5":
+            return {"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}
+    except Exception:
+        pass
     try:
         gc = GenerationConfig.from_pretrained(model_path)
     except Exception:

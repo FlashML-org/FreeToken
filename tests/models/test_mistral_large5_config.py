@@ -2,6 +2,8 @@
 shaped like NemoChonk-Nano-95B-A7B-Preview (the released 72-char hybrid pattern
 and the real per-section scalars)."""
 
+import copy
+
 import pytest
 from freetoken.models.config import (
     FullAttentionGroupConfig,
@@ -130,6 +132,26 @@ def test_parse_config_groups_and_moe():
     assert not cfg.has_router_bias and cfg.ml5_args.index_match_nope
     assert cfg.ml5_args.index_sharing == ("full",) * 8
     assert cfg.ml5_args.num_residual_streams == 3
+
+
+def test_vision_section_gates_via_real_shim_field():
+    # the encoder gate (EngineConfig.active_encoders / get_mm_processor) reads
+    # getattr(hf_config, EncoderSpec.config_key); the params.json shim only
+    # carries vision_encoder, so the spec must name that field
+    from freetoken.models.register import get_model_spec
+
+    spec = get_model_spec("MistralLarge5ForConditionalGeneration")
+    assert spec.encoders[0].config_key == "vision_encoder"
+    vision = {"hidden_size": 2048, "num_layers": 30}
+    shim = build_params_shim({**_params(), "vision_encoder": vision}, _name_or_path="x")
+    assert shim.vision_encoder == vision
+    assert parse_config(shim).ml5_args.vision_config == vision
+    # EngineConfig.model_config nulls unbuilt encoder sections on a copy before
+    # parse_config; load_args must honour the nulled top-level section, not the
+    # params payload that still carries it (else --text-model-only builds the tower)
+    text_only = copy.copy(shim)
+    text_only.vision_encoder = None
+    assert parse_config(text_only).ml5_args.vision_config is None
 
 
 def test_bad_pattern_rejected():

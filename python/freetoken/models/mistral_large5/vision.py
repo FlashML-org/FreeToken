@@ -1,7 +1,7 @@
 """Pixtral-style vision tower for Mistral native releases (mistral3 lineage).
 
 The checkpoint's ``vision_encoder`` is a 30-block non-causal ViT (2048 wide,
-axial 2-D RoPE, SwiGLU with plain gelu) plus the mistral3 projector chain,
+axial 2-D RoPE, SwiGLU with SiLU gate) plus the mistral3 projector chain,
 which lives at the checkpoint TOP level (not under ``vision_encoder.``):
 ``pre_mm_projector_norm`` -> ``patch_merger`` (2x2 merge) ->
 ``vision_language_adapter.w_in`` -> gelu(tanh) -> ``w_out``.
@@ -39,33 +39,36 @@ class VisionAttention(BaseOP):
         self.head_dim = hidden // num_heads
 
     def _rope(self, n_pos: torch.Tensor, theta: float) -> tuple[torch.Tensor, torch.Tensor]:
-        # axial 2d rope, HF PixtralVisionRotaryEmbedding: inv over head_dim with
-        # arange(0,d,2); inv_2d = cat(inv[0::2], inv[1::2]); freqs recomposed
-        # H-W-H-W then doubled over the head dim.
+        # Native Mistral 2-D rope: even bases on the row, odd bases on the
+        # column, applied to adjacent feature pairs.
         d = self.head_dim
         inv = 1.0 / (theta ** (torch.arange(0, d, 2, device=n_pos.device, dtype=torch.float32) / d))
-        inv_2d = torch.cat([inv[0::2], inv[1::2]])
-        freqs = n_pos.to(torch.float32).unsqueeze(-1) @ inv_2d[None, None, :]  # [N, 2, d/2]
-        c0, c1 = freqs.chunk(2, dim=-1)
-        freq_hw = torch.cat([c0[:, 0], c1[:, 1]], dim=-1)  # HF picks pos row h then w
-        angles = torch.cat([freq_hw, freq_hw], dim=-1)
+        angles = torch.cat(
+            [
+                n_pos[:, :1].to(torch.float32) * inv[0::2],
+                n_pos[:, 1:2].to(torch.float32) * inv[1::2],
+            ],
+            dim=-1,
+        )
         return angles.cos()[:, None], angles.sin()[:, None]
 
     @staticmethod
-    def _rot_half(x: torch.Tensor) -> torch.Tensor:
-        h = x.shape[-1] // 2
-        return torch.cat([-x[..., h:], x[..., :h]], dim=-1)
+    def _rotate(x: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        pairs = x.float().reshape(*x.shape[:-1], -1, 2)
+        re, im = pairs[..., 0], pairs[..., 1]
+        out = torch.stack((re * cos - im * sin, re * sin + im * cos), dim=-1)
+        return out.flatten(-2).type_as(x)
 
     def forward(self, x: torch.Tensor, n_pos: torch.Tensor, theta: float) -> torch.Tensor:
         n, h = x.shape[0], self.num_heads
         qkv = self.qkv_proj.forward(x)
         q, k, v = qkv.view(n, 3, h, self.head_dim).permute(1, 0, 2, 3)
         cos, sin = self._rope(n_pos, theta)
-        q = (q.float() * cos) + (self._rot_half(q.float()) * sin)
-        k = (k.float() * cos) + (self._rot_half(k.float()) * sin)
+        q = self._rotate(q, cos, sin)
+        k = self._rotate(k, cos, sin)
         o = F.scaled_dot_product_attention(
-            q.transpose(0, 1).unsqueeze(0).to(x.dtype),
-            k.transpose(0, 1).unsqueeze(0).to(x.dtype),
+            q.transpose(0, 1).unsqueeze(0),
+            k.transpose(0, 1).unsqueeze(0),
             v.transpose(0, 1).unsqueeze(0),
         )
         o = o.squeeze(0).transpose(0, 1).reshape(n, h * self.head_dim)
@@ -79,13 +82,15 @@ class VisionMLP(BaseOP):
         self.down_proj = LinearReplicated(ff, hidden, has_bias=False)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.down_proj.forward(F.gelu(self.gate_proj.forward(x)) * self.up_proj.forward(x))
+        return self.down_proj.forward(
+            F.silu(self.gate_proj.forward(x)) * self.up_proj.forward(x)
+        )
 
 
 class VisionBlock(BaseOP):
-    def __init__(self, hidden: int, ff: int, num_heads: int) -> None:
-        self.attention_norm = RMSNorm(hidden, eps=1e-5)
-        self.ffn_norm = RMSNorm(hidden, eps=1e-5)
+    def __init__(self, hidden: int, ff: int, num_heads: int, norm_eps: float) -> None:
+        self.attention_norm = RMSNorm(hidden, eps=norm_eps)
+        self.ffn_norm = RMSNorm(hidden, eps=norm_eps)
         self.attention = VisionAttention(hidden, num_heads)
         self.feed_forward = VisionMLP(hidden, ff)
 
@@ -105,14 +110,14 @@ class VisionEncoder(BaseOP):
         self.num_heads = ve["num_attention_heads"]
         self.rope_theta = ve.get("rope_theta", 10000.0)
         self.merge = ve.get("spatial_merge_size", 2)
-        norm_eps = getattr(config, "rms_norm_eps", 1e-5)
+        norm_eps = float(config.norm_eps)
         self.patch_conv_weight = torch.empty(
             self.hidden, 3 * self.patch_size * self.patch_size, dtype=torch.bfloat16
         )
         self.ln_pre_weight = torch.empty(self.hidden, dtype=torch.bfloat16)
         self.transformer = OPList(
             [
-                VisionBlock(self.hidden, ve["intermediate_size"], self.num_heads)
+                VisionBlock(self.hidden, ve["intermediate_size"], self.num_heads, norm_eps)
                 for _ in range(ve["num_hidden_layers"])
             ]
         )
@@ -121,13 +126,17 @@ class VisionEncoder(BaseOP):
             self.hidden, self.hidden * self.merge * self.merge, dtype=torch.bfloat16
         )
         self.projector_gelu_tanh = bool(
-            getattr(config, "projector_gelu_tanh_approximate", True)
+            ve.get(
+                "projector_gelu_tanh_approximate",
+                getattr(config, "projector_gelu_tanh_approximate", False),
+            )
         )
         text_hidden = config.hidden_size
+        adapter_bias = bool(ve.get("adapter_bias", False))
         self.w_in = LinearReplicated(
-            self.hidden, text_hidden, has_bias=bool(ve.get("adapter_bias", False))
+            self.hidden, text_hidden, has_bias=adapter_bias
         )
-        self.w_out = LinearReplicated(text_hidden, text_hidden, has_bias=False)
+        self.w_out = LinearReplicated(text_hidden, text_hidden, has_bias=adapter_bias)
         self.text_norm_eps = float(norm_eps)
         self._streamer: BlockWeightStreamer | None = None
         self._grid_cache: dict[tuple[int, int], torch.Tensor] = {}
@@ -156,13 +165,13 @@ class VisionEncoder(BaseOP):
         """One MMItem (raw bf16 patch pixels [N, 3*p*p] + grid) -> [rows, text_hidden]."""
         h, w = item.model_specific_data["grid"]
         x = item.feature.to(self.patch_conv_weight.device)
-        y = (x.float() @ self.patch_conv_weight.float().t()).to(x.dtype)
-        y = _rmsnorm(y, self.ln_pre_weight, 1e-5)
+        y = F.linear(x.to(self.patch_conv_weight.dtype), self.patch_conv_weight)
+        y = _rmsnorm(y, self.ln_pre_weight, self.text_norm_eps)
         n_pos = self._positions(h, w, y.device)
         for _, block in self._layers():
             y = block.forward(y, n_pos, self.rope_theta)
         y = _rmsnorm(y, self.pre_mm_projector_norm_weight, self.text_norm_eps)
-        y = self._merge(y.float(), h, w).to(x.dtype)
+        y = self._merge(y, h, w)
         y = self.w_in.forward(y)
         if self.projector_gelu_tanh:
             y = F.gelu(y, approximate="tanh")
@@ -182,14 +191,13 @@ class VisionEncoder(BaseOP):
         # HF/vLLM PatchMerger: unfold over (d, h, w) so each merged row's
         # feature order is (channel, patch_h, patch_w), not (patch_h, patch_w, channel).
         y = y.view(h // m, m, w // m, m, d).permute(0, 2, 4, 1, 3).reshape(-1, d * m * m)
-        return F.linear(y, self.merging_layer_weight.float()).to(y.dtype)
+        return F.linear(y, self.merging_layer_weight)
 
 
 def _rmsnorm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    dtype = x.dtype
     x = x.float()
-    return (weight.float() * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps))).to(
-        x.dtype
-    )
+    return (weight.float() * (x * torch.rsqrt(x.pow(2).mean(-1, keepdim=True) + eps))).to(dtype)
 
 
 

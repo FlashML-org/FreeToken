@@ -299,7 +299,7 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
         router_bias_space=moe.get("router_bias_space", "score"),
         scoring_func=str(hf_config.scoring_func),
         unemb_logits_in_fp32=bool(params.get("unemb_logits_in_fp32", False)),
-        vision_config=params.get("vision_encoder"),
+        vision_config=getattr(hf_config, "vision_encoder", None),
         mtp_config=params.get("mtp"),
     )
 

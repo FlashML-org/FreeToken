@@ -13,14 +13,16 @@ class _FakeTekken:
         return {"input_ids": [1, 2, 3]}
 
     def encode(self, text, **kwargs):
-        return [1, 2, 3]
+        # Distinct from the template ids: a cache miss shatters [IMG] into BPE
+        # fragments, which the mm processor then rejects as no image block.
+        return [999]
 
     def convert_ids_to_tokens(self, token_id):
         return "<image>"
 
     def apply_chat_template(self, messages, tokenize=True, add_generation_prompt=True, **kwargs):
         self.calls.append(dict(kwargs))
-        return [42] if tokenize else "rendered"
+        return [42, 13, 1] if tokenize else "rendered"
 
 
 def _tokenizer():
@@ -33,6 +35,17 @@ def test_thinking_off_translates_to_low_effort():
     assert tk._tk.calls[-1]["reasoning_effort"] == "low"
     tk.apply_chat_template([{"role": "user", "content": "hi"}], tokenize=True, thinking_mode="disabled")
     assert tk._tk.calls[-1]["reasoning_effort"] == "low"
+
+
+def test_text_render_then_encode_returns_template_ids():
+    # JinjaRenderer.render_ids renders with tokenize=False, then re-encodes the
+    # text; encode must return the paired template ids, not the BPE shatter.
+    tk = _tokenizer()
+    text = tk.apply_chat_template(
+        [{"role": "user", "content": [{"type": "text", "text": "hi"}, {"type": "image"}]}],
+        tokenize=False,
+    )
+    assert tk.encode(text, add_special_tokens=False) == [42, 13, 1]
 
 
 def test_explicit_effort_and_default_are_untouched():

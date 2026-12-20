@@ -4,8 +4,9 @@ The checkpoint stores block-fp8 (e4m3 with ue8m0 scales per 32 columns) beside
 every quantized dense tensor; here they fold to bf16 so the model sees plain
 linear weights. mxfp4 routed experts never enter the state dict: the engine
 banks loader streams them through ``iter_expert_pieces``. Megatron sublayer
-indices fold onto decoder blocks via ``sublayer_blocks``; the MTP and vision
-tower keys are filtered out with the modules that consume them (P2).
+indices fold onto decoder blocks via ``sublayer_blocks``. Vision keys are read
+by ``iter_vision_weights`` (the engine asks for them via ``include_vision``);
+MTP keys belong to the draft's own readers.
 """
 
 from __future__ import annotations
@@ -86,6 +87,11 @@ def iter_weights(
     include_non_moe: bool = True,
     include_vision: bool = True,
 ) -> Iterator[tuple[str, torch.Tensor]]:
+    # routed experts are never in this stream (they go through iter_expert_pieces
+    # into the engine banks), so include_moe_experts has no effect here; an
+    # experts-only read therefore yields nothing.
+    if not include_non_moe:
+        return
     args = load_args(cached_load_hf_config(model_path))
     sublayer_blocks = args.sublayer_blocks
     with_vision = include_vision and getattr(args, "vision_config", None)
@@ -333,4 +339,10 @@ def iter_mtp_expert_pieces(model_path: str):
     return per_expert_pieces(tensors(), locate, tensors_per_expert=4)
 
 
-__all__ = ["iter_expert_pieces", "iter_mtp_expert_pieces", "iter_mtp_weights", "iter_weights"]
+__all__ = [
+    "iter_expert_pieces",
+    "iter_mtp_expert_pieces",
+    "iter_mtp_weights",
+    "iter_vision_weights",
+    "iter_weights",
+]

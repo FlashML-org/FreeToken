@@ -15,9 +15,11 @@ from typing import Any
 from freetoken.utils.hf import optional_hf_file
 
 TEKKEN_NAME = "tekken.json"
-# private-use codepoints: absent from any BPE vocab, so the sentinel's subword
-# run is stable when spliced into the rendered prompt
-_IMAGE_SENTINEL = "\ue000\ue001"
+# valid 1x1 RGB PNG: lets the native template place a closed [IMG][IMG_END]
+# block without carrying the real image through tokenization
+_PLACEHOLDER_IMAGE_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYGAAAAAEAAHI6uv5AAAAAElFTkSuQmCC"
+)
 
 
 class _TekkenChatTokenizer:
@@ -27,8 +29,8 @@ class _TekkenChatTokenizer:
     The server renders with ``tokenize=False`` and then re-encodes the text, but
     tekken ``encode`` is plain BPE with no special-token handling: every control
     token (``[INST]``, ``[IMG]``) would shatter back into text fragments. So the
-    render path computes ids once through the tokenized-template path (where
-    specials stay atomic), splices image placeholders in, and pairs them with
+    render path inserts a tiny valid placeholder image, computes ids once through
+    the tokenized-template path (where specials stay atomic), and pairs them with
     the rendered text; the matching ``encode`` returns the stored ids.
     """
 
@@ -36,30 +38,6 @@ class _TekkenChatTokenizer:
         object.__setattr__(self, "_tk", tokenizer)
         self._image_token_id = image_token_id
         self._pair: OrderedDict[str, list[int]] = OrderedDict()
-        try:
-            enc = tokenizer(_IMAGE_SENTINEL, add_special_tokens=False)
-        except TypeError:
-            enc = None
-        if enc is not None and "input_ids" in enc:
-            self._sentinel_ids = list(enc["input_ids"])
-        else:
-            self._sentinel_ids = list(tokenizer.encode(_IMAGE_SENTINEL))
-        self._image_surface = self._find_image_surface(tokenizer, image_token_id)
-
-    @classmethod
-    def _find_image_surface(cls, tokenizer: Any, image_token_id: int) -> str:
-        # a readable placeholder in the rendered text; the real ids come from
-        # the paired encode, not from round-tripping this string
-        for cand in (lambda: tokenizer.convert_ids_to_tokens(image_token_id), lambda: tokenizer.decode([image_token_id])):
-            try:
-                surface = cand()
-            except Exception:  # backend may lack either API; next candidate covers it
-                continue
-            if surface:
-                return surface
-        raise ValueError(
-            f"image token id {image_token_id} has no surface form"
-        )
 
     def __getattr__(self, name: str) -> Any:
         return getattr(self._tk, name)
@@ -72,7 +50,7 @@ class _TekkenChatTokenizer:
                 isinstance(p, dict) and p.get("type") == "image" for p in content
             ):
                 content = [
-                    {"type": "text", "text": _IMAGE_SENTINEL}
+                    {"type": "image", "base64": _PLACEHOLDER_IMAGE_B64}
                     if isinstance(p, dict) and p.get("type") == "image"
                     else p
                     for p in content
@@ -90,22 +68,7 @@ class _TekkenChatTokenizer:
         )
         if not isinstance(ids, list):
             ids = list(ids["input_ids"])  # BatchEncoding is not a dict subclass
-        # BPE may merge the sentinel's edge chars with adjacent text, so match
-        # the context-stable core and leave merged edge tokens as harmless
-        # whitespace-like remnants next to the image placeholder
-        sent = self._sentinel_ids
-        core = sent[1:-1] if len(sent) >= 4 else sent
-        if not core:
-            return ids
-        out, i = [], 0
-        while i < len(ids):
-            if ids[i : i + len(core)] == core:
-                out.append(self._image_token_id)
-                i += len(core)
-            else:
-                out.append(ids[i])
-                i += 1
-        return out
+        return ids
 
     def apply_chat_template(
         self,
@@ -132,7 +95,6 @@ class _TekkenChatTokenizer:
             add_generation_prompt=add_generation_prompt,
             **kwargs,
         )
-        text = text.replace(_IMAGE_SENTINEL, self._image_surface)
         if len(self._pair) >= 16:
             self._pair.popitem(last=False)
         self._pair[text] = ids

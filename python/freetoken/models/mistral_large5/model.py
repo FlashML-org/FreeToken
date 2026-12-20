@@ -1,14 +1,14 @@
 """Mistral Large 5 decoder (NemoChonk-Nano-95B-A7B-Preview bring-up).
 
-P0 scope: text-only inference with the checkpoint's own arithmetic. Dense and
-shared linears are plain bf16 ``torch.matmul`` over private fused buffers, the
-mxfp4 routed experts run on the engine's offload expert banks (host banks plus
-the GPU slot cache, ``moe/fused_crelu2`` for the compute), and the lightning
-indexer / MTP / vision tower are skipped (``weight.py`` filters their keys).
+Dense and shared linears are plain bf16 ``torch.matmul`` over private fused
+buffers; the mxfp4 routed experts run on the engine's offload expert banks
+(host banks plus the GPU slot cache, ``moe/fused_crelu2`` for the compute).
 The GDP recurrence runs through the engine fla kernels expanded into
-``num_householder`` gated-delta-rule steps per token; the MQA blocks attend
-densely through the engine attention backend (the BSA index pool does not pair
-with hybrid-linear models yet).
+``num_householder`` gated-delta-rule steps per token. Full-attention blocks
+run the lightning indexer: prefill attends the KV pool through
+``ml5_sparse_mqa`` over the indexer's top-k rows, decode stays dense (the BSA
+index pool does not pair with hybrid-linear models yet). The vision tower
+lives in ``vision.py``; the MTP draft in ``mtp.py``.
 """
 
 from __future__ import annotations
@@ -24,7 +24,7 @@ from freetoken.core import get_global_ctx
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
 from freetoken.kernel.fla import chunk_gated_delta_rule, rms_norm_gated
 from freetoken.kernel.fla.fused_recurrent import fused_recurrent_gated_delta_rule
-from freetoken.kernel.triton.dsv4.indexer import indexer_logits
+from freetoken.kernel.triton.dsv4.indexer import indexer_topk_streaming
 from freetoken.kernel.triton.ml5_sparse_mqa import ml5_sparse_mqa
 from freetoken.layers import (
     BaseOP,
@@ -339,25 +339,6 @@ class Indexer(BaseOP):
         return q_idx, k_idx, w
 
 
-def _select_prefill(scores: torch.Tensor, *, start_pos: int, seqlen: int, topk: int) -> torch.Tensor:
-    """Causal top-k picks over absolute row positions for queries [start_pos, start_pos+seqlen).
-
-    Mirrors IndexerBackendMixin.indexer_select_prefill with ratio=1 and offset=0 (MQA rows
-    are per-token, not compressed blocks). Returns int64 picks, -1 where unoccupied.
-    """
-    device = scores.device
-    n = scores.shape[-1]
-    live = (start_pos + torch.arange(1, seqlen + 1, device=device)).unsqueeze(1)
-    # broadcast the column mask instead of materializing a [seqlen, n] int64
-    # grid plus an fp32 mask; masked_fill edits scores in place (fresh tensor)
-    scores.masked_fill_(torch.arange(n, device=device)[None, :] >= live, float("-inf"))
-    picks = scores.topk(min(topk, n), dim=-1)[1]
-    if picks.shape[-1] < topk:
-        # fewer live keys than topk (short warmup prompts): pad with the -1 sentinel
-        picks = F.pad(picks, (0, topk - picks.shape[-1]), value=-1)
-    return torch.where(picks >= live, -1, picks)
-
-
 class _SparseState:
     """Per-forward scratch shared between a full block's indexer and its shared blocks."""
 
@@ -421,16 +402,16 @@ class SparseMQA(BaseOP):
             el, dl = int(req.extend_len), int(req.device_len)
             rows = page_table[req.table_idx, :dl].long()
             k_hist = slab[rows]
-            for c0 in range(0, el, 1024):
-                m = min(1024, el - c0)
-                logits = indexer_logits(
-                    q_idx[off + c0:off + c0 + m].unsqueeze(0),
-                    k_hist.unsqueeze(0),
-                    w_idx[off + c0:off + c0 + m].unsqueeze(0),
-                )[0]
-                picks = _select_prefill(logits, start_pos=dl - el + c0, seqlen=m, topk=self.topk)
-                gathered = rows.unsqueeze(0).expand(m, -1).gather(1, picks.clamp(min=0))
-                sel[off + c0:off + c0 + m] = gathered.int().masked_fill(picks < 0, -1)
+            picks = indexer_topk_streaming(
+                q_idx[off:off + el].unsqueeze(0),
+                k_hist.unsqueeze(0),
+                w_idx[off:off + el].unsqueeze(0),
+                start_pos=dl - el,
+                seqlen=el,
+                topk=self.topk,
+            )[0]
+            gathered = rows.unsqueeze(0).expand(el, -1).gather(1, picks.clamp(min=0))
+            sel[off:off + el] = gathered.int().masked_fill(picks < 0, -1)
             off += el
         return sel
 

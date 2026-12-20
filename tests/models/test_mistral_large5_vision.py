@@ -1,4 +1,4 @@
-"""NemoChonk / mistral_large5 vision: axial 2d rope parity with the HF Pixtral formula, tiny-tower encode shapes."""
+"""NemoChonk / mistral_large5 vision: axial 2d rope parity with the native Pixtral formula, tiny-tower encode shapes."""
 
 from __future__ import annotations
 
@@ -15,15 +15,17 @@ HIDDEN, HEADS, HEAD_DIM = 64, 4, 16
 THETA = 10000.0
 
 
-def _hf_rope_reference(n_pos: torch.Tensor, head_dim: int, theta: float):
-    # PixtralVisionRotaryEmbedding, re-derived from transformers' modeling_pixtral:
-    # axial inv_freq recomposed from pos rows 0 and 1, then doubled over the head dim.
+def _native_rope_reference(n_pos: torch.Tensor, head_dim: int, theta: float):
+    # Native Mistral precompute_freqs_cis_2d: even bases on the row, odd
+    # bases on the column, applied to adjacent feature pairs.
     inv = 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.float32) / head_dim))
-    inv_2d = torch.cat([inv[0::2], inv[1::2]])
-    freqs = n_pos.to(torch.float32).unsqueeze(-1) @ inv_2d[None, None, :]
-    c0, c1 = freqs.chunk(2, dim=-1)
-    freq_hw = torch.cat([c0[:, 0], c1[:, 1]], dim=-1)
-    angles = torch.cat([freq_hw, freq_hw], dim=-1)
+    angles = torch.cat(
+        [
+            n_pos[:, :1].float() * inv[0::2],
+            n_pos[:, 1:2].float() * inv[1::2],
+        ],
+        dim=-1,
+    )
     return angles.cos()[:, None], angles.sin()[:, None]
 
 
@@ -37,16 +39,16 @@ def _tiny_config():
         "rope_theta": THETA,
         "spatial_merge_size": 2,
     }
-    return SimpleNamespace(vision_config=vision, hidden_size=HIDDEN, rms_norm_eps=1e-5)
+    return SimpleNamespace(vision_config=vision, hidden_size=HIDDEN, norm_eps=1e-5)
 
 
 @needs_cuda
-def test_rope_matches_hf_pixtral_formula():
+def test_rope_matches_native_pixtral_formula():
     attn = VisionAttention(HIDDEN, HEADS)
     n_pos = torch.randint(0, 24, (37, 2), device="cuda")
     cos, sin = attn._rope(n_pos, THETA)
-    ref_cos, ref_sin = _hf_rope_reference(n_pos.cpu(), HEAD_DIM, THETA)
-    assert cos.shape == ref_cos.shape == (37, 1, HEAD_DIM)
+    ref_cos, ref_sin = _native_rope_reference(n_pos.cpu(), HEAD_DIM, THETA)
+    assert cos.shape == ref_cos.shape == (37, 1, HEAD_DIM // 2)
     torch.testing.assert_close(cos.cpu().float(), ref_cos, atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(sin.cpu().float(), ref_sin, atol=1e-6, rtol=1e-6)
 
