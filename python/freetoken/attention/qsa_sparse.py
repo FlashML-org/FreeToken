@@ -78,6 +78,22 @@ def _resolve_block_topk() -> Callable | None:
     return qsa_select
 
 
+TILE_UNION_ENV = "FREETOKEN_QSA_TILE_UNION"
+
+
+def _resolve_tile_union(kv_format) -> bool:
+    """Opt-in: prefill attends with the K/V loads shared by neighbouring rows (qsa/attend_union.py)."""
+    if os.getenv(TILE_UNION_ENV, "0") != "1":
+        return False
+    from freetoken.kernel.triton.qsa import qsa_union_supported
+
+    if not qsa_union_supported(kv_format):
+        logger.warning(f"{TILE_UNION_ENV}=1 ignored: no tile-union reader for {kv_format.name} K/V on this device")
+        return False
+    logger.info(f"qsa_sparse prefill attention: tile union ({TILE_UNION_ENV}=1)")
+    return True
+
+
 @dataclass
 class QSASparseMetadata(BaseAttnMetadata):
     # fmt: off
@@ -161,6 +177,7 @@ class QSASparseAttnBackend(BaseAttnBackend):
         self.kv_format = self.kvcache.kv_format.name
         assert self.kv_format in FUSED_KV_FORMATS, f"qsa_prepare cannot store {self.kv_format} K/V"
         self._block_topk_kernel = _resolve_block_topk()
+        self._tile_union = _resolve_tile_union(self.kvcache.kv_format)
         # decode staging (static buffers under CUDA graphs; eager decode snapshots per step)
         self._graph: dict[str, torch.Tensor] = {}
         self.eager_select_scratch: torch.Tensor | None = None
@@ -373,9 +390,26 @@ class QSASparseAttnBackend(BaseAttnBackend):
         batch: Batch,
     ) -> torch.Tensor:
         """Attend each row over its selected tokens; ``qsa_prepare`` stored this forward's K/V."""
-        from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention
+        from freetoken.kernel.triton.qsa import UNION_MIN_ROWS, qsa_sparse_paged_attention, qsa_sparse_paged_attention_union
 
         md = batch.attn_metadata
+        # prefill only: decode and spec verify are graph-captured, and the union reads a host-side length
+        if self._tile_union and not md.is_decode and md.rows_per_req == 1 and q.shape[0] >= UNION_MIN_ROWS:
+            return qsa_sparse_paged_attention_union(
+                q,
+                self.kvcache.k_cache(layer_id),
+                self.kvcache.v_cache(layer_id),
+                indices,
+                md.block_table,
+                md.token_to_req,
+                int(md.kv_len_cpu.max()),
+                self.ratio,
+                torch.empty_like(q),
+                kv_format=self.kvcache.kv_format,
+                k_scale=self.kvcache.k_scale(layer_id),
+                v_scale=self.kvcache.v_scale(layer_id),
+                positions=batch.positions,
+            )
         return qsa_sparse_paged_attention(
             q,
             self.kvcache.k_cache(layer_id),
