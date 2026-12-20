@@ -1172,9 +1172,9 @@ class MistralLarge5Detector(BaseFormatDetector):
     """
 
     toolcall_opener = "[TOOL_CALLS]"
-    # grammar-aware streaming is a future optimization; the serving layer
-    # buffers and calls detect_and_parse at stream end
-    supports_streaming = False
+    # each call closes at its balanced '}', so one call is whole before the next
+    # opener can appear: emit it intact, arguments stay prefix-stable
+    supports_streaming = True
 
     def __init__(self):
         super().__init__()
@@ -1257,6 +1257,82 @@ class MistralLarge5Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=(normal + "\n" + text[idx:]).strip(), calls=[])
         content = "\n".join(part for part in [normal, *leftovers] if part)
         return StreamingParseResult(normal_text=content, calls=self.parse_base_json(actions, tools))
+
+    def parse_streaming_increment(self, new_text: str, tools: List[Tool]) -> StreamingParseResult:
+        """Call-granular streaming for the [TOOL_CALLS]<name>[ARGS]{json} wire: text
+        outside calls streams live; a call is released whole once its args object
+        closes, matching what detect_and_parse would extract from the same prefix."""
+        self._buffer += new_text
+        if not hasattr(self, "_tool_indices"):
+            self._tool_indices = self._get_tool_indices(tools)
+
+        normal_parts: List[str] = []
+        calls: List[ToolCallItem] = []
+        while self._buffer:
+            buf = self._buffer
+            pos = buf.find(self.bot_token)
+            if pos == -1:
+                hold = self._ends_with_partial_token(buf, self.bot_token)
+                release = buf[: len(buf) - hold] if hold else buf
+                if release:
+                    normal_parts.append(release)
+                    self._buffer = buf[len(release):]
+                break
+            if pos > 0:
+                normal_parts.append(buf[:pos])
+                self._buffer = buf = buf[pos:]
+            after_open = buf[len(self.bot_token):]
+            nxt = after_open.find(self.bot_token)
+            seg = after_open[:nxt] if nxt != -1 else after_open
+            head, sep, tail = seg.partition("[ARGS]")
+            if sep:
+                name, args_from = head.strip(), tail
+            else:
+                name, brace, rest = head.partition("{")
+                name, args_from = name.strip(), ("{" + rest) if brace else ""
+            js = self._extract_json_object(args_from)
+            if js is None:
+                if nxt == -1:
+                    break  # segment may still close with a later chunk
+                normal_parts.append(seg.strip())
+                self._buffer = buf[len(self.bot_token) + len(seg):]
+                continue
+            try:
+                parsed = json.loads(js)
+            except json.JSONDecodeError as e:
+                logger.warning(f"Mistral large5 tool args not JSON: {js!r}: {e}")
+                parsed = None
+            if not isinstance(parsed, dict):
+                if nxt == -1:
+                    break
+                normal_parts.append(seg.strip())
+                self._buffer = buf[len(self.bot_token) + len(seg):]
+                continue
+            name = name.split("[CALL_ID]", 1)[0].strip()
+            if name not in self._tool_indices and not _should_forward_unknown_tool(name):
+                logger.warning(f"Model attempted to call undefined function: {name!r}")
+                drop = True
+            else:
+                drop = False
+            if self.current_tool_id == -1:
+                self.current_tool_id = 0
+            if not drop:
+                calls.append(
+                    ToolCallItem(tool_index=self.current_tool_id, name=name, parameters="")
+                )
+                calls.append(
+                    ToolCallItem(
+                        tool_index=self.current_tool_id,
+                        name=None,
+                        parameters=json.dumps(parsed, ensure_ascii=False),
+                    )
+                )
+                self.prev_tool_call_arr.append({"name": name, "arguments": parsed})
+                self.streamed_args_for_tool.append(js)
+                self.current_tool_id += 1
+            after_tail = args_from[args_from.index(js) + len(js):] if nxt == -1 else ""
+            self._buffer = buf[len(self.bot_token) + len(seg) - len(after_tail):]
+        return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
 
 class Llama32Detector(BaseFormatDetector):
