@@ -76,6 +76,19 @@ def _crelu2(x: torch.Tensor, body: _FFNBody, clamp: float) -> torch.Tensor:
     return torch.matmul(h, body.w2.weight.t())
 
 
+def _read_streams(streams: torch.Tensor, factors: torch.Tensor) -> torch.Tensor:
+    """Weighted sum over the residual-stream dim, one stream at a time.
+
+    Materializing streams.float() costs a full fp32 copy of the
+    [T, n, hidden] wide residual on every read; accumulating per stream
+    keeps the transient at one [T, hidden] fp32 buffer.
+    """
+    acc = streams[:, 0].float() * factors[0]
+    for i in range(1, streams.shape[1]):
+        acc = acc + streams[:, i].float() * factors[i]
+    return acc
+
+
 class WideReader(BaseOP):
     def __init__(self, n: int):
         super().__init__()
@@ -83,8 +96,7 @@ class WideReader(BaseOP):
         self.read_logit = torch.empty(n, dtype=torch.float32)
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
-        factors = torch.sigmoid(self.read_logit.float())
-        return (streams.float() * factors[None, :, None]).sum(1).to(streams.dtype)
+        return _read_streams(streams, torch.sigmoid(self.read_logit.float())).to(streams.dtype)
 
 
 class WideDiscount(BaseOP):
@@ -294,8 +306,7 @@ class _IndexerLayerNorm(BaseOP):
         self.bias = torch.zeros(dim, dtype=torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # F.layer_norm insists weight matches the input dtype, so upcast x too
-        return F.layer_norm(x.float(), (self.dim,), self.weight.float(), self.bias.float(), self.eps).to(x.dtype)
+        return F.layer_norm(x, (self.dim,), self.weight, self.bias, self.eps)
 
 
 class Indexer(BaseOP):
@@ -337,8 +348,13 @@ def _select_prefill(scores: torch.Tensor, *, start_pos: int, seqlen: int, topk: 
     device = scores.device
     n = scores.shape[-1]
     live = (start_pos + torch.arange(1, seqlen + 1, device=device)).unsqueeze(1)
-    scores = scores.masked_fill(torch.arange(n, device=device) >= live, float("-inf"))
+    # broadcast the column mask instead of materializing a [seqlen, n] int64
+    # grid plus an fp32 mask; masked_fill edits scores in place (fresh tensor)
+    scores.masked_fill_(torch.arange(n, device=device)[None, :] >= live, float("-inf"))
     picks = scores.topk(min(topk, n), dim=-1)[1]
+    if picks.shape[-1] < topk:
+        # fewer live keys than topk (short warmup prompts): pad with the -1 sentinel
+        picks = F.pad(picks, (0, topk - picks.shape[-1]), value=-1)
     return torch.where(picks >= live, -1, picks)
 
 
@@ -347,6 +363,7 @@ class _SparseState:
 
     def __init__(self):
         self.sel: dict[int, torch.Tensor] = {}
+        self.sel_remaining: dict[int, int] = {}
         self.slabs: dict[int, torch.Tensor] = {}
 
 
@@ -376,6 +393,7 @@ class SparseMQA(BaseOP):
         self.block_idx = block_idx
         self.sharing = sharing
         self.leader = leader
+        self.sel_followers = 0  # shared blocks consuming this leader's picks
         self.topk = args.index_topk
         self.idx_heads = args.index_n_heads
         self.idx_dim = args.index_head_dim
@@ -401,8 +419,8 @@ class SparseMQA(BaseOP):
         off = 0
         for req in batch.reqs:
             el, dl = int(req.extend_len), int(req.device_len)
-            rows = page_table[req.table_idx, :dl].int()
-            k_hist = slab[rows.long()]
+            rows = page_table[req.table_idx, :dl].long()
+            k_hist = slab[rows]
             for c0 in range(0, el, 1024):
                 m = min(1024, el - c0)
                 logits = indexer_logits(
@@ -411,9 +429,8 @@ class SparseMQA(BaseOP):
                     w_idx[off + c0:off + c0 + m].unsqueeze(0),
                 )[0]
                 picks = _select_prefill(logits, start_pos=dl - el + c0, seqlen=m, topk=self.topk)
-                gathered = rows.unsqueeze(0).expand(m, -1).gather(1, picks.clamp(min=0).long())
-                # early requests select fewer than topk rows; the rest stays -1
-                sel[off + c0:off + c0 + m, :picks.shape[1]] = gathered.int().masked_fill(picks < 0, -1)
+                gathered = rows.unsqueeze(0).expand(m, -1).gather(1, picks.clamp(min=0))
+                sel[off + c0:off + c0 + m] = gathered.int().masked_fill(picks < 0, -1)
             off += el
         return sel
 
@@ -451,12 +468,22 @@ class SparseMQA(BaseOP):
                 slab = self._slab_for(state, leader, kv_cache)
                 slab[batch.out_loc] = k_idx
                 sel = self._select(q_idx, w_idx, slab, batch)
-                state.sel[leader.block_idx] = sel
+                if self.sel_followers:
+                    state.sel[leader.block_idx] = sel
+                    state.sel_remaining[leader.block_idx] = self.sel_followers
             else:
                 slab = state.slabs[leader.block_idx]
             kv_cache.store_kv(k.contiguous(), v.contiguous(), batch.out_loc, self.layer_id)
             k_rows, v_rows = kv_cache.kv_rows(self.layer_id)
             o = ml5_sparse_mqa(q, k_rows, v_rows, sel, 1.0 / self.head_dim**0.5)
+            if self.indexer is None:
+                # shared block: free the leader's picks after the last consumer
+                remaining = state.sel_remaining.get(leader.block_idx, 0) - 1
+                if remaining > 0:
+                    state.sel_remaining[leader.block_idx] = remaining
+                else:
+                    state.sel.pop(leader.block_idx, None)
+                    state.sel_remaining.pop(leader.block_idx, None)
             return torch.matmul(o.reshape(total, -1), self._wo.t())
         if self.indexer is not None and state is not None and leader is not None:
             # decode inside a captured graph: keep dense attention, keep the index rows fresh
@@ -586,10 +613,10 @@ class DecoderLayer(BaseOP):
         if self.routed_expert_norm is not None:
             # separate wide read for the routed branch: own read logits, then
             # shortcut_moe_pre_norm (reference MistralLatentMoE shortcut_read)
-            sx = (
-                streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size).float()
-                * torch.sigmoid(self.shortcut_moe_reader.read_logit.float())[None, :, None]
-            ).sum(1).to(streams_r.dtype)
+            sx = _read_streams(
+                streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size),
+                torch.sigmoid(self.shortcut_moe_reader.read_logit.float()),
+            ).to(streams_r.dtype)
             shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
             routed, shared = self._moe_forward(ffn_in, shortcut_in)
             return self.ffn_connection.write(streams_r, routed, shared)
@@ -637,6 +664,10 @@ class MistralLarge5Model(BaseOP):
         for layer in self.layers.op_list:
             if isinstance(layer.attention, SparseMQA) and layer.attention.is_leader:
                 self._leaders[layer.attention.block_idx] = layer.attention
+        for layer in self.layers.op_list:
+            attn = layer.attention
+            if isinstance(attn, SparseMQA) and attn.sharing == "shared" and attn.leader >= 0:
+                self._leaders[attn.leader].sel_followers += 1
         self.norm = RMSNorm(args.hidden_size, eps=args.norm_eps)
         self.wide_residual_readout = WideReader(args.num_residual_streams)
 
@@ -652,6 +683,12 @@ class MistralLarge5Model(BaseOP):
 
 
 class MistralLarge5ForConditionalGeneration(BaseLLMModel):
+    # GDP expands each token by num_householder (3x) before the fla chunk kernel, so an
+    # 8192-token prefill chunk peaks at ~1.5 GiB of transient q/k/w/h buffers and OOMs
+    # under --moe-cache-auto's (1-memory_ratio) activation headroom; cap the chunk so
+    # the peak stays inside the reserve.
+    max_prefill_chunk = 4096
+
     def __init__(self, config):
         self.config = config
         args = self.args = config.ml5_args
@@ -661,20 +698,15 @@ class MistralLarge5ForConditionalGeneration(BaseLLMModel):
             embedding_dim=args.hidden_size,
             tie_word_embeddings=False,
         )
-        self.vision = (
-            VisionEncoder(config) if getattr(config, "vision_config", None) else None
-        )
+        if args.vision_config:
+            self.vision_tower = VisionEncoder(args)
         super().__init__()
 
-    # ---- SupportsMultimodal ----
-
     def place_encoder_weights(self, mode: str) -> None:
-        if self.vision is not None:
-            self.vision.place_weights(mode)
+        self.vision_tower.place_weights(mode)
 
     def encode(self, item: Any) -> torch.Tensor:
-        assert self.vision is not None
-        return self.vision.encode(item)
+        return self.vision_tower.encode(item)
 
     def load_state_dict(self, state_dict, **kwargs):  # type: ignore[override]
         result = super().load_state_dict(state_dict, **kwargs)

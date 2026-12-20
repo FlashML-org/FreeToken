@@ -1218,6 +1218,9 @@ class MistralLarge5Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=text, calls=[])
         normal = text[:idx].strip()
         actions = []
+        # Unparsed segments and prose after an args object: surfaced as content
+        # instead of vanishing when a sibling call parses.
+        leftovers = []
         i = idx
         while i != -1:
             seg_start = i + len(self.bot_token)
@@ -1225,23 +1228,35 @@ class MistralLarge5Detector(BaseFormatDetector):
             seg = text[seg_start : j if j != -1 else len(text)]
             head, sep, tail = seg.partition("[ARGS]")
             if sep:
-                name = head.strip()
-                args_from = tail
+                name, args_from = head.strip(), tail
             else:
                 # official fallback: name flows straight into the args object
                 name, brace, rest = head.partition("{")
-                name = name.strip()
-                args_from = ("{" + rest) if brace else ""
+                name, args_from = name.strip(), ("{" + rest) if brace else ""
+            # The model may tag a call [CALL_ID]<id>; the serving layer assigns ids.
+            name = name.split("[CALL_ID]", 1)[0].strip()
             js = self._extract_json_object(args_from)
-            if js is not None:
+            if js is None:
+                leftovers.append(seg.strip())
+            else:
                 try:
-                    actions.append({"name": name, "arguments": json.loads(js)})
+                    parsed = json.loads(js)
                 except json.JSONDecodeError as e:
                     logger.warning(f"Mistral large5 tool args not JSON: {js!r}: {e}")
+                    leftovers.append(seg.strip())
+                else:
+                    if isinstance(parsed, dict):
+                        actions.append({"name": name, "arguments": parsed})
+                        after = args_from[args_from.index(js) + len(js) :].strip()
+                        if after:
+                            leftovers.append(after)
+                    else:
+                        leftovers.append(seg.strip())
             i = j
         if not actions:
             return StreamingParseResult(normal_text=(normal + "\n" + text[idx:]).strip(), calls=[])
-        return StreamingParseResult(normal_text=normal, calls=self.parse_base_json(actions, tools))
+        content = "\n".join(part for part in [normal, *leftovers] if part)
+        return StreamingParseResult(normal_text=content, calls=self.parse_base_json(actions, tools))
 
 
 class Llama32Detector(BaseFormatDetector):

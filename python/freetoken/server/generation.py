@@ -497,6 +497,11 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
     elif parser_name in ("flint", "ricursive"):
         # These families open their own optional think block, including when tools are present.
         force_reasoning = False
+    elif parser_name == "mistral":
+        # The ML5 template emits [THINK] only when thinking is enabled; tools do
+        # not force it, so the generic fallback would mislabel tool turns.
+        ctk = spec.chat_template_kwargs or {}
+        force_reasoning = ctk.get("enable_thinking") is not False and ctk.get("thinking_mode") != "disabled"
     elif parser_name == "minimax_m3":
         # M3's template pre-opens <mm:think> only in thinking_mode "enabled" (the
         # model then emits just the closing tag); "adaptive" (default) leaves the

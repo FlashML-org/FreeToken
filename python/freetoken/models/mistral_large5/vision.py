@@ -179,7 +179,9 @@ class VisionEncoder(BaseOP):
 
     def _merge(self, y: torch.Tensor, h: int, w: int) -> torch.Tensor:
         m, d = self.merge, self.hidden
-        y = y.view(h // m, m, w // m, m, d).permute(0, 2, 1, 3, 4).reshape(-1, m * m * d)
+        # HF/vLLM PatchMerger: unfold over (d, h, w) so each merged row's
+        # feature order is (channel, patch_h, patch_w), not (patch_h, patch_w, channel).
+        y = y.view(h // m, m, w // m, m, d).permute(0, 2, 4, 1, 3).reshape(-1, d * m * m)
         return F.linear(y, self.merging_layer_weight.float()).to(y.dtype)
 
 

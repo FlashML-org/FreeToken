@@ -115,6 +115,14 @@ class _TekkenChatTokenizer:
         **kwargs: Any,
     ) -> Any:
         rendered = self._render_image_parts(messages)
+        # The ML5 template grades thinking only via reasoning_effort (low/high/max,
+        # default high) and ignores enable_thinking/thinking_mode, so a generic
+        # thinking-off request would render at full effort. Translate the toggle
+        # onto the template's own vocabulary: off -> the lowest gear.
+        if "reasoning_effort" not in kwargs and (
+            kwargs.get("enable_thinking") is False or kwargs.get("thinking_mode") == "disabled"
+        ):
+            kwargs = {**kwargs, "reasoning_effort": "low"}
         ids = self._ids(rendered, add_generation_prompt, **kwargs)
         if tokenize:
             return ids

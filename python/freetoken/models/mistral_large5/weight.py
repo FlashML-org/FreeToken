@@ -133,6 +133,19 @@ def iter_weights(
         yield from _iter_vision(vision_names, device)
 
 
+def iter_vision_weights(model_path: str, device: torch.device) -> Iterator[tuple[str, torch.Tensor]]:
+    """The vision encoder alone, named as iter_weights names it."""
+    vision_names: dict[str, str] = {}
+    for file in iter_weight_files(model_path):
+        with safetensors.safe_open(file, framework="pt") as f:
+            for raw_name in list(f.keys()):
+                if raw_name.startswith(
+                    ("vision_encoder.", "patch_merger.", "vision_language_adapter.", "pre_mm_projector_norm")
+                ):
+                    vision_names.setdefault(raw_name, file)
+    yield from _iter_vision(vision_names, device)
+
+
 _VISION_ATTN_RE = re.compile(r"^vision_encoder\.transformer\.layers\.(\d+)\.attention\.(wq|wk|wv)\.weight$")
 # vision linears and norms get no quant_config, so the engine declares them F32
 _VISION_F32_LEAVES = {
@@ -147,14 +160,14 @@ _VISION_F32_LEAVES = {
     "w_out",
 }
 _VISION_RENAMES = {
-    "patch_conv.weight": "vision.patch_conv_weight",
-    "ln_pre.weight": "vision.ln_pre_weight",
+    "patch_conv.weight": "vision_tower.patch_conv_weight",
+    "ln_pre.weight": "vision_tower.ln_pre_weight",
     "attention.wo.weight": "attention.out_proj.weight",
     "feed_forward.w1.weight": "feed_forward.gate_proj.weight",
     "feed_forward.w2.weight": "feed_forward.down_proj.weight",
     "feed_forward.w3.weight": "feed_forward.up_proj.weight",
-    "pre_mm_projector_norm.weight": "vision.pre_mm_projector_norm_weight",
-    "patch_merger.merging_layer.weight": "vision.merging_layer_weight",
+    "pre_mm_projector_norm.weight": "vision_tower.pre_mm_projector_norm_weight",
+    "patch_merger.merging_layer.weight": "vision_tower.merging_layer_weight",
 }
 
 
@@ -162,7 +175,7 @@ def _vision_name(raw: str) -> str:
     if raw in _VISION_RENAMES:  # top-level projector keys
         return _VISION_RENAMES[raw]
     if raw.startswith("vision_language_adapter."):
-        return "vision." + raw[len("vision_language_adapter."):]
+        return "vision_tower." + raw[len("vision_language_adapter."):]
     if raw.startswith("vision_encoder."):
         rest = raw[len("vision_encoder."):]
         if rest in _VISION_RENAMES:  # tower heads: patch_conv, ln_pre
@@ -170,7 +183,7 @@ def _vision_name(raw: str) -> str:
         match = re.match(r"^transformer\.layers\.(\d+)\.(.*)$", rest)
         if match:
             idx, sub = match.groups()
-            return f"vision.transformer.{idx}." + _VISION_RENAMES.get(sub, sub)
+            return f"vision_tower.transformer.{idx}." + _VISION_RENAMES.get(sub, sub)
     raise KeyError(f"unmapped vision weight {raw}")
 
 
@@ -200,7 +213,7 @@ def _iter_vision(names: dict[str, str], device: torch.device) -> Iterator[tuple[
     for idx in sorted(by_block):
         roles = by_block[idx]
         qkv = torch.cat([load(roles[r]) for r in ("wq", "wk", "wv")], dim=0)
-        yield f"vision.transformer.{idx}.attention.qkv_proj.weight", qkv.to(torch.float32)
+        yield f"vision_tower.transformer.{idx}.attention.qkv_proj.weight", qkv.to(torch.float32)
 
 
 _EXPERT_RE = re.compile(r"^layers\.(\d+)\.experts\.(\d+)\.w([12])\.(weight|weight_scale)$")

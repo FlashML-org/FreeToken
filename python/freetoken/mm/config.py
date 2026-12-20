@@ -8,7 +8,8 @@ from typing import Any, Literal
 # encoder tower kinds a family can register; --mm-disable <kind> leaves that tower unbuilt and refuses its inputs
 ENCODER_KINDS = ("vision", "audio")
 # checkpoint config sections that describe encoder towers; the parser never sees the section of a tower this process does not build
-ENCODER_SECTIONS = ("vision_config", "audio_config")
+# mistral_large5 carries its tower under the flat "vision_encoder" key (parse_config reads it directly)
+ENCODER_SECTIONS = ("vision_config", "audio_config", "vision_encoder")
 
 
 @dataclass(frozen=True)

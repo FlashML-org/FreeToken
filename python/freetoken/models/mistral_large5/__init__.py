@@ -20,7 +20,7 @@ from .config import (
 )
 from .model import MistralLarge5ForConditionalGeneration, MistralLarge5Model
 from .tokenizer import load_tekken_tokenizer
-from .weight import iter_expert_pieces, iter_weights
+from .weight import iter_expert_pieces, iter_vision_weights, iter_weights
 
 __all__ = [
     "MistralLarge5Args",
@@ -29,6 +29,7 @@ __all__ = [
     "blocks_of_sublayers",
     "build_params_shim",
     "iter_expert_pieces",
+    "iter_vision_weights",
     "iter_weights",
     "load_args",
     "load_tekken_tokenizer",
