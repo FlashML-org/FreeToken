@@ -13,6 +13,7 @@ with hybrid-linear models yet).
 
 from __future__ import annotations
 
+import os
 from typing import Any
 
 import torch
@@ -23,6 +24,8 @@ from freetoken.core import get_global_ctx
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
 from freetoken.kernel.fla import chunk_gated_delta_rule, rms_norm_gated
 from freetoken.kernel.fla.fused_recurrent import fused_recurrent_gated_delta_rule
+from freetoken.kernel.triton.dsv4.indexer import indexer_logits
+from freetoken.kernel.triton.ml5_sparse_mqa import ml5_sparse_mqa
 from freetoken.layers import (
     BaseOP,
     OPList,
@@ -36,6 +39,9 @@ from freetoken.layers.quantization.configs import Mxfp4Config
 from freetoken.models.blocks import BaseLLMModel, embed_input_ids
 
 from .config import MistralLarge5Args
+
+# ML5_DENSE=1 forces the dense MQA path (indexer bypassed) for A/B debugging
+_ML5_DENSE = os.environ.get("ML5_DENSE", "") == "1"
 
 
 class ParamBag(BaseOP):
@@ -261,7 +267,9 @@ class GatedDeltaProduct(BaseOP):
                 initial_state=pool.recurrent_states[li],
                 inplace_final_state=True,
                 cu_seqlens=fla.cu_seqlens.to(torch.int64) * nh,
-                ssm_state_indices=fla.cache_indices.view(-1, 1),
+                # the kernel indexes this per householder step (i_t runs over steps
+                # since cu_seqlens is step-scaled); one slot per token must repeat
+                ssm_state_indices=fla.cache_indices.view(-1, 1).repeat_interleave(nh, dim=1),
                 use_qk_l2norm_in_kernel=True,
             )[0].reshape(total, nh, hv, dv)[:, -1]
 
@@ -274,10 +282,85 @@ class GatedDeltaProduct(BaseOP):
         return torch.matmul(gated, self._wo.t())
 
 
-class SparseMQA(BaseOP):
-    """NoPE multi-query attention for the ``*`` blocks (indexer skipped in P0)."""
+class _IndexerLayerNorm(BaseOP):
+    """Plain LayerNorm with the checkpoint's own weight/bias parameter names."""
 
-    def __init__(self, args: MistralLarge5Args, layer_id: int):
+    def __init__(self, dim: int, eps: float = 1e-5):
+        super().__init__()
+        self.dim = dim
+        self.eps = eps
+        self.weight = torch.ones(dim, dtype=torch.bfloat16)
+        self.bias = torch.zeros(dim, dtype=torch.bfloat16)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        return F.layer_norm(x, (self.dim,), self.weight.float(), self.bias.float(), self.eps).to(x.dtype)
+
+
+class Indexer(BaseOP):
+    """Lightning indexer of one full-attention block (checkpoint keys under
+    ``attention.indexer.``). Only leader blocks own one; ``shared`` blocks reuse the
+    leader's picks and ``off`` blocks never call it."""
+
+    def __init__(self, hidden: int, n_heads: int, head_dim: int, norm_eps: float):
+        super().__init__()
+        self.n_heads = n_heads
+        self.head_dim = head_dim
+        self.q_input_norm = _IndexerLayerNorm(hidden)
+        self.wq_b = ParamBag(weight=torch.empty(n_heads * head_dim, hidden, dtype=torch.bfloat16))
+        self.wk = ParamBag(weight=torch.empty(head_dim, hidden, dtype=torch.bfloat16))
+        self.k_norm = _IndexerLayerNorm(head_dim, eps=norm_eps)
+        self.weights_proj = ParamBag(weight=torch.empty(n_heads, hidden, dtype=torch.bfloat16))
+        # folded into the per-head gate so indexer_logits needs no extra scale
+        self._wscale = 1.0 / (head_dim * n_heads) ** 0.5
+
+    def _finalize(self) -> None:
+        self._wq_b = self.wq_b.weight
+        self._wk = self.wk.weight
+        self._wproj = self.weights_proj.weight
+
+    def forward(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        q = self.q_input_norm.forward(x)
+        q_idx = torch.matmul(q, self._wq_b.t()).view(-1, self.n_heads, self.head_dim)
+        k_idx = self.k_norm.forward(torch.matmul(x, self._wk.t()))
+        w = torch.matmul(x, self._wproj.t()).float() * self._wscale
+        return q_idx, k_idx, w
+
+
+def _select_prefill(scores: torch.Tensor, *, start_pos: int, seqlen: int, topk: int) -> torch.Tensor:
+    """Causal top-k picks over absolute row positions for queries [start_pos, start_pos+seqlen).
+
+    Mirrors IndexerBackendMixin.indexer_select_prefill with ratio=1 and offset=0 (MQA rows
+    are per-token, not compressed blocks). Returns int64 picks, -1 where unoccupied.
+    """
+    device = scores.device
+    n = scores.shape[-1]
+    live = (start_pos + torch.arange(1, seqlen + 1, device=device)).unsqueeze(1)
+    blk = torch.arange(n, device=device).repeat(seqlen, 1)
+    scores = scores + torch.where(blk >= live, float("-inf"), 0)
+    picks = scores.topk(min(topk, n), dim=-1)[1]
+    return torch.where(picks >= live, -1, picks)
+
+
+class _SparseState:
+    """Per-forward scratch shared between a full block's indexer and its shared blocks."""
+
+    def __init__(self):
+        self.sel: dict[int, torch.Tensor] = {}
+        self.slabs: dict[int, torch.Tensor] = {}
+
+
+class SparseMQA(BaseOP):
+    """NoPE multi-query attention for the ``*`` blocks.
+
+    Dense path always available (backend). When the checkpoint carries a DSA config the
+    full-attention blocks additionally run the lightning indexer and, on prefill, attend
+    the KV pool through ``ml5_sparse_mqa`` over the indexer's top-k rows (mirrors the
+    reference's sparse attention; decode keeps the dense backend, matching upstream DSA
+    graph practice). ``shared`` blocks reuse the leading ``full`` block's picks.
+    """
+
+    def __init__(self, args: MistralLarge5Args, layer_id: int, block_idx: int = -1,
+                 sharing: str = "off", leader: int = -1):
         super().__init__()
         self.layer_id = layer_id
         self.hidden = args.hidden_size
@@ -289,13 +372,61 @@ class SparseMQA(BaseOP):
         self.wk = ParamBag(weight=torch.empty(nkv * d, h, dtype=torch.bfloat16))
         self.wv = ParamBag(weight=torch.empty(nkv * d, h, dtype=torch.bfloat16))
         self.wo = ParamBag(weight=torch.empty(h, nq * d, dtype=torch.bfloat16))
+        self.block_idx = block_idx
+        self.sharing = sharing
+        self.leader = leader
+        self.topk = args.index_topk
+        self.idx_heads = args.index_n_heads
+        self.idx_dim = args.index_head_dim
+        self.is_leader = sharing == "full" and self.topk > 0 and not _ML5_DENSE
+        self.sparse = sharing in ("full", "shared") and self.topk > 0 and not _ML5_DENSE
+        self.indexer = (
+            Indexer(h, self.idx_heads, self.idx_dim, args.index_norm_eps)
+            if self.is_leader else None
+        )
 
     def _finalize(self) -> None:
         self._wqkv = torch.cat([self.wq.weight, self.wk.weight, self.wv.weight], dim=0)
         self._wo = self.wo.weight
+        if self.indexer is not None:
+            self.indexer._finalize()
 
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
+    def _select(self, q_idx: torch.Tensor, w_idx: torch.Tensor,
+                slab: torch.Tensor, batch: Any) -> torch.Tensor:
+        """Top-k KV row ids per query token, causal within each request."""
+        page_table = get_global_ctx().page_table
+        total = q_idx.shape[0]
+        sel = torch.full((total, self.topk), -1, dtype=torch.int32, device=q_idx.device)
+        off = 0
+        for req in batch.reqs:
+            el, dl = int(req.extend_len), int(req.device_len)
+            rows = page_table[req.table_idx, :dl].long()
+            k_hist = slab[rows]
+            for c0 in range(0, el, 1024):
+                m = min(1024, el - c0)
+                logits = indexer_logits(
+                    q_idx[off + c0:off + c0 + m].unsqueeze(0),
+                    k_hist.unsqueeze(0),
+                    w_idx[off + c0:off + c0 + m].unsqueeze(0),
+                )[0]
+                picks = _select_prefill(logits, start_pos=dl - el + c0, seqlen=m, topk=self.topk)
+                gathered = rows.unsqueeze(0).expand(m, -1).gather(1, picks.clamp(min=0))
+                sel[off + c0:off + c0 + m] = gathered.int().masked_fill(picks < 0, -1)
+            off += el
+        return sel
+
+    def _slab_for(self, state: _SparseState, leader: SparseMQA, kv_cache: Any) -> torch.Tensor:
+        slab = state.slabs.get(leader.block_idx)
+        if slab is None:
+            slab = torch.zeros(kv_cache.num_rows, leader.idx_dim, dtype=torch.bfloat16,
+                               device=self._wqkv.device)
+            state.slabs[leader.block_idx] = slab
+        return slab
+
+    def forward(self, x: torch.Tensor, state: _SparseState | None = None,
+                leader: SparseMQA | None = None) -> torch.Tensor:
         ctx = get_global_ctx()
+        batch = ctx.batch
         total = x.shape[0]
         qkv = torch.matmul(x, self._wqkv.t())
         q, k, v = torch.split(
@@ -304,10 +435,35 @@ class SparseMQA(BaseOP):
             dim=-1,
         )
         q = q.reshape(total, self.n_heads, self.head_dim)
-        # the KV-store kernel wants k/v flat [total, n_kv * head_dim] with stride#0
-        # equal to that width: contiguous() after the split, no head reshape (m2 pattern)
+        kv_cache = ctx.kv_cache
+        if (
+            self.sparse
+            and state is not None
+            and leader is not None
+            and batch.is_prefill
+            and not kv_cache.kv_format.quantized
+        ):
+            sel = state.sel.get(leader.block_idx)
+            if self.indexer is not None:
+                q_idx, k_idx, w_idx = self.indexer.forward(x)
+                slab = self._slab_for(state, leader, kv_cache)
+                slab[batch.out_loc] = k_idx
+                sel = self._select(q_idx, w_idx, slab, batch)
+                state.sel[leader.block_idx] = sel
+            else:
+                slab = state.slabs[leader.block_idx]
+            kv_cache.store_kv(k.contiguous(), v.contiguous(), batch.out_loc, self.layer_id)
+            k_rows, v_rows = kv_cache.kv_rows(self.layer_id)
+            o = ml5_sparse_mqa(q, k_rows, v_rows, sel, 1.0 / self.head_dim**0.5)
+            return torch.matmul(o.reshape(total, -1), self._wo.t())
+        if self.indexer is not None and state is not None and leader is not None:
+            # decode inside a captured graph: keep dense attention, keep the index rows fresh
+            _, k_idx, _ = self.indexer.forward(x)
+            slab = state.slabs.get(leader.block_idx)
+            if slab is not None:
+                slab[batch.out_loc] = k_idx
         o = ctx.attn_backend.forward(
-            q, k.contiguous(), v.contiguous(), self.layer_id, ctx.batch
+            q, k.contiguous(), v.contiguous(), self.layer_id, batch
         )
         return torch.matmul(o.reshape(total, -1), self._wo.t())
 
@@ -325,7 +481,8 @@ class ClampedReLU2FeedForward(BaseOP):
 
 
 class DecoderLayer(BaseOP):
-    def __init__(self, args: MistralLarge5Args, layer_id: int, config: Any, moe_id: int):
+    def __init__(self, args: MistralLarge5Args, layer_id: int, config: Any, moe_id: int,
+                 mqa_dsa: tuple[int, str, int] | None = None):
         super().__init__()
         self.layer_id = layer_id
         self.args = args
@@ -339,7 +496,8 @@ class DecoderLayer(BaseOP):
             self.attention = GatedDeltaProduct(args, layer_id)
             self._uses_linear_pool = True
         else:
-            self.attention = SparseMQA(args, layer_id)
+            b, sh, ld = mqa_dsa or (-1, "off", -1)
+            self.attention = SparseMQA(args, layer_id, b, sh, ld)
             self._uses_linear_pool = False
         self.ffn: ClampedReLU2FeedForward | None = None
         self.ffn_norm: RMSNorm | None = None
@@ -384,18 +542,21 @@ class DecoderLayer(BaseOP):
             self.ffn_norm = RMSNorm(h, eps=args.norm_eps)
             self.ffn_connection = WideConnection(n, args.wide_residual_max_forget)
 
-    def _moe_forward(self, ffn_in: torch.Tensor, down_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    def _moe_forward(self, ffn_in: torch.Tensor, shortcut_in: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         args = self.args
         assert self.routed_expert_norm is not None and self.shared_experts is not None
         # the shared branch first: routed_forward may overwrite its input
         shared = _crelu2(
             ffn_in, self.shared_experts, args.activation_tanh_clamp_scale
         )
-        logits = torch.matmul(ffn_in.float(), self.gate.weight.t().float())
+        # the router and down proj read the normed SHORTCUT read, not the
+        # ffn-connection read (reference input_reads: WideRead(shortcut_wide_
+        # residual, shortcut_norm, routed_expert_down_proj))
+        logits = torch.matmul(shortcut_in.float(), self.gate.weight.t().float())
         probs = torch.sigmoid(logits + self.router_biases)
         weights, ids = probs.topk(args.num_experts_per_tok, dim=-1)
         weights = weights / weights.sum(-1, keepdim=True) * args.routed_scale
-        down = torch.matmul(down_in, self.routed_expert_down_proj.weight.t())
+        down = torch.matmul(shortcut_in, self.routed_expert_down_proj.weight.t())
         routed = self.experts.routed_forward(
             down, weights.float().contiguous(), ids.to(torch.int32).contiguous()
         )
@@ -403,21 +564,32 @@ class DecoderLayer(BaseOP):
         routed = torch.matmul(routed, self.routed_expert_up_proj.weight.t())
         return routed, shared
 
-    def forward(self, streams: torch.Tensor) -> torch.Tensor:
+    def forward(self, streams: torch.Tensor, state: _SparseState | None = None,
+                leaders: dict[int, SparseMQA] | None = None) -> torch.Tensor:
         x, streams = self.attention_connection.unpack(streams)
         normed = self.attention_norm.forward(x)
         if isinstance(self.attention, GatedDeltaProduct):
             mixer_out = self.attention.forward(normed, get_global_ctx().linear_state_pool)
         else:
-            mixer_out = self.attention.forward(normed)
+            if state is not None and leaders is not None and self.attention.sparse:
+                leader = leaders[self.attention.leader] if self.attention.leader >= 0 else None
+                mixer_out = self.attention.forward(normed, state, leader)
+            else:
+                mixer_out = self.attention.forward(normed)
         streams = self.attention_connection.write(streams, mixer_out)
         if self.ffn_norm is None or self.ffn_connection is None:
             return streams
         ffn_x, streams_r = self.ffn_connection.unpack(streams)
         ffn_in = self.ffn_norm.forward(ffn_x)
         if self.routed_expert_norm is not None:
-            down_input = self.shortcut_moe_pre_norm.forward(ffn_x)
-            routed, shared = self._moe_forward(ffn_in, down_input)
+            # separate wide read for the routed branch: own read logits, then
+            # shortcut_moe_pre_norm (reference MistralLatentMoE shortcut_read)
+            sx = (
+                streams_r.view(-1, self.args.num_residual_streams, self.args.hidden_size).float()
+                * torch.sigmoid(self.shortcut_moe_reader.read_logit.float())[None, :, None]
+            ).sum(1).to(streams_r.dtype)
+            shortcut_in = self.shortcut_moe_pre_norm.forward(sx)
+            routed, shared = self._moe_forward(ffn_in, shortcut_in)
             return self.ffn_connection.write(streams_r, routed, shared)
         assert self.ffn is not None
         return self.ffn_connection.write(streams_r, self.ffn.forward(ffn_in))
@@ -433,18 +605,45 @@ class MistralLarge5Model(BaseOP):
         moe_ids = iter(
             range(sum(ffn == "moe" for ffn in args.block_ffns))
         )
+        # DSA wiring: one indexer per "full" block; "shared" blocks reuse the leading
+        # full block's picks; "off" (or no dsa config) stays dense.
+        self._mqa_dsa: dict[int, tuple[int, str, int]] = {}
+        self._leaders: dict[int, SparseMQA] = {}
+        cur_full = -1
+        full_seq = 0
+        for li, mixer in enumerate(args.block_mixers):
+            if mixer != "full_attention":
+                continue
+            b = sum(
+                1 for j in range(li + 1)
+                if args.block_mixers[j] in ("linear_attention", "full_attention")
+            ) - 1
+            # index_sharing is per full block, not per block: nano has 40 blocks
+            # but only 8 indexer entries, one per full_attention layer in order.
+            sh = args.index_sharing[full_seq] if args.index_sharing else "full"
+            full_seq += 1
+            if sh == "shared" and cur_full < 0:
+                sh = "off"
+            if sh == "full":
+                cur_full = b
+            self._mqa_dsa[li] = (b, sh, cur_full if sh == "shared" else b)
         self.layers = OPList([
-            DecoderLayer(args, i, config, next(moe_ids) if ffn == "moe" else -1)
+            DecoderLayer(args, i, config, next(moe_ids) if ffn == "moe" else -1,
+                         self._mqa_dsa.get(i))
             for i, ffn in enumerate(args.block_ffns)
         ])
+        for layer in self.layers.op_list:
+            if isinstance(layer.attention, SparseMQA) and layer.attention.is_leader:
+                self._leaders[layer.attention.block_idx] = layer.attention
         self.norm = RMSNorm(args.hidden_size, eps=args.norm_eps)
         self.wide_residual_readout = WideReader(args.num_residual_streams)
 
     def forward(self, input_ids: torch.Tensor, batch: Any) -> torch.Tensor:
         x = embed_input_ids(self.embed_tokens, input_ids, batch)
         streams = x.repeat(1, self.n)
+        state = _SparseState() if self._leaders else None
         for layer in self.layers.op_list:
-            streams = layer.forward(streams)
+            streams = layer.forward(streams, state, self._leaders)
         total = streams.shape[0]
         x = self.wide_residual_readout.forward(streams.view(total, self.n, -1))
         return self.norm.forward(x)

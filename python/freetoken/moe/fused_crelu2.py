@@ -28,12 +28,14 @@ def routed_experts_crelu2(
         x, gate_up, gate_up_scale, topk_ids, None,
         a_row_is_route=False, mul_routed_weight=False,
     )  # [T, top_k, I]
-    h = torch.clamp(gate_up_out.float(), 0.0, limit).square_().to(x.dtype)
+    # in-place epilogue on the GEMV output: an 8k-token prefill costs ~1.3 GB per
+    # fp32/bf16 copy of [T, top_k, I], and three of them do not fit a 32 GB card
+    h = gate_up_out.clamp_(0.0, limit).square_()
     out = _grouped_decode(
         h.reshape(-1, gate_up.shape[1]), down, down_scale, topk_ids, topk_weights,
         a_row_is_route=True, mul_routed_weight=True,
     )  # [T, top_k, H]
-    return out.float().sum(dim=1).to(x.dtype)
+    return out.sum(dim=1).to(x.dtype)
 
 
 __all__ = ["routed_experts_crelu2"]

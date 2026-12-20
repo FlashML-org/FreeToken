@@ -4,17 +4,14 @@ The checkpoint stores block-fp8 (e4m3 with ue8m0 scales per 32 columns) beside
 every quantized dense tensor; here they fold to bf16 so the model sees plain
 linear weights. mxfp4 routed experts never enter the state dict: the engine
 banks loader streams them through ``iter_expert_pieces``. Megatron sublayer
-indices fold onto decoder blocks via ``sublayer_blocks``; the lightning
-indexer, MTP and vision tower keys are filtered out with the modules that
-consume them (P1+).
+indices fold onto decoder blocks via ``sublayer_blocks``; the MTP and vision
+tower keys are filtered out with the modules that consume them (P2).
 """
 
 from __future__ import annotations
 
-import json
 import re
 from collections.abc import Iterator
-from pathlib import Path
 
 import safetensors
 import torch
@@ -35,7 +32,6 @@ _FP32_LEAVES = {
     "retention_logit",
 }
 _SKIP_PREFIXES = (
-    "attention.indexer.",
     "mtp_",
     "vision_encoder.",
     "pre_mm_projector_norm",
@@ -50,22 +46,16 @@ _TOP_RENAMES = {
 _LAYER_RE = re.compile(r"^layers\.(\d+)\.(.+)$")
 
 
-def _load_qscale_stems(model_path: str) -> frozenset[str]:
-    index = Path(model_path) / "consolidated.safetensors.index.json"
-    if not index.is_file():
-        return frozenset()
-    try:
-        with index.open() as f:
-            keys = json.load(f)["weight_map"]
-    except (OSError, ValueError, KeyError):
-        return frozenset()
-    return frozenset(k[: -len(_QSCALE_SUFFIX)] for k in keys if k.endswith(_QSCALE_SUFFIX))
-
-
-def _dequant_block_fp8(weight: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
-    scales = torch.exp2(qscale.to(torch.float32) - 127.0)
-    scales = scales.repeat_interleave(32, dim=1)
-    return (weight.to(torch.float32) * scales).to(torch.bfloat16)
+def _dequant_fp8(weight: torch.Tensor, qscale: torch.Tensor) -> torch.Tensor:
+    # mirrors the reference loader: an F32 qscale is the linear scale itself, a
+    # U8 one is an e8m0 code; block dims divide evenly for every ml5 shape
+    scale = qscale.to(torch.float32)
+    if scale.numel() == 1:
+        return (weight.float() * scale).to(torch.bfloat16)
+    m, n = scale.shape
+    bm, bn = weight.shape[0] // m, weight.shape[1] // n
+    deq = weight.float().view(m, bm, n, bn) * scale.view(m, 1, n, 1)
+    return deq.reshape_as(weight).to(torch.bfloat16)
 
 
 def _is_fp32_leaf(name: str) -> bool:
@@ -81,7 +71,6 @@ def iter_weights(
 ) -> Iterator[tuple[str, torch.Tensor]]:
     args = load_args(cached_load_hf_config(model_path))
     sublayer_blocks = args.sublayer_blocks
-    qscale_stems = _load_qscale_stems(model_path)
     for file in tqdm(iter_weight_files(model_path), desc="Loading mistral_large5 weights"):
         # read on CPU: the fp8->bf16 dequant peaks are big and GPU staging doubles them
         with safetensors.safe_open(file, framework="pt") as f:
@@ -103,10 +92,13 @@ def iter_weights(
                         continue
                     name = f"model.layers.{sublayer_blocks[position]}.{rest}"
                 tensor = f.get_tensor(raw_name)
-                stem = raw_name.removesuffix(".weight")
-                if raw_name.endswith(".weight") and stem in qscale_stems:
+                if tensor.dtype == torch.float8_e4m3fn:
+                    # only genuine fp8 storage needs the scale folded in; the
+                    # preview export already dequantized the linears to bf16 and
+                    # its qscale_weight keys are fake-quantizer leftovers
+                    stem = raw_name.removesuffix(".weight")
                     qscale = f.get_tensor(stem + _QSCALE_SUFFIX)
-                    tensor = _dequant_block_fp8(tensor, qscale).to(device)
+                    tensor = _dequant_fp8(tensor, qscale)
                 elif _is_fp32_leaf(name):
                     tensor = tensor.to(torch.float32).to(device)
                 else:

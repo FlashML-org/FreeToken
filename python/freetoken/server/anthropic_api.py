@@ -328,6 +328,7 @@ def convert_anthropic_to_genspec(
             temperature=req.temperature,
             top_k=req.top_k,
             top_p=req.top_p,
+            min_p=req.min_p,
             max_tokens=req.max_tokens,
             ignore_eos=False,
             model_sampling=model_sampling,
