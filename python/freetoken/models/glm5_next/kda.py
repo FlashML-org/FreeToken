@@ -29,10 +29,12 @@ import torch
 from freetoken.core import get_global_ctx
 from freetoken.distributed import ShardPart, ShardSpec, get_parallel
 from freetoken.kernel.causal_conv1d import causal_conv1d_decode, causal_conv1d_varlen
-from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel, LinearRowParallel
+from freetoken.layers import BaseOP, GatedRMSNorm, LinearColParallel
 from freetoken.layers.linear import _LinearTPImpl
 from freetoken.layers.quantization.linear.base import Segments
 from freetoken.utils import div_even, nvtx_annotate
+
+from .mlp import GlmRowParallel
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -136,7 +138,7 @@ class Glm5NextKDA(BaseOP):
         self.register_shard("A_log", ShardSpec(0))
         self.register_shard("dt_bias", ShardSpec(0))
         self.o_norm = GatedRMSNorm(d, eps=args.norm_eps, activation="sigmoid")
-        self.o_proj = LinearRowParallel(
+        self.o_proj = GlmRowParallel(
             full_proj, args.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
