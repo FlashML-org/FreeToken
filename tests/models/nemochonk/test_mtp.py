@@ -194,6 +194,44 @@ def _run(rank, path):
             spec.release(req)
         return result
 
+    def compare_draft_graphs():
+        from unittest.mock import patch
+
+        proposer = spec.proposer
+        draft = proposer.draft
+        propose = proposer.propose
+        saved = draft.graph_draft
+        prompts = (
+            "List the integers from 1 through 200 separated by commas.",
+            "Write a Python function for binary search with tests. Return only code.",
+            "Give a 150 word explanation of drip irrigation for a community garden.",
+        )
+        for i, prompt in enumerate(prompts):
+            reference = None
+            for j, enabled in enumerate((False, True, True, False)):
+                draft.graph_draft = enabled
+                pieces = []
+
+                def record(*args):
+                    proposal = propose(*args)
+                    pieces.append(proposal.draft_token_ids.clone())
+                    return proposal
+
+                uid = 200 + i * 4 + j
+                with patch.object(proposer, "propose", record):
+                    tokens = generate(prompt, uid, True, 192)
+                proposals = torch.cat(pieces, dim=1).cpu()
+                if reference is None:
+                    reference = tokens, proposals
+                assert tokens == reference[0]
+                torch.testing.assert_close(proposals, reference[1], rtol=0, atol=0)
+                if enabled:
+                    assert draft._draft_graphs
+                if rank == 0:
+                    print(f"NANO_DRAFT uid={uid} graphs={enabled} captured={len(draft._draft_graphs)} "
+                          f"matched={len(tokens)} proposals={proposals.numel()}", flush=True)
+        draft.graph_draft = saved
+
     def compare_ops():
         graphs = engine.model.graph_verify
         engine.model.graph_verify = False
@@ -459,6 +497,8 @@ def _run(rank, path):
             compare_ops()
         if os.getenv("NEMOCHONK_VERIFY_AB"):
             compare_verify()
+        if os.getenv("NEMOCHONK_DRAFT_AB"):
+            compare_draft_graphs()
         if long:
             exercise_long()
     finally:

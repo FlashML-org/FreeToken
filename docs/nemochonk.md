@@ -61,6 +61,12 @@ Set `FREETOKEN_NANO_VERIFY_GRAPHS=0` for eager verification. Split-expert route 
 
 The graph pool reuses temporary memory across sections in capture order. A state slice from a later section can therefore occupy memory the first section will overwrite on the next step. The proposer first commits the accepted prefix, including any stop truncation. Before launching section zero, the model copies the selected state and the three preceding convolution rows for every recurrent layer into persistent inputs. This preserves rollback at all four possible prefix lengths.
 
+### Draft graphs
+
+Set `FREETOKEN_NANO_DRAFT_GRAPHS=1` to also capture the fixed sections before and after draft attention on TP4. With three draft tokens, the two sections each have up to four input sizes. Sparse attention and variable-length KV updates stay eager. The proposer releases draft and verification graphs before NCCL shutdown.
+
+Add `NEMOCHONK_DRAFT_AB=1 FREETOKEN_NANO_DRAFT_GRAPHS=1` to the long TP4 MTP test to compare three prompts with draft graphs off, on, on and off. Each trial requests 192 output tokens. The test checks both the proposals and the emitted tokens for exact agreement.
+
 ## Long sessions
 
 Each GPU owns the full BF16 keys, values and index for two of the eight target attention layers. The other layers retain their first 8,192 positions plus three speculative rows locally. For longer inputs each owner processes queries for all 16 heads and shares the attention output with the other ranks. Draft KV stays local on each GPU. The selector tiles queries in groups of 16 and evaluates every historical key before top-k selection.

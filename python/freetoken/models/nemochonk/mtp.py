@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 from pathlib import Path
 
 import torch
@@ -68,25 +69,69 @@ class NanoDraft(NemoChonkForCausalLM):
                 setattr(self, name.replace(".", "_"), t.contiguous().to(device=device, dtype=dtype))
             self.experts = [DraftExperts(files, self.tp, device, self.config)]
         self._target = target
+        self.graph_draft = os.getenv("FREETOKEN_NANO_DRAFT_GRAPHS", "0") == "1"
+        self._sections_ready = set()
+        self._draft_graphs = {}
         length = self.config.context_slots
         k = torch.empty(length, 256, dtype=torch.bfloat16, device=device)
         self._draft_kv = k, torch.empty_like(k), torch.arange(length, device=device, dtype=torch.int32)[None]
 
-    def forward(self, tokens, hidden, start):
-        eps = self.config.rms_norm_eps
+    def reset_draft_graphs(self):
+        for graph, _, _ in self._draft_graphs.values():
+            graph.reset()
+        self._draft_graphs.clear()
+        self._sections_ready.clear()
 
-        def norm(x, key):
-            return rms(x, self.weight(key + ".weight"), eps)
+    def _run_section(self, fn, args, capture):
+        if not capture:
+            return fn(*args)
+        key = fn.__name__, len(args[0])
+        if key not in self._sections_ready:
+            result = fn(*args)
+            self._sections_ready.add(key)
+            return result
+        if key not in self._draft_graphs:
+            inputs = tuple(t.contiguous().clone() for t in args)
+            graph = torch.cuda.CUDAGraph()
+            graph.capture_begin()
+            try:
+                outputs = fn(*inputs)
+            finally:
+                graph.capture_end()
+            self._draft_graphs[key] = graph, inputs, outputs
+        graph, inputs, outputs = self._draft_graphs[key]
+        # Copy before replay. The preceding draft's hidden row can still be
+        # a view of the output of the same post-attention graph.
+        for dst, src in zip(inputs, args):
+            dst.copy_(src)
+        graph.replay()
+        return outputs
 
-        e = norm(self._target.embeddings(tokens), "mtp_norm_e")
-        h = norm(hidden, "mtp_norm_h")
+    def _norm(self, x, key):
+        return rms(x, self.weight(key + ".weight"), self.config.rms_norm_eps)
+
+    def _before_attention(self, tokens, hidden):
+        e = self._norm(self._target.embeddings(tokens), "mtp_norm_e")
+        h = self._norm(hidden, "mtp_norm_h")
         x = self.linear(torch.cat((e, h), -1), "mtp_linear")
         p = "mtp_layers.0."
-        shortcut = norm(x, p + "shortcut_moe_pre_norm")
-        y = self.sparse(norm(x, p + "attention_norm"), p + "attention.", 0, start, None)
+        return x, self._norm(x, p + "shortcut_moe_pre_norm"), self._norm(x, p + "attention_norm")
+
+    def _after_attention(self, x, shortcut, y):
+        p = "mtp_layers.0."
         residual = x.float() + y
-        ffn = self.moe(norm(residual, p + "ffn_norm"), shortcut, p, 0)
-        return norm(residual + ffn, "mtp_norm")
+        ffn = self.moe(self._norm(residual, p + "ffn_norm"), shortcut, p, 0)
+        return self._norm(residual + ffn, "mtp_norm")
+
+    def forward(self, tokens, hidden, start, *, proposing=False):
+        from freetoken.moe import split_check
+
+        capture = (proposing and self.graph_draft and self.reuse_ops and self._target.graph_verify
+                   and self.tp.size == 4 and len(tokens) <= 4 and not split_check.ENABLED)
+        x, shortcut, q = self._run_section(self._before_attention, (tokens, hidden), capture)
+        # Keep variable-length KV updates and the sparse index outside the graphs.
+        y = self.sparse(q, "mtp_layers.0.attention.", 0, start, None)
+        return self._run_section(self._after_attention, (x, shortcut, y), capture)
 
 
 class NanoProposer(Proposer):
@@ -120,6 +165,7 @@ class NanoProposer(Proposer):
 
     def detach(self, *, keep_kv):
         # A rebuilt expert pool has new device addresses.
+        self.draft.reset_draft_graphs()
         self.target.reset_verify_graphs()
         super().detach(keep_kv=keep_kv)
 
@@ -163,7 +209,7 @@ class NanoProposer(Proposer):
         start = self.start
         drafts = []
         for _ in range(self.k):
-            hidden = self.draft.forward(ids, hidden, start)[-1:]
+            hidden = self.draft.forward(ids, hidden, start, proposing=True)[-1:]
             start += len(ids)
             # All ranks see the same rank-ordered FP32 vocabulary, including ties.
             ids = self.target.logits(hidden).argmax(-1)
