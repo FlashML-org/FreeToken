@@ -198,6 +198,9 @@ class LinearGatedDeltaGroupConfig(BaseAttentionGroupConfig):
     conv_kernel_dim: int
     # Output-gate activation name ("silu", "sigmoid"), forwarded to rms_norm_gated.
     output_gate: str
+    # Householder steps per token (Gated Delta Product); 1 = plain GDN. Each token runs
+    # this many delta-rule updates, and k/v carry the step axis.
+    num_householder: int = 1
     # "gdn" and "kda" share the same state geometry (one LinearStatePool serves
     # both); the variant selects the kernels.
     variant: Literal["gdn", "kda"] = "gdn"

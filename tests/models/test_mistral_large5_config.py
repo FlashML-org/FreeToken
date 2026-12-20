@@ -69,11 +69,11 @@ def _params() -> dict:
             "n_qk_heads": 24,
             "n_v_heads": 24,
             "qk_head_dim": 128,
-            "v_head_dim": 128,
+            "v_head_dim": 64,
             "conv_kernel_size": 4,
             "num_householder": 3,
             "output_gate": "mamba2",
-            "decay": {"activation": "softplus", "lower_bound": -5.0},
+            "decay": {"activation": "softplus", "lower_bound": None},
         },
         "residual": {
             "wide_residual": {
@@ -115,18 +115,19 @@ def test_shim_folds_aliases_and_pins_dtype():
 
 def test_parse_config_groups_and_moe():
     cfg = parse_config(build_params_shim(_params(), _name_or_path="x"))
-    assert cfg.num_layers == 40 and cfg.moe_enabled and cfg.expert_quant == "nvfp4"
+    assert cfg.num_layers == 40
+    assert not cfg.moe_enabled and cfg.expert_quant == "none"
     linear, full = cfg.attention_groups
     assert isinstance(linear, LinearGatedDeltaGroupConfig)
     assert len(linear.layer_ids) == 32
     assert isinstance(full, FullAttentionGroupConfig)
     assert full.layer_ids == (3, 7, 12, 17, 22, 27, 32, 36)
     assert full.num_kv_heads == 1 and full.head_dim == 256
-    assert full.index_head_dim == 128 and full.num_index_layers == 8
+    assert full.index_head_dim == 0 and full.num_index_layers == 0  # dense in P0
     assert cfg.rotary_config.rotary_dim == 0  # NoPE main attention
     assert cfg.num_experts == 512 and cfg.num_experts_per_tok == 10
     assert cfg.n_shared_experts == 1 and cfg.routed_scaling_factor == 3.16
-    assert cfg.has_router_bias and cfg.ml5_args.index_match_nope
+    assert not cfg.has_router_bias and cfg.ml5_args.index_match_nope
     assert cfg.ml5_args.index_sharing == ("full",) * 8
     assert cfg.ml5_args.num_residual_streams == 3
 

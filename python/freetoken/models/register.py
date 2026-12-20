@@ -437,6 +437,16 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         unquantized_modules=_QWEN3_5_UNQUANTIZED,
         spec_drafts=_QWEN3_5_DRAFTS,
     ),
+    # Mistral Large 5 (model_type mistral_large5; NemoChonk-Nano-95B-A7B-Preview):
+    # params.json checkpoint, tekken.json tokenizer. 63 decoder blocks from a
+    # 72-char hybrid_layer_pattern: GDP linear-attention or NoPE sparse-MQA mixers
+    # (indexer dense in P0) with a 3-stream wide residual, latent shortcut MoE
+    # (512 mxfp4 experts top-10 + shared) / dense FFN / no FFN. The family owns its
+    # MoE, wide residual and fp8 fold, so no engine quant/weight mappings apply.
+    "MistralLarge5ForConditionalGeneration": ModelSpec(
+        "freetoken.models.mistral_large5",
+        "MistralLarge5ForConditionalGeneration",
+    ),
     # Muse-Glimmer-30B (model_type muse_glimmer): multimodal wrapper config (text tower in
     # text_config, weights under model.language_model.); the windowed ViT under
     # model.vision_tower. serves image input. Dense gated GQA with a [SWA x3, full]

@@ -9,10 +9,10 @@ run of ``E`` re-lists the same block; the weight map's ``layers.<N>`` sublayer
 indices fold to blocks through ``blocks_of_sublayers`` semantics.
 
 The checkpoint's precision is folded away at load time (weight.py): block-fp8
-(32x32 e4m3 + ue8m0) dense/attn/indexer weights dequantize to bf16, and mxfp4
-routed experts are re-based onto the engine's nvfp4 expert banks (the 32-wide
-ue8m0 scale duplicated into two e4m3 half-block scales), so ModelConfig reports
-``expert_quant="nvfp4"`` and no block sizes.
+(e4m3 + ue8m0 per 32 columns) dense/attn weights dequantize to bf16, and the
+mxfp4 routed experts load verbatim into family-local packed expert banks, so
+ModelConfig reports ``expert_quant="none"`` and the engine MoE stack stays out
+of the loop.
 """
 
 from __future__ import annotations
@@ -77,6 +77,12 @@ class MistralLarge5Args:
     sublayer_blocks: tuple[int, ...]
     block_mixers: tuple[str, ...]
     block_ffns: tuple[str, ...]
+    # ---- trunk shapes ----
+    num_layers: int
+    hidden_size: int
+    num_heads: int
+    vocab_size: int
+    intermediate_size: int
     # ---- dense MQA attention (the ``*`` blocks) ----
     head_dim: int
     num_kv_heads: int
@@ -91,6 +97,7 @@ class MistralLarge5Args:
     linear_conv_kernel_dim: int
     linear_num_householder: int
     linear_decay_lower_bound: float | None
+    linear_norm_eps: float
     # ---- DSA sparse MQA + lightning indexer (on the full-attention blocks) ----
     index_topk: int
     index_n_heads: int
@@ -108,6 +115,10 @@ class MistralLarge5Args:
     wide_residual_retention_init: float
     # ---- activation and experts ----
     activation_tanh_clamp_scale: float
+    num_experts: int
+    num_experts_per_tok: int
+    routed_scale: float
+    moe_intermediate_size: int
     expert_latent_size: int
     expert_latent_rms_norm: bool
     shortcut_moe_pos1: bool
@@ -244,6 +255,11 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
         sublayer_blocks=tuple(blocks),
         block_mixers=tuple(layer_types),
         block_ffns=tuple(ffn_layer_types),
+        num_layers=len(layer_types),
+        hidden_size=int(params["dim"]),
+        num_heads=int(params["n_heads"]),
+        vocab_size=int(params["vocab_size"]),
+        intermediate_size=int(params["hidden_dim"]),
         head_dim=params["head_dim"],
         num_kv_heads=params["n_kv_heads"],
         rope_theta=float(params["rope_theta"]),
@@ -258,6 +274,7 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
         linear_decay_lower_bound=(gdp.get("decay") or {}).get(
             "lower_bound", gdp.get("decay_lower_bound")
         ),
+        linear_norm_eps=float(gdp.get("norm_eps", params["norm_eps"])),
         index_topk=int(dsa.get("topk", 0)),
         index_n_heads=int(dsa.get("n_heads", 0)),
         index_head_dim=int(dsa.get("head_dim", 0)),
@@ -272,6 +289,10 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
         wide_residual_write_init_scale=float(wide["write_init_scale"]),
         wide_residual_retention_init=float(wide["retention"]["init"]),
         activation_tanh_clamp_scale=float(hf_config.activation_tanh_clamp_scale),
+        num_experts=int(moe["num_experts"]),
+        num_experts_per_tok=int(moe["num_experts_per_tok"]),
+        routed_scale=float(moe.get("routed_scale", 1.0)),
+        moe_intermediate_size=int(moe["expert_hidden_dim"]),
         expert_latent_size=moe["expert_latent_dim"],
         expert_latent_rms_norm=True,
         shortcut_moe_pos1=True,
@@ -283,6 +304,16 @@ def load_args(hf_config: Any) -> MistralLarge5Args:
     )
 
 
+class MistralLarge5ModelConfig(ModelConfig):
+    # the interleaved M/E block layout has neither leading-dense nor all-MoE shape,
+    # so the property-based base count (num_layers - first_k_dense_replace) overstates it
+    @property
+    def num_moe_layers(self) -> int:
+        if self.ml5_args is None:
+            return super().num_moe_layers
+        return sum(1 for ffn in self.ml5_args.block_ffns if ffn == "moe")
+
+
 def parse_config(hf_config: Any) -> ModelConfig:
     args = load_args(hf_config)
     num_layers = len(args.block_mixers)
@@ -291,10 +322,6 @@ def parse_config(hf_config: Any) -> ModelConfig:
     )
     full_ids = tuple(
         i for i, t in enumerate(args.block_mixers) if t == "full_attention"
-    )
-    dsa_on = args.index_topk > 0 and args.index_head_dim > 0
-    num_index_layers = (
-        sum(1 for s in args.index_sharing if s == "full") if dsa_on else 0
     )
 
     # NoPE main attention: rope survives only in the indexer geometry.
@@ -313,9 +340,11 @@ def parse_config(hf_config: Any) -> ModelConfig:
         key_head_dim=args.linear_key_head_dim,
         value_head_dim=args.linear_value_head_dim,
         conv_kernel_dim=args.linear_conv_kernel_dim,
-        output_gate="mamba2",
-        # gdn is the pool/kernel family; the GDP extras (householder count,
-        # softplus decay floor, mamba2 gate) ride on ml5_args.
+        # the GDP output gate is silu(z) after the norm (norm_before_gate=False);
+        # this field only names the activation for pool bookkeeping.
+        output_gate="silu",
+        num_householder=args.linear_num_householder,
+        # gdn is the pool/kernel family; the GDP extras ride on ml5_args.
         variant="gdn",
     )
     full_group = FullAttentionGroupConfig(
@@ -324,8 +353,10 @@ def parse_config(hf_config: Any) -> ModelConfig:
         num_kv_heads=args.num_kv_heads,
         head_dim=args.head_dim,
         rotary_config=rotary_config,
-        index_head_dim=args.index_head_dim if dsa_on else 0,
-        num_index_layers=num_index_layers,
+        # the lightning indexer needs the BSA index pool, which the cache manager
+        # does not yet pair with hybrid-linear models; full layers attend densely.
+        index_head_dim=0,
+        num_index_layers=0,
         index_ratio=1,
     )
     groups = tuple(
@@ -338,7 +369,7 @@ def parse_config(hf_config: Any) -> ModelConfig:
     # The checkpoint interleaves dense (blocks 0,1,38,39) and FFN-less blocks with
     # the MoE tail, so the engine's dense-prefix knob stays 0 and every block gets
     # expert slots; the family's decoder picks dense/none FFN per block from args.
-    return ModelConfig(
+    return MistralLarge5ModelConfig(
         num_layers=num_layers,
         num_qo_heads=int(getattr(hf_config, "num_attention_heads", 16)),
         num_kv_heads=args.num_kv_heads,
@@ -363,9 +394,10 @@ def parse_config(hf_config: Any) -> ModelConfig:
                 ["MistralLarge5ForConditionalGeneration"],
             )
         ),
+        # latent routed experts run on the engine offload banks; dense FFN stays family code
         moe_enabled=True,
-        expert_quant="nvfp4",
-        has_router_bias=True,
+        expert_quant="none",
+        has_router_bias=False,
         n_shared_experts=int(hf_config.n_shared_experts),
         routed_scaling_factor=float(hf_config.routed_scaling_factor),
         n_group=int(hf_config.n_group),
