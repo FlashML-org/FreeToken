@@ -7,6 +7,7 @@ import gc
 import itertools
 import math
 import os
+import time
 from datetime import timedelta
 from typing import Any, Callable, Dict, Iterable, NamedTuple, Tuple
 
@@ -56,6 +57,25 @@ from freetoken.kvcache.linear_state_pool import (
 )
 
 logger = init_logger(__name__)
+
+_ALPHA_BANKS = ("gate_up_alpha", "down_alpha")
+
+
+def _validate_cache_policy(policy: str, strategy: str, age_period: int, freq_weight: int = 32) -> None:
+    """lrfu picks victims by recency plus weighted expert frequency in the GPU slot cache.
+    The cpu strategy has no decode slot cache and hybrid keeps its own capped-fetch admission
+    kernel, so the flag would silently do nothing there. The age period bounds the counters
+    below 2^15 and the weight below 2^16, which keeps the int64 victim key from wrapping."""
+    if policy == "lrfu" and strategy in ("cpu", "hybrid"):
+        raise ValueError(
+            "--moe-cache-policy lrfu applies to GPU offload decode (--moe-strategy offload); "
+            f"--moe-strategy {strategy} keeps lru"
+        )
+    if not 1 <= age_period <= 16384:
+        raise ValueError(f"--moe-cache-age-period must be in [1, 16384], got {age_period}")
+    if not 0 <= freq_weight <= 65536:
+        raise ValueError(f"--moe-cache-freq-weight must be in [0, 65536], got {freq_weight}")
+
 
 def _disable_unsafe_cpu_moe_graphs(config: EngineConfig, executor, dtype, tp_cpu_group) -> None:
     """Collective over the TP ranks; ``executor`` None is a rank whose CPU expert pool runs in another rank, which has no
@@ -616,6 +636,8 @@ class Engine:
                 self._host_tables_bytes += int(self.model.load_host_tables(config) or 0)
         if is_offload_moe_strategy(config.moe_strategy):
             self._init_offload_moe_cache(config)
+            self._init_expert_prefetch(config)
+            self._init_routing_forecaster(config)
         if hasattr(self.model, "prepare_for_runtime"):
             self.model.prepare_for_runtime()
         self.encoder_cache = None
@@ -921,11 +943,28 @@ class Engine:
         # expert-tensor granularity. Both pin-after-fill.
         # --expert-load: serial/parallel force the read; auto (None) lets load_expert_banks
         # pick (parallel for scattered experts, with a low-RAM fallback to serial).
+        _validate_cache_policy(
+            config.moe_cache_policy, config.moe_strategy, config.moe_cache_age_period, config.moe_cache_freq_weight
+        )
+        codec = None if config.moe_expert_codec == "none" else config.moe_expert_codec
+        single_pool = layer_methods is None and config.moe_cache_scope == "unified" and not self.split_experts
+        if not single_pool and (codec or config.moe_expert_source == "disk" or config.moe_prefetch != "off" or config.moe_forecaster):
+            raise ValueError("expert codec, disk tier, router prefetch and forecaster require one unified, unsplit expert format")
+        if config.model_config.moe_layer_order and (config.moe_prefetch != "off" or config.moe_forecaster):
+            raise ValueError("router prefetch and forecasting require consecutive MoE layers without repeated passes")
+        if config.moe_forecaster and config.speculative_algorithm:
+            raise ValueError("--moe-forecaster requires single-token decode without speculative decoding")
         expert_parallel = {"serial": False, "parallel": True}.get(config.expert_load, None)
         check_locked_fetch_config(config)
         # --moe-cpu-layers auto without a manual pin budget: load unpinned, then pin layers until the driver refuses (settle_banks)
         # a model the CPU executor cannot serve takes the estimate path, which rejects it before the load when layers must lock
         probe = pin_probe_enabled(config, mixed_formats=layer_methods is not None) and _cpu_moe_executor_viable(config.model_config)
+        if single_pool and not probe:
+            disk_plan = self._plan_expert_source(config, config.moe_cpu_layers, method)
+            if disk_plan is not None:
+                return self._init_disk_moe_cache(config, method, disk_plan)
+        elif config.moe_expert_source == "disk":
+            raise ValueError("disk expert loading cannot use the host pin probe")
         if probe:
             from freetoken.moe.host_banks import HostResidency
 
@@ -951,12 +990,15 @@ class Engine:
                     for i in range(config.model_config.num_moe_layers)
                 ]
         # read before the expert load, so a bad profile fails in seconds
+        if codec is not None:
+            _check_expert_codec(config, decode_target, cpu_layer_ids)
         expert_counts = resolve_profile(
             config.moe_cache_split, config.model_path,
             config.model_config.num_moe_layers, config.model_config.num_experts,
         )
         if self.split_experts and (layer_methods is not None or requested_residency is not None):
             raise ValueError("routed experts split across GPUs are served from pinned banks of one format; no mixed formats or OS-locked layers")
+        t_banks = time.perf_counter()
         try:
             with _weight_load_context():
                 if self.split_experts:
@@ -970,11 +1012,17 @@ class Engine:
                         dummy=config.use_dummy_weight,
                         parallel=expert_parallel,
                         layer_residency=requested_residency,
-                        layer_methods=layer_methods,
+                        layer_methods=layer_methods, codec=codec,
                     )
         except PinFailed as exc:
-            hint = self.split_experts.pin_hint() if self.split_experts else _pin_hint(self._host_tables_bytes)
+            hint = self.split_experts.pin_hint() if self.split_experts else _pin_hint(self._host_tables_bytes, codec=codec is not None)
             raise RuntimeError(f"{exc}; {hint}") from exc
+        if banks.codec is not None:
+            raw, coded = banks.codec.raw_bytes(), banks.codec.coded_bytes()
+            logger.info_rank0(
+                f"--moe-expert-codec {codec}: fp8 weight banks {raw / 2**30:.2f} GiB -> {coded / 2**30:.2f} GiB "
+                f"in host RAM ({coded / raw:.3f}), loaded and coded in {time.perf_counter() - t_banks:.1f} s"
+            )
         banks, probed, staging = settle_banks(config, banks, probe=probe, has_locked=split_residency)
         if probe:
             cpu_layer_ids = probed
@@ -1083,6 +1131,8 @@ class Engine:
             cache_size=config.moe_cache_size,
             device=self.device,
             cache_policy=config.moe_cache_policy,
+            age_period=config.moe_cache_age_period,
+            freq_weight=config.moe_cache_freq_weight,
             prefill_overlap=config.moe_prefill_overlap,
             prefill_hit_d2d=config.moe_prefill_hit_d2d,
             quant_format=banks.quant_format,
@@ -1101,7 +1151,7 @@ class Engine:
             cache.locked_hybrid = cpu_layer_ids
         cache.set_bank_sources(
             banks.sources, layer_residency=banks.layer_residency, layer_tags=layer_tags, row_tail_bytes=banks.row_tail_bytes,
-            source_runs=source_runs,
+            source_runs=source_runs, codec=banks.codec,
         )
         cache.set_alphas(banks.gate_up_alpha, banks.down_alpha)
         # Must be set before CUDA graph capture so the (device-side) accumulation ops are
@@ -1115,6 +1165,225 @@ class Engine:
             self._resolve_hybrid_fetch(config, cache)
         if locked_fetch:
             attach_locked_fetch(cache, config, staging, self._profile_layer_rows)
+        self.moe_offload_cache = cache
+        return cache
+
+    def _init_routing_forecaster(self, config: EngineConfig) -> None:
+        """Attach a routing forecaster (``--moe-forecaster``) whose forecast biases lrfu eviction.
+        Unmet requirements are collected and raised together in one ValueError."""
+        if not config.moe_forecaster:
+            return
+        cache = self.moe_offload_cache
+        problems = []
+        if cache is None or config.moe_cache_policy != "lrfu":
+            problems.append("--moe-cache-policy lrfu on the offload strategy")
+        if cache is None or cache.decode_target != "gpu" or cache.cpu_layer_ids:
+            # CPU-decoded layers return before its hooks, and layer 0 is the one that runs the step
+            problems.append("GPU offload decode (--moe-strategy offload without --moe-cpu-layers)")
+        if config.tp_info.size != 1:
+            # the model's embedding table is a vocab shard; the forecaster looks up global token ids
+            problems.append("a single GPU (no tensor parallelism)")
+        if config.max_running_req != 1:
+            problems.append("--max-running-requests 1 (it forecasts one sequence)")
+        beta = config.moe_forecast_beta
+        num_layers = cache.num_layers if cache is not None else 1
+        if not (math.isfinite(beta) and 0 <= beta and beta * num_layers < 2**31):
+            # the bonus is int32 steps of recency, one step per MoE layer call
+            problems.append(f"a finite --moe-forecast-beta in [0, {2**31 / num_layers:.0f}) (got {beta})")
+        if problems:
+            raise ValueError("--moe-forecaster needs " + "; ".join(problems))
+        from freetoken.moe.forecast import ExpertForecaster
+
+        embed = None
+        for owner in (getattr(self.model, "model", None), self.model):
+            for name in ("embed_tokens", "embed"):
+                w = getattr(getattr(owner, name, None), "weight", None)
+                if isinstance(w, torch.Tensor):
+                    embed = w
+                    break
+            if embed is not None:
+                break
+        if embed is None:
+            raise ValueError("--moe-forecaster: the model exposes no token embedding table")
+        cache.forecaster = ExpertForecaster(cache, embed, config.moe_forecaster, config.moe_forecast_beta)
+
+    def _init_expert_prefetch(self, config: EngineConfig) -> None:
+        """Attach the router-reuse prefetcher (``--moe-prefetch router``) to the offload cache.
+        Unmet requirements are raised together in one ValueError; a model whose routers are not
+        plain linear maps logs why and decodes without prefetch."""
+        if config.moe_prefetch == "off":
+            return
+        cache = self.moe_offload_cache
+        problems = []
+        if config.moe_cache_policy != "lrfu":
+            problems.append("--moe-cache-policy lrfu (the prefetch admission shares its victim key)")
+        if cache is None or cache.decode_target != "gpu" or cache.cpu_layer_ids:
+            problems.append("GPU offload decode (--moe-strategy offload without --moe-cpu-layers)")
+        if cache is not None and not getattr(cache, "_copy_fused_ok", False):
+            from freetoken.moe.offload_cache import _FUSED_COPY
+
+            if not _FUSED_COPY:
+                problems.append("the fused copy (unset FREETOKEN_FUSED_COPY=0)")
+            else:
+                problems.append("the fused copy, which fell back to per-bank copies because an expert bank's "
+                                "rows or addresses are not 16-byte aligned")
+        if problems:
+            raise ValueError("--moe-prefetch router needs " + "; ".join(problems))
+        from freetoken.moe.prefetch import RouterPrefetcher, router_predictors
+
+        preds = router_predictors(self.model, cache.num_layers)
+        if preds is None:
+            logger.info_rank0("--moe-prefetch router: this model has no plain linear router per layer; decoding without prefetch")
+            return
+        cache.prefetcher = RouterPrefetcher(
+            cache, preds, candidates=config.moe_prefetch_candidates, budget=config.moe_prefetch_budget,
+        )
+        logger.info_rank0(
+            f"expert prefetch: next-layer router on each layer's input, up to {config.moe_prefetch_budget} "
+            f"of its top {config.moe_prefetch_candidates} copied ahead per layer"
+        )
+
+    def _plan_expert_source(self, config: EngineConfig, cpu_layer_ids, method):
+        """Decide between resident banks and the NVMe tier. Returns None for the resident path,
+        else ``(extents, pool_bytes)`` after the tier's own validation."""
+        import sys
+
+        from freetoken.checkpoint.ftw import ExpertExtents, ftw_tensor_names, is_ftw_checkpoint
+        from freetoken.moe.expert_pool import host_pool_bytes, mem_available_bytes, resolve_expert_source
+
+        source = config.moe_expert_source
+        if source == "ram":
+            return None
+        codec = config.moe_expert_codec != "none"
+        if codec and source == "disk":
+            raise ValueError("--moe-expert-codec codes resident host banks; it cannot serve --moe-expert-source disk")
+        model_config = config.model_config
+        if not is_ftw_checkpoint(config.model_path):
+            if source == "disk":
+                raise ValueError("--moe-expert-source disk needs an FTW checkpoint; convert it with `ft checkpoint`")
+            return None
+        try:
+            extents = ExpertExtents(config.model_path, num_layers=model_config.num_moe_layers)
+        except ValueError as exc:
+            if source == "disk":
+                raise
+            logger.info_rank0(f"NVMe expert tier unavailable for this checkpoint ({exc}); loading the banks into RAM")
+            return None
+        total = extents.bytes_per_expert * model_config.num_moe_layers * model_config.num_experts
+        staging = 2 * model_config.num_experts * extents.bytes_per_expert
+        avail = mem_available_bytes()
+        pin_cap = _pin_budget_bytes(self._host_tables_bytes)
+        # auto asks whether the resident path fits (the banks alone, a small margin; coded banks plus the
+        # codec's load scratch come close to the raw bytes); only a chosen tier charges staging and headroom
+        ram_budget = host_pool_bytes(None, total_bank_bytes=total, avail_bytes=avail, staging_bytes=0, pin_cap=pin_cap, headroom=0.05)
+        if not resolve_expert_source(source, total, ram_budget):
+            return None
+        problems = []
+        if codec:
+            problems.append("no --moe-expert-codec (its pool holds raw FTW rows, the codec only codes resident banks)")
+        if config.moe_cache_policy != "lrfu":
+            problems.append("--moe-cache-policy lrfu (its admission kernel resolves pool rows)")
+        if config.moe_strategy != "offload":
+            problems.append("--moe-strategy offload")
+        if cpu_layer_ids:
+            problems.append("no --moe-cpu-layers")
+        if config.tp_info.size != 1:
+            problems.append("a single GPU (no tensor parallelism)")
+        if sys.platform != "linux":
+            problems.append("Linux (O_DIRECT and io_uring)")
+        if any(n in _ALPHA_BANKS for n in ftw_tensor_names(config.model_path, "experts_bank")):
+            problems.append("an expert format without global alpha vectors (nvfp4 marlin/b12x are not served from disk yet)")
+        if problems:
+            msg = "the NVMe expert tier needs " + "; ".join(problems)
+            if source == "disk":
+                raise ValueError(msg)
+            # auto never asked for the tier: say why it is unavailable and take the resident path
+            logger.info_rank0(f"{msg}; loading the banks ({total / 2**30:.1f} GiB) into RAM ({avail / 2**30:.1f} GiB available)")
+            return None
+        pool_bytes = host_pool_bytes(
+            config.moe_disk_pool, total_bank_bytes=total, avail_bytes=avail, staging_bytes=staging, pin_cap=pin_cap,
+        )
+        logger.info_rank0(
+            f"NVMe expert tier: banks {total / 2**30:.1f} GiB on disk, pool budget {pool_bytes / 2**30:.1f} GiB "
+            f"({pool_bytes // extents.bytes_per_expert} of {model_config.num_moe_layers * model_config.num_experts} experts), "
+            f"staging {staging / 2**30:.2f} GiB"
+        )
+        return extents, pool_bytes
+
+    def _init_disk_moe_cache(self, config: EngineConfig, method, disk_plan) -> OffloadMoeCache:
+        """The NVMe tier's cache: no resident banks, a pinned pool over the FTW file instead."""
+        from types import SimpleNamespace
+
+        from freetoken.moe.expert_pool import ExpertPool
+        from freetoken.moe.host_banks import HostResidency
+        from freetoken.moe.legacy_format import kind_kernel_for
+
+        extents, pool_bytes = disk_plan
+        model_config = config.model_config
+        E, L = model_config.num_experts, model_config.num_moe_layers
+        quant_format = extents.quant_format
+        kind, kernel = kind_kernel_for(quant_format) if quant_format is not None else (None, None)
+        if method is not None and kind is not None and (kind, kernel) != (method.kind, method.kernel.name):
+            raise ValueError(
+                f"expert banks were packed for {kind} / {kernel} but the model binds {method.kind} / {method.kernel.name}; reconvert or select that kernel"
+            )
+        # the sizing code reads row shapes off bank sources; one row per role stands in for them
+        banks = SimpleNamespace(
+            sources={role: [torch.empty((1, *shape), dtype=dtype)] for role, (shape, dtype) in extents.row_specs.items()},
+            quant_format=quant_format, gate_up_alpha=None, down_alpha=None,
+            layer_residency=[HostResidency.PINNED.value] * L, kind=kind, kernel=kernel,
+        )
+        self._moe_layer_slot_bytes = [extents.bytes_per_expert] * L
+        self._moe_pool_groups = [list(range(L))]
+        self._moe_expert_counts = None
+        self._moe_slot_limit = method.slot_limit() if method is not None else None
+        if config.moe_cache_mem is not None:
+            size = config.moe_cache_mem // extents.bytes_per_expert
+            object.__setattr__(config, "moe_cache_size", min(size, L * E, self._moe_slot_limit or size))
+        if config.moe_cache_auto:
+            size, pages, overlap = self._resolve_auto_moe_cache_size(config, banks, method)
+            object.__setattr__(config, "moe_cache_size", size)
+            object.__setattr__(config, "moe_prefill_overlap", overlap)
+            if config.num_page_override is None:
+                object.__setattr__(config, "num_page_override", pages)
+            logger.info_rank0(f"--moe-cache-auto resolved moe_cache_size={size} num_pages={pages} (prefill_overlap={overlap})")
+        _require_offload_cache_size(config.moe_cache_size, E)
+        if not config.moe_prefill_overlap or config.moe_cache_size < 2 * E:
+            raise ValueError(
+                "the NVMe expert tier prefills through the overlap double buffer; give the slot cache at least "
+                f"2 x num_experts = {2 * E} slots (--moe-cache-size) so prefill overlap stays on"
+            )
+        rows = pool_bytes // extents.bytes_per_expert
+        if rows < 3 * E:
+            # a prefill keeps up to two layers of pool rows protected while a decode step's rings
+            # still need victims; below three layers a ring could find no row to evict
+            raise ValueError(
+                f"the NVMe tier's host pool budget ({pool_bytes / 2**30:.1f} GiB) holds {rows} experts; it needs at least "
+                f"three layers' worth ({3 * E}, {3 * E * extents.bytes_per_expert / 2**30:.1f} GiB): raise --moe-disk-pool or free host RAM"
+            )
+        rows = min(rows, L * E)
+        layout = max_slots = None
+        if method is not None:
+            layout = None if method.kind is QuantKind.GGUF else method.layout()
+            max_slots = method.slot_limit()
+        cache = OffloadMoeCache(
+            num_layers=L, num_experts=E, cache_size=config.moe_cache_size, device=self.device,
+            cache_policy=config.moe_cache_policy, age_period=config.moe_cache_age_period,
+            freq_weight=config.moe_cache_freq_weight, prefill_overlap=config.moe_prefill_overlap,
+            prefill_hit_d2d=False, quant_format=quant_format, decode_target="gpu",
+            layout=layout, max_slots=max_slots, layer_order=model_config.moe_layer_order or None,
+        )
+        with _weight_load_context():
+            pool = ExpertPool(
+                extents, dict(extents.row_specs), rows=rows, device=self.device,
+                freq_weight=config.moe_cache_freq_weight, plan_slots=cache.src_indices.numel(),
+            )
+            pool.fill_initial()
+        cache.set_pool(pool)
+        cache.collect_stats = config.moe_collect_stats
+        layers = attach_offload_moe_cache(self.model, cache)
+        assert len(layers) == L
+        self.ctx.moe_offload_cache = cache
         self.moe_offload_cache = cache
         return cache
 
@@ -1328,6 +1597,8 @@ class Engine:
         cache = self.moe_offload_cache
         if cache is None:
             return moe_cache_size or 0, 0
+        if getattr(cache, "pool", None) is not None:
+            return cache.cache_size if moe_cache_size is None else moe_cache_size, cache.pool.bytes_per_row
         if moe_cache_size is None:
             target_moe = cache.cache_size
             nbytes = sum(c.numel() * c.element_size() for _, c in cache.banks)
@@ -1658,6 +1929,12 @@ class Engine:
         )
 
     def shutdown(self) -> None:
+        cache = getattr(self, "moe_offload_cache", None)
+        if cache is not None:
+            # the NVMe tier's threads spin on pinned memory the teardown below frees
+            for svc in (getattr(cache, "disk_service", None), getattr(cache, "prefill_stager", None)):
+                if svc is not None:
+                    svc.quiesce()
         self.graph_runner.destroy_cuda_graphs()
         destroy_parallel_state()
         torch.distributed.destroy_process_group()
@@ -1929,7 +2206,13 @@ def _bank_bytes(config: EngineConfig, method=None, layer_methods=None) -> int | 
     return ftw_bank_bytes(config.model_path) or bank_bytes_estimate(config.model_config, method, layer_methods)
 
 
-def _pin_hint(reserved: int) -> str:
+def _pin_hint(reserved: int, *, codec: bool = False) -> str:
+    if codec:
+        # --moe-cpu-layers cannot help here: the codec refuses it and pins every coded bank
+        return (
+            "drop --moe-expert-codec, which keeps every bank pinned in host RAM, so --moe-expert-source auto "
+            "can serve the banks from NVMe; or free host RAM"
+        )
     if _pin_budget_bytes(reserved) is None:
         return "the expert banks need more page-locked host RAM than this host has; free host RAM or serve a smaller model"
     return (
@@ -1948,8 +2231,33 @@ def _check_pin_budget(config: EngineConfig, *, reserved: int, bank_bytes: Callab
     if bank_bytes and bank_bytes > budget:
         raise ValueError(
             f"expert banks need {bank_bytes / 2**30:.1f} GiB of pinned host RAM but the pin budget is "
-            f"{budget / 2**30:.1f} GiB (WSL caps CUDA pinning; FREETOKEN_PIN_BUDGET_GB overrides); {hint or _pin_hint(reserved)}"
+            f"{budget / 2**30:.1f} GiB (WSL caps CUDA pinning; FREETOKEN_PIN_BUDGET_GB overrides); {hint or _pin_hint(reserved, codec=getattr(config, 'moe_expert_codec', 'none') != 'none')}"
         )
+
+
+def _check_expert_codec(config: EngineConfig, decode_target: str, cpu_layer_ids) -> None:
+    """Refuse --moe-expert-codec where no copy path can decode it, listing every unmet requirement."""
+    from freetoken.checkpoint.ftw import ftw_quant_format, is_ftw_checkpoint
+    from freetoken.moe.offload_cache import _FUSED_COPY
+
+    problems = []
+    if config.moe_strategy != "offload" or decode_target != "gpu" or cpu_layer_ids:
+        # the CPU executor and the hybrid backend read raw host rows
+        problems.append("GPU offload decode (--moe-strategy offload without --moe-cpu-layers)")
+    if not torch.cuda.is_available() or getattr(torch.version, "hip", None) is not None:
+        problems.append("a CUDA GPU (the decode-copy kernel is CUDA only)")
+    if config.use_dummy_weight:
+        problems.append("real weights (no --use-dummy-weight)")
+    with _weight_load_context():
+        fmt = ftw_quant_format(config.model_path) if config.model_path and is_ftw_checkpoint(config.model_path) else None
+    if fmt != "fp8_block":
+        problems.append("an fp8_block FTW checkpoint (convert with `ft checkpoint`)")
+    if not _FUSED_COPY:
+        problems.append("the fused copy (unset FREETOKEN_FUSED_COPY=0)")
+    if config.tp_info.size != 1:
+        problems.append("a single GPU (no tensor parallelism)")
+    if problems:
+        raise ValueError(f"--moe-expert-codec {config.moe_expert_codec} needs " + "; ".join(problems))
 
 
 def _auto_cpu_layers(config: EngineConfig, num_moe_layers: int, *, reserved: int = 0, method=None) -> frozenset[int]:
@@ -1995,6 +2303,7 @@ _DENSE_MOE_SETTINGS = {
     "moe_locked_max_fetch": 8,
     "moe_prefill_overlap": True,
     "moe_prefill_hit_d2d": False,
+    "moe_expert_codec": "none",
     "expert_load": "auto",
 }
 
@@ -2285,24 +2594,40 @@ def _adjust_config(config: EngineConfig):
         # does not apply. Only formats the resident path
         # can actually hold take this branch; the rest stay on offload as before.
         unified_memory = _is_unified_memory_gpu()
+        expert_codec = getattr(config, "moe_expert_codec", "none") != "none"
+        requires_slots = (
+            getattr(config, "moe_cache_policy", "lru") == "lrfu"
+            or getattr(config, "moe_expert_source", "auto") == "disk"
+            or getattr(config, "moe_prefetch", "off") != "off"
+            or getattr(config, "moe_forecaster", None)
+        )
         if unified_memory and _fused_resident_ok(model_config):
-            default_backend = "fused"
-            logger.info_rank0(
-                "Unified-memory GPU detected; auto-selecting 'fused' MoE strategy "
-                "(resident experts) instead of offload"
-            )
-            # the cache sizing flags get their own warning in the 'fused' block below
-            inert = [flag for flag, on in (
-                (f"--moe-cpu-layers={config.moe_cpu_layers}", config.moe_cpu_layers),
-                ("--moe-prefill-hit-d2d", config.moe_prefill_hit_d2d),
-                ("--disable-moe-prefill-overlap", not config.moe_prefill_overlap),
-            ) if on]
-            if inert:
-                logger.warning_rank0(
-                    f"Unified-memory GPU serves MoE experts resident; ignoring {', '.join(inert)} "
-                    "(use --moe-strategy offload to keep the offload flags)"
+            if expert_codec:
+                # an explicit codec only exists on the offload copies; keep the flag meaningful
+                logger.info_rank0(
+                    "Unified-memory GPU detected, but --moe-expert-codec decodes inside offload "
+                    "expert copies; staying on offload"
                 )
-                override("moe_cpu_layers", None)
+            elif requires_slots:
+                logger.info_rank0("Keeping GPU offload for the requested expert cache features")
+            else:
+                default_backend = "fused"
+                logger.info_rank0(
+                    "Unified-memory GPU detected; auto-selecting 'fused' MoE strategy "
+                    "(resident experts) instead of offload"
+                )
+                # the cache sizing flags get their own warning in the 'fused' block below
+                inert = [flag for flag, on in (
+                    (f"--moe-cpu-layers={config.moe_cpu_layers}", config.moe_cpu_layers),
+                    ("--moe-prefill-hit-d2d", config.moe_prefill_hit_d2d),
+                    ("--disable-moe-prefill-overlap", not config.moe_prefill_overlap),
+                ) if on]
+                if inert:
+                    logger.warning_rank0(
+                        f"Unified-memory GPU serves MoE experts resident; ignoring {', '.join(inert)} "
+                        "(use --moe-strategy offload to keep the offload flags)"
+                    )
+                    override("moe_cpu_layers", None)
         override("moe_strategy", default_backend)
         logger.info_rank0(f"Auto-selected MoE strategy: {config.moe_strategy}")
 
@@ -2325,6 +2650,13 @@ def _adjust_config(config: EngineConfig):
                 "No MoE cache sizing flag given; defaulting to --moe-cache-auto for "
                 f"auto-selected strategy {config.moe_strategy!r}"
             )
+
+    if is_moe and getattr(config, "moe_expert_codec", "none") != "none" and config.moe_strategy != "offload":
+        # 'fused' has no host banks to code; cpu and hybrid read the raw rows on the CPU
+        raise ValueError(
+            f"--moe-expert-codec {config.moe_expert_codec} decodes inside GPU offload expert copies; "
+            f"it needs --moe-strategy offload, got {config.moe_strategy!r}"
+        )
 
     if (
         is_moe

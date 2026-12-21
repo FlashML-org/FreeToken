@@ -245,6 +245,14 @@ def tokenize_worker(
                         swa_used_tokens=msg.swa_used_tokens,
                         swa_total_tokens=msg.swa_total_tokens,
                         gpu_mem_bytes=msg.gpu_mem_bytes,
+                        moe_calls=msg.moe_calls,
+                        moe_active=msg.moe_active,
+                        moe_missing=msg.moe_missing,
+                        moe_disk_rows=msg.moe_disk_rows,
+                        moe_staged_rows=msg.moe_staged_rows,
+                        moe_disk_bytes=msg.moe_disk_bytes,
+                        moe_promotions=msg.moe_promotions,
+                        moe_prefetched=msg.moe_prefetched,
                         timings=msg.timings,
                     )
                     for msg, reply in zip(detokenize_msg, replies, strict=True)

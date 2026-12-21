@@ -98,6 +98,16 @@ def test_batch_memcpy_probe_waits_for_current_stream():
 
 @CUDA
 @BATCH_API
+def test_batch_memcpy_probe_passes_behind_a_busy_stream():
+    from freetoken.kernel.batch_memcpy import load_batch_memcpy
+
+    # decode kernels still queued when a prefill starts: the probe's zero fill waits behind them
+    torch.cuda._sleep(200_000_000)
+    load_batch_memcpy()
+
+
+@CUDA
+@BATCH_API
 def test_prefill_hit_d2d_matches_sources():
     cache, sources = _make_cache()
     # layer 1 residents: two real hits in the hit region, one expert stuck in a

@@ -275,7 +275,14 @@ def test_compute_cache_pools_reads_load_time_allocations():
         "num_mamba_slots": 64,
         "swa_page_size": 0,
         "num_swa_pages": 0,
+        "moe_host_pool_slots": 0,
+        "moe_host_pool_bytes": 0,
+        "moe_expert_source": "ram",
     }
+    # the NVMe tier: the resolved source and the pool geometry ride the same ack
+    eng.moe_offload_cache = SimpleNamespace(cache_size=700, bank_caches={}, pool=SimpleNamespace(rows=5140, bytes_per_row=4096))
+    pools = compute_cache_pools(eng)
+    assert (pools["moe_expert_source"], pools["moe_host_pool_slots"], pools["moe_host_pool_bytes"]) == ("disk", 5140, 5140 * 4096)
 
 
 def test_compute_cache_pools_zero_for_missing_pools():
@@ -289,6 +296,9 @@ def test_compute_cache_pools_zero_for_missing_pools():
         "num_mamba_slots": 0,
         "swa_page_size": 0,
         "num_swa_pages": 0,
+        "moe_host_pool_slots": 0,
+        "moe_host_pool_bytes": 0,
+        "moe_expert_source": None,
     }
 
 

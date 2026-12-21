@@ -190,6 +190,17 @@ class HostBank:
         For buffers that are done being read (the converter). No-op for born-pinned banks: registered pages cannot be dropped."""
         if self._pinned:
             return
+        # the lazy buffer is a MAP_SHARED anonymous mapping (Python's mmap default), so its pages
+        # belong to a shmem object that MADV_DONTNEED only unmaps from this process; MADV_REMOVE
+        # punches the hole that frees them, the difference between converting a bank set larger
+        # than RAM and the OOM killer stopping the converter at RAM
+        remove = getattr(mmap, "MADV_REMOVE", None)
+        if remove is not None:
+            try:
+                self._buf.madvise(remove)
+                return
+            except OSError:
+                pass  # not a shmem-backed mapping on this platform; fall through
         self._buf.madvise(mmap.MADV_DONTNEED)
 
     def lock(self) -> None:
