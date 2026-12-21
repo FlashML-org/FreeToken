@@ -58,6 +58,9 @@ class ExpertBanks:
     stored: Interval | None = None
     # the residency plan holding DEFERRED layers' banks, for host_banks.probe_pin; None when nothing was deferred
     deferred_plan: object | None = None
+    # --moe-expert-codec: the coded rows (moe.expert_codec.CodedBanks) of the banks whose
+    # ``sources`` entries are storage-free placeholders; None when every bank is raw
+    codec: object | None = None
 
 
 def _dummy_fill(role: str, tensor: torch.Tensor) -> None:
@@ -353,6 +356,7 @@ def load_expert_banks(
     chunk: int = _PARALLEL_CHUNK,
     layer_sink=None,
     layer_residency: list[str] | None = None,
+    codec: str | None = None,
     resident: bool = False,
     layer_methods: list | None = None,
 ) -> ExpertBanks:
@@ -380,6 +384,9 @@ def load_expert_banks(
     ``layer_residency``: per-layer ``HostResidency`` labels applied at settle time -- explicitly on the FTW fast path, ambiently (``requested_residency``) in the slow-path providers.
     Applied labels are echoed on ``ExpertBanks.layer_residency``; a loader that settles some other way leaves it ``None`` (CPU-layer decode still works on pinned banks, it just saves no pin quota).
 
+    ``codec`` (``--moe-expert-codec``) codes the fp8 weight banks while they load; only the FTW
+    path supports it, because the other providers pin the raw banks as they fill them.
+
     ``resident`` (with ``method``): the banks land on ``device`` for the resident 'fused' experts; no host bank outlives the load.
 
     ``layer_methods`` (one bound method per MoE layer) serves experts of several formats: each
@@ -391,18 +398,21 @@ def load_expert_banks(
     if mixed and layer_residency is not None:
         raise ValueError("experts of several formats do not support --moe-cpu-layers")
     if resident:
-        assert method is not None and layer_sink is None and layer_residency is None
+        # resident banks are GPU tensors the slot cache never copies, so a codec has nothing to code
+        assert method is not None and layer_sink is None and layer_residency is None and codec is None
     if model_path and is_ftw_checkpoint(model_path) and not dummy:
         if resident:
             banks = load_ftw_banks_to_device(model_path, num_layers=model_config.num_moe_layers, device=device, workers=workers, chunk=chunk)
         else:
             banks = load_ftw_banks(
                 model_path, num_layers=model_config.num_moe_layers, workers=workers, chunk=chunk,
-                layer_residency=layer_residency,
+                layer_residency=layer_residency, codec=codec,
             )
         if banks is not None:
             logger.info_rank0(f"expert banks: FTW fast path (FTW checkpoint {model_path})")
             return banks
+    if codec is not None:
+        raise ValueError(f"--moe-expert-codec {codec} needs an FTW checkpoint (convert it with `ft checkpoint`) and real weights")
 
     if parallel and not _PARALLEL_READER_SUPPORTED:
         logger.warning_rank0(

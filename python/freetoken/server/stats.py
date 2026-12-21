@@ -37,6 +37,16 @@ class StatsTracker:
         self.swa_used_tokens = 0
         self.swa_total_tokens = 0
         self.vram_bytes = 0
+        # Expert slot-cache counters from the last finished reply that carried them
+        # (cumulative since the cache last reset its stats). 0 until one arrives.
+        self.moe_calls = 0
+        self.moe_active = 0
+        self.moe_missing = 0
+        self.moe_disk_rows = 0
+        self.moe_staged_rows = 0
+        self.moe_disk_bytes = 0
+        self.moe_promotions = 0
+        self.moe_prefetched = 0
 
     @property
     def active(self) -> int:
@@ -74,6 +84,17 @@ class StatsTracker:
             self.swa_total_tokens = reply.swa_total_tokens
         if getattr(reply, "gpu_mem_bytes", 0) > 0:
             self.vram_bytes = reply.gpu_mem_bytes
+        if getattr(reply, "moe_calls", 0) > 0:  # finished replies of an offload MoE with stats on
+            self.moe_calls = reply.moe_calls
+            self.moe_active = reply.moe_active
+            self.moe_missing = reply.moe_missing
+        if getattr(reply, "moe_disk_bytes", 0) > 0:  # the NVMe tier stamps these with stats off too
+            self.moe_disk_rows = reply.moe_disk_rows
+            self.moe_staged_rows = reply.moe_staged_rows
+            self.moe_disk_bytes = reply.moe_disk_bytes
+            self.moe_promotions = reply.moe_promotions
+        if getattr(reply, "moe_prefetched", 0):
+            self.moe_prefetched = reply.moe_prefetched
         if getattr(reply, "finished", False):
             uid = getattr(reply, "uid", None)
             if uid in self._inflight:
@@ -126,9 +147,54 @@ def _swa_page_size(config: Any) -> int:
     return spec.page_size if spec is not None else 1
 
 
+def _moe_cache_block(state: Any, tr: StatsTracker) -> dict | None:
+    """Policy, size and cumulative admission counters of the expert slot cache; None for a
+    model without routed experts. The rates are None until a finished request has stamped
+    counters (stats off, or nothing served yet). Slot count resolves like cache_geometry:
+    last rebuild, then the ready ack, then the configured size."""
+    from .model_meta import moe_cache_size, moe_total_experts
+
+    config = state.config
+    if moe_total_experts(config) <= 0:
+        return None
+    last = getattr(state, "last_rebuild", None) or {}
+    pools = getattr(state, "cache_pools", None) or {}
+    slots = last.get("moe_cache_size")
+    if slots is None:
+        slots = int(pools.get("moe_cache_size", 0) or 0) or moe_cache_size(config)
+    calls, active, missing = tr.moe_calls, tr.moe_active, tr.moe_missing
+    policy = getattr(config, "moe_cache_policy", None)
+    return {
+        "policy": policy,
+        "slots": int(slots or 0),
+        "age_period": getattr(config, "moe_cache_age_period", None) if policy == "lrfu" else None,
+        "freq_weight": getattr(config, "moe_cache_freq_weight", None) if policy == "lrfu" else None,
+        "calls": calls,
+        "active": active,
+        "missing": missing,
+        "active_per_call": (active / calls) if calls else None,
+        "missing_per_call": (missing / calls) if calls else None,
+        "miss_rate": (missing / active) if active else None,
+        # NVMe expert tier: demand misses read from disk on a decode step's critical path and
+        # their share of the GPU misses; rows staged for prefill layers; rows the background
+        # promoter landed; disk_bytes covers all three
+        "expert_source": pools.get("moe_expert_source") or getattr(config, "moe_expert_source", None),
+        "disk_rows": tr.moe_disk_rows,
+        "staged_rows": tr.moe_staged_rows,
+        "disk_bytes": tr.moe_disk_bytes,
+        "promotions": tr.moe_promotions,
+        "disk_rate": (tr.moe_disk_rows / missing) if missing else None,
+        # experts copied ahead of their layer by --moe-prefetch router (hits when they were routed)
+        "prefetch": getattr(config, "moe_prefetch", None),
+        "prefetched": tr.moe_prefetched,
+        "expert_codec": getattr(config, "moe_expert_codec", None),
+    }
+
+
 def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
     """Full /v1/stats doc. throughput is 0 when idle; kv/mamba/swa are null
-    when their total is 0 (owned-KV / non-hybrid / non-SWA). kv and swa share one shape:
+    when their total is 0 (owned-KV / non-hybrid / non-SWA); moe_cache is null for a model
+    without routed experts. kv and swa share one shape:
     pages + the pool's own page_size (tokens = pages x page_size). gpus: the engine's GPU as
     [{index, name, uuid, total_bytes}] (the primary rank's; a list so TP can extend it), []
     until the readiness meta arrives."""
@@ -159,6 +225,7 @@ def build_stats(state: Any, p95_ms: int, ttft_mean_ms: int) -> dict:
         "kv": kv,
         "mamba": mamba,
         "swa": swa,
+        "moe_cache": _moe_cache_block(state, tr),
         "vram_bytes": tr.vram_bytes,
         "gpus": list(getattr(state, "gpus", None) or []),
         "throughput": {

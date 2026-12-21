@@ -47,7 +47,10 @@ dependencies = [
     "huggingface_hub>=1.5,<2",
     "msgpack>=1.1,<2",
     "modelscope>=1.37,<2",
-    "numpy>=2.0,<3",
+    # the expert codec's encoder (moe/expert_codec.py)
+    "numba>=0.67,<1",
+    # ceiling: numba needs numpy<2.5
+    "numpy>=2.0,<2.5",
     "openai>=2.0,<3",
     "partial-json-parser>=0.2,<1",
     "pillow>=10,<13",

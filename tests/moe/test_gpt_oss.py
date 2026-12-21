@@ -1,12 +1,13 @@
 """gpt-oss mxfp4 MoE tests: kernel numerics (vs dequant reference) + offload
 movement (bit-identical vs running the same kernel directly on the banks).
 
-Lean suite — five gates:
+Lean suite, six gates:
   1. fused routing == softmax-topk-renorm
   2. split-K decode kernel == dequant reference
   3. _t prefill kernel == dequant reference
   4. offload decode == direct split-K, *under real LRU eviction* (ledger transparency)
   5. offload prefill (overlap=True) runs + == direct _t  (begin_prefill crash guard)
+  6. offload forward passes its router logits on to routed_forward (routing forecaster)
 """
 
 import pytest
@@ -278,3 +279,18 @@ def test_offload_prefill_overlap_matches_reference(M, tp1):
     )
     max_diff = (out_overlap - out_ref).abs().max().item()
     assert torch.equal(out_overlap, out_ref), f"overlap prefill differs; max_diff={max_diff}"
+
+
+@CUDA
+def test_offload_forward_hands_its_router_logits_to_routed_forward(monkeypatch, tp1):
+    """A hidden or hybrid routing forecaster reads the logits routed_forward receives."""
+    import freetoken.models.gpt_oss.moe as gm
+
+    c = _tiny_config()
+    layer = _offload_layer(c, 0, None)
+    seen = {}
+    monkeypatch.setattr(gm, "_route", lambda lg, k: (torch.ones(lg.shape[0], k), torch.zeros(lg.shape[0], k, dtype=torch.int32)))
+    monkeypatch.setattr(layer, "routed_forward", lambda h, tw, ti, router_logits=None: seen.setdefault("lg", router_logits))
+    lg = torch.randn(3, c.num_experts)
+    layer.forward(torch.randn(3, c.hidden_size), lg)
+    assert seen["lg"] is lg

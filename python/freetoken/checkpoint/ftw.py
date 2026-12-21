@@ -55,6 +55,8 @@ DEFAULT_SHARD_LIMIT = 8 << 30  # 8 GiB; must be a multiple of ALIGN
 _SHARD_FMT = "freetoken-{:05d}.ftw"
 _DEFAULT_CHUNK = 8 << 20
 _BANK_CONCURRENCY = 4
+# raw layers held for encoding at once under --moe-expert-codec (each up to one layer's bank)
+_CODEC_SCRATCH = 3
 _ALPHA_NAMES = ("gate_up_alpha", "down_alpha")
 # Per-layer expert-bank entry name (converter streaming path, see checkpoint/convert.py):
 # each layer of a bank is its own FTW tensor instead of one flat [num_layers*E, ...] region.
@@ -311,22 +313,7 @@ class FTWReader:
     def _pieces(self, global_off: int, nbytes: int):
         """Yield (file, file_off, dest_off, length) covering [global_off, +nbytes),
         split at shard boundaries. All file_off/dest_off are ALIGN-aligned."""
-        dest_off = 0
-        remaining = nbytes
-        pos = global_off
-        for sh in self.shards:
-            s0, s1 = sh["global_off"], sh["global_off"] + sh["nbytes"]
-            if pos >= s1 or remaining <= 0:
-                continue
-            if pos < s0:  # regions are contiguous; a gap means a corrupt index
-                raise ValueError("FTW gap / misordered shards")
-            take = min(remaining, s1 - pos)
-            yield sh["file"], pos - s0, dest_off, take
-            pos += take
-            dest_off += take
-            remaining -= take
-        if remaining:
-            raise ValueError("tensor range exceeds FTW shards")
+        return _shard_pieces(self.shards, global_off, nbytes)
 
     def read_into(self, dest: memoryview, entry: dict, *, workers: int = 8,
                   chunk: int = _DEFAULT_CHUNK) -> None:
@@ -489,7 +476,7 @@ def _split_bank_entries(reader: FTWReader, path: str, num_layers: int):
 
 def load_ftw_banks(
     path: str, *, num_layers: int, workers: int = 8, chunk: int = _DEFAULT_CHUNK,
-    layer_residency: list[str] | None = None,
+    layer_residency: list[str] | None = None, codec: str | None = None,
 ):
     """Reconstruct the offload :class:`ExpertBanks` from the FTW's ``experts_bank``
     entries, on the per-layer host bank contract (one ``[num_experts, ...]``
@@ -519,6 +506,12 @@ def load_ftw_banks(
     Alphas (``gate_up_alpha``/``down_alpha``) stay flat ``[num_layers*num_experts]``
     vectors, unaffected by the row split (fixed GPU residency; see
     ``cache_budget.expert_bytes_per_slot``).
+
+    ``codec`` (``"exp-huffman"``) codes the fp8 weight banks as they load: each per-layer
+    entry is read into a small ring of unpinned scratch buffers, encoded
+    (:mod:`freetoken.moe.expert_codec`) and only the coded rows are pinned, so the raw fp8
+    bytes are never all resident. The coded roles come back as storage-free placeholders in
+    ``sources`` and the rows on ``ExpertBanks.codec``.
     """
     from freetoken.moe.host_banks import (
         HostBank, HostResidency, PinPipeline, alloc_banks, born_pinned_default,
@@ -551,6 +544,34 @@ def load_ftw_banks(
     alpha_specs = {e["name"]: (tuple(e["shape"]), _dtype_of(e["dtype"])) for e in alpha_entries}
     alpha_hb = alloc_banks(alpha_specs)
 
+    from freetoken.moe.legacy_format import canonical_role
+
+    coded_bases: set[str] = set()
+    if codec is not None:
+        from freetoken.moe.expert_codec import CODEC_NAME, CODED_ROLES
+
+        if reader.meta("layer_quant_formats") is not None:
+            reader.close()
+            raise ValueError("--moe-expert-codec requires uniform expert banks")
+        if codec != CODEC_NAME:
+            reader.close()
+            raise ValueError(f"unknown expert codec {codec!r} (known: {CODEC_NAME})")
+        if any(r != HostResidency.PINNED.value for r in residency):
+            reader.close()
+            raise ValueError("--moe-expert-codec needs every layer's banks pinned (no --moe-cpu-layers)")
+        if any(canonical_role(e["name"]) in CODED_ROLES for e in flat_entries):
+            reader.close()
+            raise ValueError(f"{path!r} stores its expert banks in the old flat layout; reconvert it with "
+                             "`ft checkpoint` to serve it with --moe-expert-codec")
+        coded_bases = {
+            base for base, by_layer in per_layer_groups.items()
+            if canonical_role(base) in CODED_ROLES
+            and all(_dtype_of(e["dtype"]) == torch.float8_e4m3fn for e in by_layer.values())
+        }
+        if not coded_bases:
+            reader.close()
+            raise ValueError(f"--moe-expert-codec {codec} codes fp8 e4m3 weight banks; {path!r} has none")
+
     # Row banks: one padded-window HostBank per (name, layer_id) for the flat layout, plus
     # how to carve the real [num_experts, *row_shape] tensor out of its head; ``None`` marks
     # a per-layer entry (direct view, no carving needed).
@@ -580,8 +601,12 @@ def load_ftw_banks(
             row_view_args[name].append((head_pad, layer_bytes, num_experts, tuple(row_shape), dtype))
             row_jobs.append((name, bank, win_off, win_end - win_off, layer_bytes, layer_id))
 
+    coded_jobs = []  # (name, entry, layer_id) -- per-layer layout, read into scratch and encoded
     num_experts = next((e["shape"][0] for by_layer in per_layer_groups.values() for e in by_layer.values()), None)
     for base, by_layer in per_layer_groups.items():
+        if base in coded_bases:
+            coded_jobs += [(base, by_layer[layer_id], layer_id) for layer_id in range(num_layers)]
+            continue
         row_hb[base] = []
         row_view_args[base] = []
         for layer_id in range(num_layers):
@@ -597,11 +622,22 @@ def load_ftw_banks(
             layer_jobs.append((base, bank, e, layer_id))
 
     total_bytes = sum(e["nbytes"] for e in bank_entries)
-    bar = byte_bar(total_bytes, "Loading expert banks (FTW)")
+    bar = byte_bar(total_bytes, "Loading expert banks (FTW)" + (f", {codec}" if codec else ""))
+
+    coded_out: dict[str, list] = {base: [None] * num_layers for base in coded_bases}
+    scratch = None
+    if coded_jobs:
+        import queue
+
+        # a bounded ring: at most this many raw layers are resident while they are encoded
+        scratch = queue.SimpleQueue()
+        biggest = max(e["nbytes"] for _b, e, _l in coded_jobs)
+        for _ in range(min(_CODEC_SCRATCH, len(coded_jobs))):
+            scratch.put(HostBank((_align_up(biggest),), torch.uint8, backing="mmap"))
 
     # Jobs are per (bank, layer) -- many small reads, so a wider pool; each bank pins
     # as its read completes, overlapping cudaHostRegister with the remaining reads.
-    n_jobs = len(alpha_entries) + len(row_jobs) + len(layer_jobs)
+    n_jobs = len(alpha_entries) + len(row_jobs) + len(layer_jobs) + len(coded_jobs)
     try:
         with PinPipeline() as pins:
 
@@ -624,10 +660,26 @@ def load_ftw_banks(
                 pins.submit(bank, residency[layer_id])
                 bar.update(entry["nbytes"])
 
+            def _read_coded(job):
+                from freetoken.moe.expert_codec import encode_bank
+
+                base, entry, layer_id = job
+                buf = scratch.get()
+                try:
+                    reader.read_into(buf.memoryview(), entry, workers=workers, chunk=chunk)
+                    raw = buf.tensor[:entry["nbytes"]].view(torch.float8_e4m3fn).view(*entry["shape"])
+                    coded = encode_bank(raw)
+                finally:
+                    scratch.put(buf)
+                pins.submit(coded.host, residency[layer_id])
+                coded_out[base][layer_id] = coded
+                bar.update(entry["nbytes"])
+
             with ThreadPoolExecutor(min(max(_BANK_CONCURRENCY, 16), max(n_jobs, 1))) as ex:
                 futures = [ex.submit(_read_alpha, e) for e in alpha_entries]
                 futures += [ex.submit(_read_row, job) for job in row_jobs]
                 futures += [ex.submit(_read_layer, job) for job in layer_jobs]
+                futures += [ex.submit(_read_coded, job) for job in coded_jobs]
                 for f in futures:
                     f.result()
     finally:
@@ -651,9 +703,18 @@ def load_ftw_banks(
             views.append(raw.view(num_experts, *row_shape) if row_shape else raw.view(num_experts))
         sources[name] = views
 
-    from freetoken.moe.legacy_format import canonical_role, kind_kernel_for
+    from freetoken.moe.legacy_format import kind_kernel_for
     from freetoken.moe.expert_banks import ExpertBanks
 
+    coded_banks = None
+    if coded_out:
+        from freetoken.moe.expert_codec import CodedBanks
+
+        coded_banks = CodedBanks({canonical_role(base): per_layer for base, per_layer in coded_out.items()})
+        sources.update(coded_banks.placeholders())
+        if scratch is not None:
+            while not scratch.empty():
+                scratch.get().release()
     # the file names the banks the legacy way; the quant_format tag names the (kind, kernel) they were packed for
     sources = {canonical_role(name): views for name, views in sources.items()}
     quant_format = reader.meta("quant_format")
@@ -699,7 +760,7 @@ def load_ftw_banks(
     layer_formats = reader.meta("layer_quant_formats")
     return ExpertBanks(
         quant_format, sources, **alpha_kw,
-        layer_residency=applied, kind=kind, kernel=kernel,
+        layer_residency=applied, kind=kind, kernel=kernel, codec=coded_banks,
         layer_tags=layer_formats, layer_formats=layer_formats,
     )
 
@@ -769,8 +830,138 @@ def load_ftw_banks_to_device(path: str, *, num_layers: int, device: torch.device
     return ExpertBanks(quant_format, sources, **alphas, kind=kind, kernel=kernel)
 
 
+# ============================== expert extents ==============================
+_BOUNCE_SPAN = 32 * ALIGN  # ExpertStore's kBounceSpan (row_store_ext.cpp)
+
+
+class RowExtent:
+    """Where one role's rows of one layer live on disk: ``file_index`` into
+    :attr:`ExpertExtents.paths`, the entry's file offset, its byte length, the row length and
+    the expert count. ``direct`` rows are page multiples and can be read straight into a
+    page-aligned destination; the rest bounce through the page-aligned span around the row."""
+
+    __slots__ = ("role", "layer", "file_index", "file_off", "entry_len", "row_bytes", "num_experts", "direct")
+
+    def __init__(self, role, layer, file_index, file_off, entry_len, row_bytes, num_experts):
+        self.role, self.layer = role, layer
+        self.file_index, self.file_off, self.entry_len = file_index, file_off, entry_len
+        self.row_bytes, self.num_experts = row_bytes, num_experts
+        self.direct = row_bytes % ALIGN == 0
+
+    def row(self, expert: int) -> tuple[int, int, int]:
+        """``(file_index, file_off, row_bytes)`` of one expert's row."""
+        if not 0 <= expert < self.num_experts:
+            raise IndexError(f"expert {expert} outside [0, {self.num_experts}) for {self.role} layer {self.layer}")
+        return self.file_index, self.file_off + expert * self.row_bytes, self.row_bytes
+
+
+class ExpertExtents:
+    """Random-access addressing of expert rows in an FTW checkpoint, from the index alone.
+
+    Only the per-layer bank layout the converter writes today is accepted: one entry per
+    (bank, layer), 4096-aligned, never split across shards, so every row is at a fixed
+    offset inside one shard file. A flat-layout file (older converters) raises with a
+    reconvert hint. Bank names are mapped to canonical roles; alphas are not rows and are
+    left out. ``bytes_per_expert`` sums the row bytes over roles, the unit a host pool or a
+    disk budget is sized in."""
+
+    REQUEST_DIRECT = 0
+    REQUEST_BOUNCE = 1
+
+    def __init__(self, path: str, *, num_layers: int):
+        from freetoken.moe.legacy_format import canonical_role
+
+        with open(os.path.join(path, INDEX_NAME)) as f:
+            index = json.load(f)
+        assert index.get("format") == FORMAT_TAG, f"not a {FORMAT_TAG}: {path}"
+        self.dir = path
+        self.num_layers = num_layers
+        self.quant_format = index.get("quant_format")
+        shards = sorted(index["shards"], key=lambda s: s["global_off"])
+        self.paths = [os.path.join(path, sh["file"]) for sh in shards]
+        rows = [t for t in index["tensors"] if t["kind"] == "experts_bank" and t["name"] not in _ALPHA_NAMES]
+        if not rows:
+            raise ValueError(f"{path!r} holds no expert banks")
+        groups: dict[str, dict[int, dict]] = {}
+        for e in rows:
+            m = _LAYER_ENTRY_RE.match(e["name"])
+            if m is None:
+                raise ValueError(
+                    f"{path!r}: expert bank {e['name']!r} uses the flat row layout; the NVMe "
+                    "expert tier needs per-layer entries, reconvert with `ft checkpoint`"
+                )
+            groups.setdefault(canonical_role(m.group("base")), {})[int(m.group("layer"))] = e
+        self.extents: dict[tuple[str, int], RowExtent] = {}
+        self.row_specs: dict[str, tuple[tuple[int, ...], torch.dtype]] = {}  # role -> (row shape, dtype)
+        self.roles: tuple[str, ...] = tuple(groups)
+        experts = None
+        for role, by_layer in groups.items():
+            if sorted(by_layer) != list(range(num_layers)):
+                raise ValueError(f"{path!r}: bank {role!r} has layers {sorted(by_layer)}, expected range({num_layers})")
+            for layer, e in sorted(by_layer.items()):
+                num_experts, *row_shape = e["shape"]
+                row_bytes = (math.prod(row_shape) if row_shape else 1) * _elsize(_dtype_of(e["dtype"]))
+                assert num_experts * row_bytes == e["nbytes"], (role, layer, e["nbytes"])
+                if row_bytes % ALIGN and row_bytes > _BOUNCE_SPAN - ALIGN:
+                    raise ValueError(
+                        f"{path!r}: bank {role!r} rows are {row_bytes} bytes, neither a page multiple "
+                        "nor small enough to bounce; the NVMe tier cannot read them"
+                    )
+                if experts is None:
+                    experts = num_experts
+                elif experts != num_experts:
+                    raise ValueError(f"{path!r}: bank {role!r} layer {layer} has {num_experts} experts, others {experts}")
+                # the pool row is sized from layer 0, and a direct read does not know its destination's size
+                spec = (tuple(row_shape), _dtype_of(e["dtype"]))
+                prev = self.row_specs.setdefault(role, spec)
+                if prev != spec:
+                    raise ValueError(f"{path!r}: bank {role!r} layer {layer} rows are {spec}, layer 0's are {prev}")
+                pieces = list(_shard_pieces(shards, e["global_off"], e["nbytes"]))
+                if len(pieces) != 1:
+                    raise ValueError(f"{path!r}: bank {role!r} layer {layer} spans shards; per-layer entries never do")
+                file, file_off, _dest_off, _length = pieces[0]
+                assert file_off % ALIGN == 0, (role, layer, file_off)  # writer invariant
+                self.extents[(role, layer)] = RowExtent(
+                    role, layer, self.paths.index(os.path.join(path, file)), file_off, e["nbytes"], row_bytes, num_experts,
+                )
+        self.num_experts = experts
+        self.bytes_per_expert = sum(self.extents[(r, 0)].row_bytes for r in self.roles)
+
+    def extent(self, role: str, layer: int) -> RowExtent:
+        return self.extents[(role, layer)]
+
+    def row_spec(self, role: str) -> tuple[tuple[int, ...], torch.dtype]:
+        """``(row_shape, dtype)`` of one role's rows, as the GPU slot cache stores them."""
+        return self.row_specs[role]
+
+    def request(self, role: str, layer: int, expert: int, dst_addr: int) -> tuple[int, int, int, int, int]:
+        """One ``ExpertStore`` request row ``(file, off, len, dst, mode)`` for an expert row."""
+        ext = self.extents[(role, layer)]
+        file, off, length = ext.row(expert)
+        return file, off, length, dst_addr, self.REQUEST_DIRECT if ext.direct else self.REQUEST_BOUNCE
+
+
+def _shard_pieces(shards: list[dict], global_off: int, nbytes: int):
+    """``(file, file_off, dest_off, length)`` pieces of a global range split at shard boundaries."""
+    dest_off, remaining, pos = 0, nbytes, global_off
+    for sh in shards:
+        s0, s1 = sh["global_off"], sh["global_off"] + sh["nbytes"]
+        if pos >= s1 or remaining <= 0:
+            continue
+        if pos < s0:  # regions are contiguous; a gap means a corrupt index
+            raise ValueError("FTW gap / misordered shards")
+        take = min(remaining, s1 - pos)
+        yield sh["file"], pos - s0, dest_off, take
+        pos += take
+        dest_off += take
+        remaining -= take
+    if remaining:
+        raise ValueError("tensor range exceeds FTW shards")
+
+
 __all__ = [
     "INDEX_NAME", "FORMAT_TAG", "FORMAT_VERSION", "ALIGN", "DEFAULT_SHARD_LIMIT",
     "is_ftw_checkpoint", "ftw_tensor_names", "FTWWriter", "FTWReader",
     "iter_ftw_weights", "load_ftw_banks", "load_ftw_banks_to_device", "layer_bank_entry_name",
+    "ExpertExtents", "RowExtent",
 ]

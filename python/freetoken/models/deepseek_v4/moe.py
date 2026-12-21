@@ -123,14 +123,18 @@ class DSV4OffloadMoELayer(OffloadMoELayer):
         # streaming buffers disown their borrowed slots on invalidation.
         cache = self.offload_cache
         assert cache is not None
+        # both paths below see the raw ids here, so every layer is recorded once per call
+        self._observe_prefill(hidden_states, topk_weights, topk_ids)
         # unpinned (LOCKED) layers must take the base materialize path: their copy_missing is the whole-layer pageable branch with position == expert id, which ensure_experts's LRU slot remap would contradict (the GEMM would gather other experts' weights)
         # one threshold for all layers (the smallest pool): with overlap prefill, the layers of a chunk must all stream or all take the slot path
         if (
             hidden_states.shape[0] * self.top_k >= min(self.num_experts, *cache.pool_sizes)
             or cache.is_unpinned_layer(self.layer_id)
         ):
-            return super()._prefill_routed(hidden_states, topk_weights, topk_ids)
+            return self._stream_prefill(hidden_states, topk_weights, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)  # in-place expert-id -> slot
+        if cache.disk_service is not None:
+            cache.disk_service.ring(self.layer_id)  # disk misses land in the pool before the copy
         cache.copy_missing()
         if cache.collect_stats:
             cache.record_decode_stats(self.layer_id)

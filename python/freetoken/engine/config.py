@@ -70,6 +70,26 @@ class EngineConfig:
     moe_cache_split: str = "equal"
     kv_reserve_tokens: int = 8192  # KV floor for --moe-cache-auto; small by design (MoE-priority)
     moe_cache_policy: str = "lru"
+    # lrfu only: calls per layer between halvings of the expert frequency counters
+    moe_cache_age_period: int = 128
+    # lrfu only: admission calls of recency one decayed activation count is worth when picking
+    # victims (one decode token is one call per MoE layer)
+    moe_cache_freq_weight: int = 32
+    # NVMe expert tier: "auto" serves experts from the FTW file through a pinned host pool when
+    # the banks exceed the host budget, "disk" forces it, "ram" is the resident-bank path
+    moe_expert_source: str = "auto"
+    # host pool size for the NVMe tier: bytes ("64G") or a fraction of the expert set (0.5); None = auto
+    moe_disk_pool: str | None = None
+    # Try the next router on the current input. A larger copy budget can
+    # saturate PCIe even when it cuts the number of demand misses.
+    moe_prefetch: str = "off"
+    moe_prefetch_candidates: int = 12
+    moe_prefetch_budget: int = 1
+    # Compress FP8 exponents in host RAM and decode them during the GPU copy.
+    moe_expert_codec: str = "none"
+    # Add beta times the predicted reuse probability to LRFU recency, in tokens.
+    moe_forecaster: str | None = None
+    moe_forecast_beta: float = 32.0
     moe_prefill_overlap: bool = True
     # Prefill hit/miss split: serve cache-resident experts D2D during prefill
     # prefetch instead of re-streaming the full layer over PCIe. Needs CUDA >= 13.0

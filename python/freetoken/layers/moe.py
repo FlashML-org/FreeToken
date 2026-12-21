@@ -3,6 +3,7 @@ from typing import TYPE_CHECKING, Iterator, Tuple
 
 import torch
 from freetoken.core import get_global_ctx
+from freetoken.moe.trace import recorder as routing_trace_recorder
 from freetoken.distributed import (
     SINGLE_GROUP,
     ParallelGroup,
@@ -223,6 +224,8 @@ class OffloadMoELayer(MoELayer):
             prefix=prefix,
         )
         self.offload_cache: OffloadMoeCache | None = None
+        # this call's router logits for the forecaster and trace hooks, which pop them
+        self._router_logits: torch.Tensor | None = None
 
     @property
     def skips_inactive_slots(self) -> bool:
@@ -246,6 +249,7 @@ class OffloadMoELayer(MoELayer):
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,
         topk_ids: torch.Tensor,
+        router_logits: torch.Tensor | None = None,
         *,
         reduce: bool = True,
     ) -> torch.Tensor:
@@ -258,10 +262,16 @@ class OffloadMoELayer(MoELayer):
 
         ``hidden_states`` may also be overwritten by the expert kernel. Compute
         shared branches that need the original input before calling this method.
+
+        ``router_logits`` are optional plain ``[n, num_experts]`` router logits for the
+        routing forecaster and the trace recorder; without them a hidden or hybrid
+        forecaster is refused.
+
         ``reduce=False`` returns this rank's partial sum, for a caller that adds a shared
         expert's partial before one all-reduce.
         """
         self._check_routes(topk_ids, topk_weights)
+        self._stash_router_logits(router_logits)
         ctx = get_global_ctx()
         if ctx.batch.is_prefill:
             out = self._prefill_routed(hidden_states, topk_weights, topk_ids)
@@ -280,6 +290,7 @@ class OffloadMoELayer(MoELayer):
             topk=self.top_k,
             renormalize=self.renormalize,
         )
+        self._stash_router_logits(router_logits)
         self._check_routes(topk_ids, topk_weights)
         return self._decode_routed(hidden_states, topk_weights, topk_ids)
 
@@ -294,8 +305,17 @@ class OffloadMoELayer(MoELayer):
             topk=self.top_k,
             renormalize=self.renormalize,
         )
+        self._stash_router_logits(router_logits)
         self._check_routes(topk_ids, topk_weights)
         return self._prefill_routed(hidden_states, topk_weights, topk_ids)
+
+    def _stash_router_logits(self, router_logits: torch.Tensor | None) -> None:
+        # kept only while a hook reads them, and popped by it: a captured forward's logits live
+        # in the graph pool and must not outlive the forward
+        cache = self.offload_cache
+        rec = routing_trace_recorder()
+        wanted = (cache is not None and cache.forecaster is not None) or (rec is not None and rec.logits)
+        self._router_logits = router_logits if wanted else None
 
     # ------------------------------------------------------------------
     # Data movement -- one decision tree for every quant format (the banks
@@ -321,6 +341,12 @@ class OffloadMoELayer(MoELayer):
         pinned host memory, run the GEMV on the worker pool via host nodes, ship the
         result back. The GPU slot cache is untouched (topk_ids keep their raw expert
         ids), so no ``ensure_experts``/``copy_missing`` here."""
+        router_logits, self._router_logits = self._router_logits, None
+        rec = routing_trace_recorder()
+        if rec is not None:  # FREETOKEN_TRACE_DIR: routing traces for a forecaster (moe/trace.py)
+            rec.record("decode", self.layer_id, self.offload_cache.num_layers if self.offload_cache is not None else 0,
+                       get_global_ctx().batch.input_ids, hidden_states, topk_weights, topk_ids,
+                       router_logits=router_logits)
         cache = self.offload_cache
         assert cache is not None
         if cache.is_cpu_layer(self.layer_id):
@@ -332,8 +358,25 @@ class OffloadMoELayer(MoELayer):
             return executor.decode(self.layer_id, hidden_states, topk_weights, topk_ids)
         if cache.decode_target == "hybrid":
             return self._decode_hybrid(cache, hidden_states, topk_weights, topk_ids)
+        forecaster = cache.forecaster
+        if forecaster is not None:
+            if self.layer_id == 0:
+                forecaster.step(get_global_ctx().batch.input_ids)  # before the first admission
+            forecaster.record(self.layer_id, hidden_states, router_logits, topk_ids)
         cache.ensure_experts(self.layer_id, topk_ids)
+        prefetcher = cache.prefetcher
+        if cache.disk_service is not None:
+            if prefetcher is not None:
+                # the coordinator serving this ring may reuse pool rows, including the ones the
+                # prefetch copy into this layer's slots reads: land that copy first
+                prefetcher.wait(self.layer_id)
+            cache.disk_service.ring(self.layer_id)  # disk misses land in the pool before the copy
         cache.copy_missing()
+        if prefetcher is not None:
+            # next layer's likely experts copy on a side stream behind this GEMM; this
+            # layer's own prefetched slots (issued one layer ago) must land before it reads them
+            prefetcher.issue(self.layer_id, hidden_states)
+            prefetcher.wait(self.layer_id)
         return self._expert_gemm(
             cache,
             hidden_states,
@@ -403,6 +446,35 @@ class OffloadMoELayer(MoELayer):
         return executor.decode_sync(pending, add_to=gpu_routed)
 
     def _prefill_routed(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> torch.Tensor:
+        self._observe_prefill(hidden_states, topk_weights, topk_ids)
+        return self._stream_prefill(hidden_states, topk_weights, topk_ids)
+
+    def _observe_prefill(
+        self,
+        hidden_states: torch.Tensor,
+        topk_weights: torch.Tensor,
+        topk_ids: torch.Tensor,
+    ) -> None:
+        """Hand this prefill call's routing to the trace recorder and the routing forecaster,
+        once per layer and before any path rewrites the ids into slot ids."""
+        router_logits, self._router_logits = self._router_logits, None
+        cache = self.offload_cache
+        rec = routing_trace_recorder()
+        if rec is not None:  # FREETOKEN_TRACE_DIR: routing traces for a forecaster (moe/trace.py)
+            rec.record("prefill", self.layer_id, cache.num_layers if cache is not None else 0,
+                       get_global_ctx().batch.input_ids, hidden_states, topk_weights, topk_ids,
+                       router_logits=router_logits)
+        if cache is not None and cache.forecaster is not None:
+            # batch 1: the prompt tail seeds the first decode step's routing history
+            cache.forecaster.record_prefill(self.layer_id, get_global_ctx().batch.reqs[0].uid,
+                                            hidden_states, router_logits, topk_ids)
+
+    def _stream_prefill(
         self,
         hidden_states: torch.Tensor,
         topk_weights: torch.Tensor,

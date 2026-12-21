@@ -95,12 +95,23 @@ See [models.md](models.md#moe-strategies) for what each strategy does, [performa
 | `--moe-cache-scope` | unified | `unified`: one LRU pool of slots per expert quant (quant type and bank layout), so all MoE layers share one pool when they share a quant format; `per-layer`: each layer has its own pool. `per-layer` does not combine with `--moe-strategy cpu` or `--moe-cpu-layers` |
 | `--moe-cache-split` | equal | How the pools share the slots: `equal` (in proportion to their layer counts), or `profile:<path>`: every pool keeps `top_k` slots and the rest go to the most used experts in the profile's per-layer expert counts. With `offload`, a pool smaller than the expert count lowers `--max-running-requests` to its slots / top_k |
 | `--kv-reserve-tokens` | 8192 | KV token floor reserved before `--moe-cache-auto` fills experts |
+| `--moe-cache-policy` | lru | Use `lru` or, for offload, `lrfu`. LRFU gives frequently used experts a recency bonus. See [#174](https://github.com/FlashML-org/FreeToken/issues/174). |
+| `--moe-cache-age-period` | 128 | With LRFU, halve each layer’s frequency counts after this many calls to that layer (1–16384). |
+| `--moe-cache-freq-weight` | 32 | Each decayed activation adds this many admission steps to the eviction key (0–65536). At 0, only recency counts unless a forecaster is enabled. |
+| `--moe-prefetch` | off | With LRFU, `router` runs the next router early and copies likely misses while the current expert GEMM runs. The next layer still makes its own routing decision. |
+| `--moe-prefetch-candidates` | 12 | Consider this many of the next router’s highest-scoring predictions. |
+| `--moe-prefetch-budget` | 1 | Copy at most this many missing experts ahead per layer. A larger budget can lower the miss rate and still slow down decode if the copies outlast the GEMM. |
+| `--moe-expert-codec` | none | Use `exp-huffman` to compress FP8 exponents in host RAM. The GPU restores the original bytes during each copy. Requires an `fp8_block` FTW checkpoint and single-GPU offload without `--moe-cpu-layers` or disk storage. |
+| `--moe-forecaster` | off | Path to a [routing predictor](../benchmarks/expert_forecaster/README.md). Requires LRFU, batch size 1 and single-GPU offload without `--moe-cpu-layers`. |
+| `--moe-forecast-beta` | 32 | Recency bonus in tokens for a forecast probability of 1. A probability of 0.5 gives half that bonus. |
+| `--moe-expert-source` | auto | Use pinned host banks (`ram`) or keep the FTW checkpoint on NVMe and cache hot rows in RAM (`disk`). Disk requires LRFU, offload and prefill overlap. `auto` checks the pin budget and leaves a 5% RAM margin. |
+| `--moe-disk-pool` | auto | For disk offload, specify bytes with a K/M/G suffix (`64G`) or a fraction of the expert set (`0.5`). `auto` subtracts prefill staging and 10% headroom from available RAM, then applies the pin budget. |
 | `--moe-cpu-threads` | physical cores, fewer under a cgroup CPU quota | CPU worker threads for the cpu/hybrid executor |
 | `--moe-cpu-layers` | all on GPU | With `offload`/`hybrid`: which MoE layers decode on CPU (`3,7,11`, a count, a fraction, or `auto`). `auto` is for hosts that cap CUDA pinned memory (Windows/WSL): it pins layers from the middle out until CUDA refuses one and OS-locks the rest (`FREETOKEN_PIN_BUDGET_GB` and FTW checkpoints lock from a size estimate instead), see [models.md](models.md#hosts-that-cap-pinned-memory-wsl); every value needs an expert format the CPU executor serves (bf16, fp8_block, mxfp8, nvfp4, mxfp4, GGUF on x86 CPUs, except gpt-oss GGUF files whose per-expert biases decode on the GPU only) |
 | `--moe-hybrid-max-fetch` | auto | With `hybrid`: max experts fetched over PCIe per layer per step; rest computed on CPU |
 | `--moe-locked-fetch` | auto | With `hybrid` and locked layers: share of a locked layer's misses fetched per step into its GPU slots through pinned staging. Auto takes p / (2p + c) from the `ft bench bw` row of the layer's kind (at most 1 per step without a row); 0 = locked layers decode on CPU only |
 | `--moe-locked-max-fetch` | 8 | Most experts a locked layer fetches per step; sizes the staging (that many rows of the widest expert, per bank) |
-| `--moe-collect-stats` | off | Log decode MoE stats with each decode log line: hit rate, and per layer-step the misses, experts fetched and experts computed on CPU, for pinned, locked and CPU-only layers |
+| `--moe-collect-stats` | off | Log cache hits, misses, fetches and CPU expert counts during decode. Read cumulative counters under `moe_cache` in `GET /v1/stats`. |
 | `--moe-prefill-hit-d2d` | off | Prefill: copy cache-hit experts device-side, stream only misses (CUDA >= 13) |
 | `--disable-moe-prefill-overlap` | overlap on | Disable the two-buffer prefill copy overlap |
 
