@@ -260,10 +260,10 @@ def tap_next_layer_inputs(model):
         cls, by_id = type(layers[0]), {id(layers[i + 1]): i for i in TAPS}
         original = cls.forward
 
-        def wrapped(self, hidden, batch):
+        def wrapped(self, hidden, batch, *args, **kwargs):
             if (i := by_id.get(id(self))) is not None:
                 taps_ref[i][: hidden.shape[0], : hidden.shape[1]].copy_(hidden)
-            return original(self, hidden, batch)
+            return original(self, hidden, batch, *args, **kwargs)
 
     cls.forward = wrapped
 
@@ -674,7 +674,7 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
     kwargs = {"attention_backend": backend, "cuda_graph_max_bs": 4 if graphs else 0, "moe_strategy": "fused", "family": family}
     if family == "gemma4":
         kwargs["norm_ones"] = True
-    if family == "inkling2":
+    if family in ("inkling2", "qwen4_exp"):
         kwargs["dtype"] = "bfloat16"
     if family in ("gemma4", "inkling2") and algorithm == "oracle":
         # a window shorter than each prompt, evicted every two tokens: the verify rows, the rollback and the frees all run
