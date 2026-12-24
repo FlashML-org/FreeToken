@@ -261,6 +261,78 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
     torch.testing.assert_close(indices, expected)
 
 
+@requires_cuda
+@pytest.mark.parametrize("q_lens", [[37, 1, 16, 19], [5, 70, 3]])
+@pytest.mark.parametrize("tile_size", [4, 16])
+@pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-keys", "fp8-keys"])
+@pytest.mark.parametrize("sliced", [False, True], ids=["full", "mid-chunk"])
+@pytest.mark.parametrize("min_scored", [0, 36], ids=["all-scored", "min-scored"])
+def test_ragged_prefill_tile_map_matches_per_row_bitwise(q_lens: list[int], tile_size: int, index_fp8: bool, sliced: bool, min_scored: int):
+    from freetoken.kernel.triton.qsa.score import build_prefill_tile_map, qsa_mqa_paged
+
+    device = torch.device("cuda")
+    torch.manual_seed(123)
+    generator = torch.Generator(device=device).manual_seed(123)
+    bs = len(q_lens)
+    index_heads = 4
+    seq_len_list = [q_len + 128 * (i + 1) for i, q_len in enumerate(q_lens)]
+    max_len = max(seq_len_list)
+    pages_per_req = -(-max_len // PAGE_SIZE)
+    total_pages = bs * pages_per_req
+    block_table = torch.randperm(total_pages, device=device).reshape(bs, pages_per_req).to(torch.int32)
+    qo_indptr_cpu = torch.tensor([0] + q_lens, dtype=torch.int32).cumsum(0)
+    total_rows = int(qo_indptr_cpu[-1].item())
+    q = torch.randn(total_rows, index_heads, INDEX_DIM, device=device, dtype=torch.bfloat16, generator=generator)
+    cache = torch.randn(total_pages, CMP_PAGE, 1, INDEX_DIM, device=device, dtype=torch.bfloat16, generator=generator)
+    if index_fp8:
+        q, cache = q.to(torch.float8_e4m3fn).view(torch.uint8), cache.to(torch.float8_e4m3fn).view(torch.uint8)
+    token_to_req = torch.repeat_interleave(
+        torch.arange(bs, device=device, dtype=torch.int32),
+        torch.tensor(q_lens, device=device, dtype=torch.int32),
+    )
+    query_positions = torch.cat([
+        torch.arange(seq_len_list[i] - q_lens[i], seq_len_list[i], device=device, dtype=torch.int32)
+        for i in range(bs)
+    ])
+    seq_lens = torch.tensor(seq_len_list, device=device, dtype=torch.int32)
+    columns = pages_per_req * CMP_PAGE
+
+    ts_cpu, tc_cpu = build_prefill_tile_map(qo_indptr_cpu, tile_size=tile_size)
+    ts_dev, tc_dev = ts_cpu.to(device), tc_cpu.to(device)
+    if sliced:
+        t0 = 1
+        start = int(ts_cpu[t0].item())
+        end = int(ts_cpu[-1].item() + tc_cpu[-1].item())
+        t_slice = slice(t0, len(ts_cpu))
+    else:
+        start, end = 0, total_rows
+        t_slice = slice(0, len(ts_cpu))
+    chunk = slice(start, end)
+    rows = end - start
+
+    ref_logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=device)
+    ref_visible = torch.empty(rows, dtype=torch.int32, device=device)
+    qsa_mqa_paged(
+        q[chunk], cache, block_table, token_to_req[chunk], query_positions[chunk],
+        seq_lens, RATIO, ref_logits, ref_visible, rows_per_request=1, min_scored=min_scored,
+    )
+
+    got_logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=device)
+    got_visible = torch.empty(rows, dtype=torch.int32, device=device)
+    qsa_mqa_paged(
+        q[chunk], cache, block_table, token_to_req[chunk], query_positions[chunk],
+        seq_lens, RATIO, got_logits, got_visible,
+        min_scored=min_scored,
+        tile_starts=ts_dev[t_slice], tile_counts=tc_dev[t_slice], row_offset=start,
+        row_tile_size=tile_size,
+    )
+
+    assert torch.equal(got_visible, ref_visible)
+    written = (ref_visible.unsqueeze(1) > min_scored) & (torch.arange(columns, device=device) < ref_visible.unsqueeze(1))
+    assert not got_logits[written].isnan().any()
+    assert torch.equal(got_logits[written].view(torch.int32), ref_logits[written].view(torch.int32))
+
+
 # --------------------------------------------------------------------------------------
 # Prepare (kernel/triton/qsa/prepare.py)
 # --------------------------------------------------------------------------------------
