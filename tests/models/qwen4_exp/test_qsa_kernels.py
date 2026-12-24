@@ -266,7 +266,8 @@ def test_top_blocks_and_expansion_match_vllm_reference(length: int, bs: int, tor
 @pytest.mark.parametrize("tile_size", [4, 16])
 @pytest.mark.parametrize("index_fp8", [False, True], ids=["bf16-keys", "fp8-keys"])
 @pytest.mark.parametrize("sliced", [False, True], ids=["full", "mid-chunk"])
-def test_ragged_prefill_tile_map_matches_per_row_bitwise(q_lens: list[int], tile_size: int, index_fp8: bool, sliced: bool):
+@pytest.mark.parametrize("min_scored", [0, 36], ids=["all-scored", "min-scored"])
+def test_ragged_prefill_tile_map_matches_per_row_bitwise(q_lens: list[int], tile_size: int, index_fp8: bool, sliced: bool, min_scored: int):
     from freetoken.kernel.triton.qsa.score import build_prefill_tile_map, qsa_mqa_paged
 
     device = torch.device("cuda")
@@ -313,7 +314,7 @@ def test_ragged_prefill_tile_map_matches_per_row_bitwise(q_lens: list[int], tile
     ref_visible = torch.empty(rows, dtype=torch.int32, device=device)
     qsa_mqa_paged(
         q[chunk], cache, block_table, token_to_req[chunk], query_positions[chunk],
-        seq_lens, RATIO, ref_logits, ref_visible, rows_per_request=1,
+        seq_lens, RATIO, ref_logits, ref_visible, rows_per_request=1, min_scored=min_scored,
     )
 
     got_logits = torch.full((rows, columns), float("nan"), dtype=torch.float32, device=device)
@@ -321,12 +322,13 @@ def test_ragged_prefill_tile_map_matches_per_row_bitwise(q_lens: list[int], tile
     qsa_mqa_paged(
         q[chunk], cache, block_table, token_to_req[chunk], query_positions[chunk],
         seq_lens, RATIO, got_logits, got_visible,
+        min_scored=min_scored,
         tile_starts=ts_dev[t_slice], tile_counts=tc_dev[t_slice], row_offset=start,
         row_tile_size=tile_size,
     )
 
     assert torch.equal(got_visible, ref_visible)
-    written = torch.arange(columns, device=device) < ref_visible.unsqueeze(1)
+    written = (ref_visible.unsqueeze(1) > min_scored) & (torch.arange(columns, device=device) < ref_visible.unsqueeze(1))
     assert not got_logits[written].isnan().any()
     assert torch.equal(got_logits[written].view(torch.int32), ref_logits[written].view(torch.int32))
 

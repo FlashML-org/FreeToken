@@ -186,11 +186,20 @@ def device_capability(device_index: int) -> tuple[int, int]:
     return props.major, props.minor
 
 
-def prefill_tile_size(num_heads: int, device_index: int | None = None) -> int:
-    """Query rows per ragged prefill tile: 16 on sm_80+, or N=16 fill on pre-Ampere to avoid register spills."""
-    if device_index is not None and device_capability(device_index)[0] < 8:
-        heads_p = triton.next_power_of_2(num_heads)
-        return max(1, min(MAX_ROWS_PER_REQUEST, triton.cdiv(16, heads_p)))
+def prefill_tile_size(
+    num_heads: int,
+    device_index: int | None = None,
+    *,
+    index_fp8: bool = False,
+) -> int:
+    """Query rows per ragged prefill tile: 16 on sm_80+, or N=16 fill where wider tiles spill registers."""
+    if torch.version.hip is None and torch.cuda.is_available():
+        idx = torch.cuda.current_device() if device_index is None else device_index
+        major = device_capability(idx)[0]
+        # Pre-Ampere lacks register headroom for N=64; Hopper fp8 stays at 2 warps to avoid wgmma.
+        if major < 8 or (major == 9 and index_fp8):
+            heads_p = triton.next_power_of_2(num_heads)
+            return max(1, min(MAX_ROWS_PER_REQUEST, triton.cdiv(16, heads_p)))
     return MAX_ROWS_PER_REQUEST
 
 
@@ -251,6 +260,8 @@ def qsa_mqa_paged(
     if has_tile_map:
         if tile_starts is None or tile_counts is None or tile_starts.ndim != 1 or tile_starts.shape != tile_counts.shape:
             raise ValueError("QSA tile_starts and tile_counts must be 1-D tensors of matching shape")
+        if not tile_starts.is_contiguous() or not tile_counts.is_contiguous():
+            raise ValueError("QSA tile_starts and tile_counts must be contiguous")
         if rows_per_request != 1:
             raise ValueError("QSA tile map cannot be combined with rows_per_request > 1")
         if not 1 <= row_tile_size <= MAX_ROWS_PER_REQUEST:
@@ -275,8 +286,9 @@ def qsa_mqa_paged(
         tiles_per_program, programs_per_sm = 8, PREFILL_PROGRAMS_PER_SM
     chunks = triton.cdiv(columns, BLOCK_N * tiles_per_program)
     programs = min(chunks, triton.cdiv(programs_per_sm * sm_count(q.device.index), groups))
-    # Keep 2 warps on Hopper so fp8 avoids wgmma; 4 warps on other GPUs cuts spills/latency on wider tiles.
-    warps = 4 if (has_tile_map and device_capability(q.device.index)[0] != 9) else 2
+    # Keep 2 warps on Hopper fp8 so it avoids wgmma; 4 warps elsewhere cuts spills/latency on wider tiles.
+    is_hopper_fp8 = fp8 and torch.version.hip is None and device_capability(q.device.index)[0] == 9
+    warps = 4 if (has_tile_map and not is_hopper_fp8) else 2
     pdl = pdl_enabled()
     _qsa_mqa_paged_kernel[(groups, programs)](
         q,
@@ -313,14 +325,13 @@ def qsa_mqa_paged(
         BLOCK_D=BLOCK_D,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
-        ROWS=rows,
+        ROWS=row_slots if has_tile_map else rows,
         ROW_SLOTS=row_slots,
         HEADS_P=heads_p,
         COMPRESS_RATIO=compress_ratio,
         FP8=fp8,
         USE_PDL=pdl,
         HAS_TILE_MAP=has_tile_map,
-        # with more warps Hopper takes wgmma, whose fp8 accumulation is not exact
         num_warps=warps,
         **({"launch_pdl": True} if pdl else {}),
     )

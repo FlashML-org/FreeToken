@@ -250,20 +250,22 @@ def test_verify_after_rejected_rows_compresses_like_decode():
 
 
 @requires_cuda
-def test_row_chunked_scoring_matches_one_chunk(monkeypatch):
+@pytest.mark.parametrize("lengths", [[600], [250, 37, 1, 312]], ids=["single", "ragged"])
+def test_row_chunked_scoring_matches_one_chunk(lengths, monkeypatch):
     """The scoring workspace bound splits long prefills into row chunks."""
     import freetoken.attention.qsa_sparse as qsa_sparse
 
     config = parsed_config()
     fixture = Fixture(config, num_pages=64)
     attn = fixture.layer(QSA_LAYER)
-    length = 600
-    x = _inputs(fixture, [length])[0]
-    whole = attn.forward(x, fixture.batch([fixture.req(0, 0, length)], "prefill"))
+    inputs = _inputs(fixture, lengths)
+    x = torch.cat(inputs)
+    whole = attn.forward(x, fixture.batch([fixture.req(i, 0, n) for i, n in enumerate(lengths)], "prefill"))
 
     columns = fixture.page_table.shape[1] // config.qwen4_args.index_ratio
     monkeypatch.setattr(qsa_sparse, "_LOGITS_WORKSPACE_BYTES", 64 * columns * 4)
-    chunked = attn.forward(x, fixture.batch([fixture.req(1, 0, length)], "prefill"))
+    offset = len(lengths)
+    chunked = attn.forward(x, fixture.batch([fixture.req(offset + i, 0, n) for i, n in enumerate(lengths)], "prefill"))
     assert torch.equal(chunked, whole)
 
 

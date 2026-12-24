@@ -246,7 +246,9 @@ class QSASparseAttnBackend(BaseAttnBackend):
             if md.rows_per_req == 1 and md.max_extend_len > 1:
                 from freetoken.kernel.triton.qsa.score import build_prefill_tile_map, prefill_tile_size
 
-                tile_size = prefill_tile_size(self.index_heads, self.device.index)
+                tile_size = prefill_tile_size(
+                    self.index_heads, self.device.index, index_fp8=self.kvcache.index_fp8
+                )
                 if tile_size > 1:
                     ts_cpu, tc_cpu = build_prefill_tile_map(qo_indptr, tile_size=tile_size)
                     md.tile_size = tile_size
