@@ -3,7 +3,7 @@
 Tiny hybrid models with dummy weights, served end to end through the scheduler: qwen3_5 (GatedDeltaNet + attention) and qwen4_exp (GatedDeltaNet + QSA, PLE, hyper-connections). The drafts come from a stub proposer, so this pins the target side alone; a second run drafts with a DFlash 2 draft of random weights, whose wrong drafts must leave the target's output alone through its ring, window and graphs; a third drafts with the target's own MTP layer of random weights, which needs the tiny target materialized as a real checkpoint since MTP rejects dummy weights.
 A gemma4 target runs the same contract on a windowed KV pool: its oracle case asserts the out-of-window frees and the verify rollback fired, and its mtp case drafts from a tiny gemma4-assistant GGUF, which keeps no KV and reads the target's through the read-only view; a random-weight variant of that assistant then checks every replayed draft against the eager draft computed on the same inputs, since the identity ignores them.
 An inkling2 target runs the oracle contract on a windowed KV pool whose per-token short-convolution rows a verify step widens and rolls back, in bf16, the dtype its attention kernels take.
-A verify row and a decode step run different GEMM and attention shapes, so their logits can differ by an ulp: the runs may part at a near tie, and the test checks they part only there, in ulps of the run's own dtype. Each family runs in fp16, which keeps such ties rarer than bf16 (3 fewer mantissa bits), except inkling2, whose kernels take bf16; fan-in scaled dummy weights keep the activations O(1), so ulp noise does not grow through the layers.
+A verify row and a decode step run different GEMM and attention shapes, so their logits can differ by an ulp: the runs may part at a near tie, and the test checks they part only there, in ulps of the run's own dtype. Each family runs in fp16, which keeps such ties rarer than bf16 (3 fewer mantissa bits), except inkling2 and qwen4_exp, whose kernels take bf16; fan-in scaled dummy weights keep the activations O(1), so ulp noise does not grow through the layers.
 """
 
 import importlib.util
@@ -260,10 +260,10 @@ def tap_next_layer_inputs(model):
         cls, by_id = type(layers[0]), {id(layers[i + 1]): i for i in TAPS}
         original = cls.forward
 
-        def wrapped(self, hidden, batch):
+        def wrapped(self, hidden, batch, *args, **kwargs):
             if (i := by_id.get(id(self))) is not None:
                 taps_ref[i][: hidden.shape[0], : hidden.shape[1]].copy_(hidden)
-            return original(self, hidden, batch)
+            return original(self, hidden, batch, *args, **kwargs)
 
     cls.forward = wrapped
 
@@ -674,7 +674,7 @@ def test_verify_steps_reproduce_greedy_decode(tmp_path, plain_runs, monkeypatch,
     kwargs = {"attention_backend": backend, "cuda_graph_max_bs": 4 if graphs else 0, "moe_strategy": "fused", "family": family}
     if family == "gemma4":
         kwargs["norm_ones"] = True
-    if family == "inkling2":
+    if family in ("inkling2", "qwen4_exp"):
         kwargs["dtype"] = "bfloat16"
     if family in ("gemma4", "inkling2") and algorithm == "oracle":
         # a window shorter than each prompt, evicted every two tokens: the verify rows, the rollback and the frees all run
