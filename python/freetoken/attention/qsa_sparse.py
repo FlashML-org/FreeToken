@@ -102,6 +102,13 @@ class QSASparseMetadata(BaseAttnMetadata):
     # mrope only, built once per forward: row r of the caches is token r's [cos | sin] (queries) or its group start's (keys)
     q_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
     k_rope_cache:     torch.Tensor | None = None  # [T, rotary_dim] float32
+    # Ragged prefill tile map, cached per forward across QSA layers when rows_per_req == 1 and max_extend_len > 1.
+    tile_starts:      torch.Tensor | None = None  # [num_q_tiles] int32
+    tile_counts:      torch.Tensor | None = None  # [num_q_tiles] int32
+    tile_size:        int = 1
+    tile_ranges:      tuple[int, list[tuple[int, int, int, int]]] | None = None  # (rows_per_chunk, [(start, end, t0, t1)])
+    tile_starts_cpu:  torch.Tensor | None = None  # [num_q_tiles] int32 cpu pinned
+    tile_counts_cpu:  torch.Tensor | None = None  # [num_q_tiles] int32 cpu pinned
     q_index:          torch.Tensor | None = None  # [T, index_heads, index_head_dim], the current layer's normed+roped index queries
     # fmt: on
 
@@ -236,6 +243,16 @@ class QSASparseAttnBackend(BaseAttnBackend):
             md.seq_lens = kv_len.to(self.device, non_blocking=True)
             md.ring_slots = table_idx.to(self.device, non_blocking=True)
             md.block_table = self._block_table(md.ring_slots.to(torch.int64))
+            if md.rows_per_req == 1 and md.max_extend_len > 1:
+                from freetoken.kernel.triton.qsa.score import build_prefill_tile_map, prefill_tile_size
+
+                tile_size = prefill_tile_size(self.index_heads, self.device.index)
+                if tile_size > 1:
+                    ts_cpu, tc_cpu = build_prefill_tile_map(qo_indptr, tile_size=tile_size)
+                    md.tile_size = tile_size
+                    md.tile_starts_cpu, md.tile_counts_cpu = ts_cpu, tc_cpu
+                    md.tile_starts = ts_cpu.to(self.device, non_blocking=True)
+                    md.tile_counts = tc_cpu.to(self.device, non_blocking=True)
         # Decode addressing is DEFERRED: a graph-bound step stages it into the static
         # buffers (prepare_for_replay), an eager step snapshots at the first QSA layer.
 
@@ -426,8 +443,32 @@ class QSASparseAttnBackend(BaseAttnBackend):
         group = md.rows_per_req
         select = self._block_topk_kernel
         rows_per_chunk = max(group, _LOGITS_WORKSPACE_BYTES // max(columns * 4, 1) // group * group)
-        for start in range(0, rows, rows_per_chunk):
-            end = min(start + rows_per_chunk, rows)
+        use_tiles = False
+        if md.tile_starts is not None and md.tile_counts is not None and md.tile_starts_cpu is not None and md.tile_counts_cpu is not None:
+            if rows_per_chunk >= md.tile_size:
+                use_tiles = True
+                if md.tile_ranges is None or md.tile_ranges[0] != rows_per_chunk:
+                    ts_list = md.tile_starts_cpu.tolist()
+                    tc_list = md.tile_counts_cpu.tolist()
+                    ranges: list[tuple[int, int, int, int]] = []
+                    t0 = 0
+                    while t0 < len(ts_list):
+                        start_row = ts_list[t0]
+                        end_row = start_row + tc_list[t0]
+                        t1 = t0 + 1
+                        while t1 < len(ts_list) and (ts_list[t1] + tc_list[t1] - start_row) <= rows_per_chunk:
+                            end_row = ts_list[t1] + tc_list[t1]
+                            t1 += 1
+                        ranges.append((start_row, end_row, t0, t1))
+                        t0 = t1
+                    md.tile_ranges = (rows_per_chunk, ranges)
+                chunk_plan = md.tile_ranges[1]
+        if not use_tiles:
+            chunk_plan = [
+                (start, min(start + rows_per_chunk, rows), 0, 0)
+                for start in range(0, rows, rows_per_chunk)
+            ]
+        for start, end, t0, t1 in chunk_plan:
             chunk = slice(start, end)
             logits = self._scratch("logits", end - start, columns, dtype=torch.float32)
             visible = self._scratch("visible", end - start, dtype=torch.int32)
@@ -443,6 +484,10 @@ class QSASparseAttnBackend(BaseAttnBackend):
                 visible,
                 rows_per_request=group,
                 min_scored=self.block_topk if select is not None else 0,
+                tile_starts=md.tile_starts[t0:t1] if use_tiles else None,
+                tile_counts=md.tile_counts[t0:t1] if use_tiles else None,
+                row_offset=start if use_tiles else 0,
+                row_tile_size=md.tile_size if use_tiles else 1,
             )
             if select is not None:
                 select(

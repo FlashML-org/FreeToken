@@ -45,6 +45,8 @@ def _qsa_mqa_paged_kernel(
     k_cache_ptr,
     page_table_ptr,
     token_to_req_ptr,
+    tile_starts_ptr,
+    tile_counts_ptr,
     query_positions_ptr,
     sequence_lengths_ptr,
     visible_blocks_ptr,
@@ -58,6 +60,7 @@ def _qsa_mqa_paged_kernel(
     stride_table_req,
     stride_table_page,
     stride_logits_row,
+    row_offset,
     num_rows,
     num_columns,
     num_pages,
@@ -78,11 +81,17 @@ def _qsa_mqa_paged_kernel(
     COMPRESS_RATIO: tl.constexpr,
     FP8: tl.constexpr,
     USE_PDL: tl.constexpr,
+    HAS_TILE_MAP: tl.constexpr,
 ) -> None:
-    # One program scores ROWS consecutive rows of one request, so each key tile is loaded once for all of them.
-    row0 = tl.program_id(0) * ROWS
+    # One program scores up to ROWS consecutive rows of one request, so each key tile is loaded once for all of them.
+    if HAS_TILE_MAP:
+        row0 = tl.load(tile_starts_ptr + tl.program_id(0)) - row_offset
+        tile_len = tl.load(tile_counts_ptr + tl.program_id(0))
+    else:
+        row0 = tl.program_id(0) * ROWS
+        tile_len = ROWS
     slots = tl.arange(0, ROW_SLOTS)
-    slot_valid = slots < ROWS
+    slot_valid = slots < tile_len
     rows = row0 + slots
     dims = tl.arange(0, BLOCK_D)
     request = tl.load(token_to_req_ptr + row0)
@@ -115,7 +124,7 @@ def _qsa_mqa_paged_kernel(
     n = tl.arange(0, ROW_SLOTS * HEADS_P)
     n_slot = n // HEADS_P
     n_head = n % HEADS_P
-    n_valid = (n_slot < ROWS) & (n_head < NUM_HEADS)
+    n_valid = (n_slot < tile_len) & (n_head < NUM_HEADS)
     query = tl.load(
         q_ptr
         + (row0 + n_slot)[None, :] * stride_q_row
@@ -171,6 +180,38 @@ def _qsa_mqa_paged_kernel(
         tl.extra.cuda.gdc_launch_dependents()
 
 
+@functools.cache
+def device_capability(device_index: int) -> tuple[int, int]:
+    props = torch.cuda.get_device_properties(device_index)
+    return props.major, props.minor
+
+
+def prefill_tile_size(num_heads: int, device_index: int | None = None) -> int:
+    """Query rows per ragged prefill tile: 16 on sm_80+, or N=16 fill on pre-Ampere to avoid register spills."""
+    if device_index is not None and device_capability(device_index)[0] < 8:
+        heads_p = triton.next_power_of_2(num_heads)
+        return max(1, min(MAX_ROWS_PER_REQUEST, triton.cdiv(16, heads_p)))
+    return MAX_ROWS_PER_REQUEST
+
+
+def build_prefill_tile_map(
+    qo_indptr_cpu: torch.Tensor,
+    tile_size: int = MAX_ROWS_PER_REQUEST,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Split ragged requests into tiles of at most ``tile_size`` rows, never crossing a request boundary."""
+    starts: list[int] = []
+    counts: list[int] = []
+    indptr = qo_indptr_cpu.tolist()
+    for a, b in zip(indptr, indptr[1:]):
+        for s in range(a, b, tile_size):
+            starts.append(s)
+            counts.append(min(tile_size, b - s))
+    return (
+        torch.tensor(starts, dtype=torch.int32, pin_memory=True),
+        torch.tensor(counts, dtype=torch.int32, pin_memory=True),
+    )
+
+
 def qsa_mqa_paged(
     q: torch.Tensor,
     k_cache: torch.Tensor,
@@ -184,10 +225,15 @@ def qsa_mqa_paged(
     score_scale: float | None = None,
     rows_per_request: int = 1,
     min_scored: int = 0,
+    tile_starts: torch.Tensor | None = None,
+    tile_counts: torch.Tensor | None = None,
+    row_offset: int = 0,
+    row_tile_size: int = MAX_ROWS_PER_REQUEST,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Compute QSA scores directly from a paged compressed-key cache.
 
     With ``rows_per_request`` > 1 the rows come in groups of that many consecutive rows of one request, and each group shares its key loads.
+    With ``tile_starts`` / ``tile_counts`` (ragged prefill), each program scores one tile of up to ``MAX_ROWS_PER_REQUEST`` rows within a single request.
     A group whose rows all see at most ``min_scored`` blocks is not scored; ``visible_blocks`` is written for every row.
     """
 
@@ -201,31 +247,44 @@ def qsa_mqa_paged(
         raise ValueError("QSA request mapping and positions must match query rows")
     if sequence_lengths.shape != (page_table.shape[0],):
         raise ValueError("QSA sequence lengths must match page-table requests")
-    if not 1 <= rows_per_request <= MAX_ROWS_PER_REQUEST or q.shape[0] % rows_per_request:
+    has_tile_map = tile_starts is not None or tile_counts is not None
+    if has_tile_map:
+        if tile_starts is None or tile_counts is None or tile_starts.ndim != 1 or tile_starts.shape != tile_counts.shape:
+            raise ValueError("QSA tile_starts and tile_counts must be 1-D tensors of matching shape")
+        if rows_per_request != 1:
+            raise ValueError("QSA tile map cannot be combined with rows_per_request > 1")
+        if not 1 <= row_tile_size <= MAX_ROWS_PER_REQUEST:
+            raise ValueError("QSA row_tile_size must be in [1, MAX_ROWS_PER_REQUEST]")
+    elif not 1 <= rows_per_request <= MAX_ROWS_PER_REQUEST or q.shape[0] % rows_per_request:
         raise ValueError("QSA rows must split into groups of rows_per_request")
     score_divisor = math.sqrt(q.shape[2]) if score_scale is None else score_scale
     columns = logits.shape[1]
-    if not q.shape[0] or not columns:
+    if not q.shape[0] or not columns or (has_tile_map and tile_starts.numel() == 0):
         return logits, visible_blocks
     BLOCK_N = 64
     fp8 = k_cache.dtype == torch.uint8
     # Triton's fp8 dot takes K >= 32, its bf16 dot K >= 16
     BLOCK_D = max(32 if fp8 else 16, triton.next_power_of_2(q.shape[2]))
     heads_p = triton.next_power_of_2(q.shape[1])
-    row_slots = max(triton.next_power_of_2(rows_per_request), triton.cdiv(16, heads_p))
-    groups = q.shape[0] // rows_per_request
+    rows = row_tile_size if has_tile_map else rows_per_request
+    row_slots = max(triton.next_power_of_2(rows), triton.cdiv(16, heads_p))
+    groups = tile_starts.numel() if has_tile_map else q.shape[0] // rows_per_request
     if q.shape[0] <= DECODE_MAX_ROWS:
         tiles_per_program, programs_per_sm = 1, DECODE_PROGRAMS_PER_SM
     else:
         tiles_per_program, programs_per_sm = 8, PREFILL_PROGRAMS_PER_SM
     chunks = triton.cdiv(columns, BLOCK_N * tiles_per_program)
     programs = min(chunks, triton.cdiv(programs_per_sm * sm_count(q.device.index), groups))
+    # Keep 2 warps on Hopper so fp8 avoids wgmma; 4 warps on other GPUs cuts spills/latency on wider tiles.
+    warps = 4 if (has_tile_map and device_capability(q.device.index)[0] != 9) else 2
     pdl = pdl_enabled()
     _qsa_mqa_paged_kernel[(groups, programs)](
         q,
         k_cache,
         page_table,
         token_to_req,
+        tile_starts if has_tile_map else token_to_req,
+        tile_counts if has_tile_map else token_to_req,
         query_positions,
         sequence_lengths,
         visible_blocks,
@@ -239,6 +298,7 @@ def qsa_mqa_paged(
         page_table.stride(0),
         page_table.stride(1),
         logits.stride(0),
+        row_offset if has_tile_map else 0,
         q.shape[0],
         columns,
         k_cache.shape[0],
@@ -253,17 +313,18 @@ def qsa_mqa_paged(
         BLOCK_D=BLOCK_D,
         TILES_PER_PROG=tiles_per_program,
         STAGES=2,
-        ROWS=rows_per_request,
+        ROWS=rows,
         ROW_SLOTS=row_slots,
         HEADS_P=heads_p,
         COMPRESS_RATIO=compress_ratio,
         FP8=fp8,
         USE_PDL=pdl,
+        HAS_TILE_MAP=has_tile_map,
         # with more warps Hopper takes wgmma, whose fp8 accumulation is not exact
-        num_warps=2,
+        num_warps=warps,
         **({"launch_pdl": True} if pdl else {}),
     )
     return logits, visible_blocks
 
 
-__all__ = ["MAX_ROWS_PER_REQUEST", "qsa_mqa_paged"]
+__all__ = ["MAX_ROWS_PER_REQUEST", "build_prefill_tile_map", "prefill_tile_size", "qsa_mqa_paged"]
