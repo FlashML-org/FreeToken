@@ -130,10 +130,10 @@ On a Qwen3.8-Flash-Next or Qwen4 target, `dflash` hands the draft each tapped la
 | `--tool-call-parser` | auto | Tool-call format; auto-inferred from the model family |
 | `--reasoning-parser` | auto | Splits chain-of-thought into `reasoning_content`; auto-inferred; `off` disables |
 | `--enable-cache-report` | off | Report prefix-cache hits in each response's usage block |
-| `--enable-timings-report` | off | Attach a llama.cpp-shaped per-request `timings` object to responses |
+| `--enable-timings-report` | on | Attach a llama.cpp-shaped per-request `timings` object to responses (pass `--no-enable-timings-report` to omit it) |
 | `--anthropic-inline-system` | auto | Placement of late Anthropic system instructions: `auto`, `preserve`, or `fold` |
 
-With `--enable-timings-report` every chat completion, completion and Responses response
+By default every chat completion, completion and Responses response
 also carries a llama.cpp-shaped `timings` object next to `usage` (`cache_n`, `prompt_n`,
 `prompt_ms`, `prompt_per_token_ms`, `prompt_per_second`, `predicted_n`, `predicted_ms`,
 `predicted_per_token_ms`, `predicted_per_second`, plus `queue_ms` as a FreeToken

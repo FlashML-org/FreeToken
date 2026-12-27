@@ -75,3 +75,35 @@ def test_all_bad_returns_raw_text():
     result = _parse('[TOOL_CALLS]get_weather[ARGS]nope')
     assert result.calls == []
     assert "[TOOL_CALLS]" in result.normal_text
+
+
+def test_invalid_name_is_dropped_not_forwarded():
+    # a quote inside the name can never round-trip through a client; the call
+    # must surface as content instead of being forwarded as a broken tool call
+    result = _parse('[TOOL_CALLS]get_weather"[ARGS]{"city": "Paris"}')
+    assert result.calls == []
+    assert 'get_weather"' in result.normal_text
+
+
+def test_streaming_invalid_name_is_dropped_not_forwarded():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    calls = []
+    for chunk in '[TOOL_CALLS]get_weather"[ARGS]{"city": "Paris"}':
+        _, chunk_calls = parser.parse_stream_chunk(chunk)
+        calls.extend(chunk_calls)
+    assert calls == []
+
+
+def test_streaming_bad_args_are_visible_and_do_not_stick():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    wire = 'Let me check. [TOOL_CALLS]get_weather[ARGS]{"city": "Paris"]} Done.'
+    texts = []
+    calls = []
+    for chunk in wire:
+        text, chunk_calls = parser.parse_stream_chunk(chunk)
+        texts.append(text)
+        calls.extend(chunk_calls)
+    assert calls == []
+    assert parser.detector._buffer == ""
+    assert "get_weather[ARGS]" in "".join(texts) + parser.finish_stream()
+    assert "Done." in "".join(texts) + parser.finish_stream()

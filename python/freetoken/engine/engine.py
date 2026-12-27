@@ -1587,6 +1587,10 @@ class Engine:
             req.complete_one()
 
         batch_logits = logits[: batch.size]
+        if batch.grammar_masks is not None:
+            from freetoken.engine.grammar import apply_grammar_masks
+
+            apply_grammar_masks(batch_logits, batch.grammar_masks, vocab_size=self.sampler.vocab_size)
         next_tokens_gpu = self.sampler.sample(batch_logits, args).to(torch.int32)
         next_tokens_cpu = next_tokens_gpu.to("cpu", non_blocking=True)
         copy_done_event = torch.cuda.Event(enable_timing=batch.is_prefill)

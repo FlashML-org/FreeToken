@@ -79,6 +79,11 @@ class TokenizeMsg(BaseTokenizerMsg):
     tools: List[Dict[str, Any]] | None = None
     images: List[bytes] | None = None
     inline_system_policy: str | None = None
+    # grammar-guided decoding inputs (chat requests only): raw tool_choice /
+    # response_format; the tokenizer worker renders the grammar from them
+    tool_choice: Any = None
+    response_format: dict[str, Any] | None = None
+    parallel_tool_calls: bool = True
 
 
 @dataclass

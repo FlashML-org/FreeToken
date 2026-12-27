@@ -56,6 +56,7 @@ class TokenizeManager:
             else:
                 ids = self.tokenizer.encode(msg.text)
             input_ids = torch.tensor(ids, dtype=torch.int32)
+            grammar = self._grammar_for(msg) if isinstance(msg.text, list) else None
             if images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -65,6 +66,7 @@ class TokenizeManager:
                         uid=msg.uid,
                         input_ids=mm.input_ids,
                         sampling_params=msg.sampling_params,
+                        grammar=grammar,
                         mm_items=mm.mm_items,
                         mrope_positions=mm.mrope_positions,
                         mrope_delta=mm.mrope_delta,
@@ -72,9 +74,32 @@ class TokenizeManager:
                 )
             else:
                 results.append(
-                    UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
+                    UserMsg(
+                        uid=msg.uid,
+                        input_ids=input_ids,
+                        sampling_params=msg.sampling_params,
+                        grammar=grammar,
+                    )
                 )
         return results
+
+    def _grammar_for(self, msg: TokenizeMsg) -> str | None:
+        """Rendered Lark grammar for a chat request, or None when unconstrained.
+
+        Only tekken tokenizers produce a grammar; any failure degrades to
+        unconstrained generation instead of failing the request.
+        """
+        if not (msg.tools or msg.tool_choice is not None or msg.response_format):
+            return None
+        from freetoken.engine.grammar import build_grammar
+
+        return build_grammar(
+            self.tokenizer,
+            tools=msg.tools,
+            tool_choice=msg.tool_choice,
+            response_format=msg.response_format,
+            parallel_tool_calls=msg.parallel_tool_calls,
+        )
 
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can

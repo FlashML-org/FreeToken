@@ -66,8 +66,10 @@ class ServerArgs(SchedulerConfig):
     enable_cache_report: bool = False
     # Attach llama.cpp's per-request `timings` object to OpenAI chat/completions and
     # Responses responses (plus queue_ms and, under speculative decoding, draft_n /
-    # draft_n_accepted). Opt-in like vLLM's --enable-per-request-metrics.
-    enable_timings_report: bool = False
+    # draft_n_accepted). On by default: the scheduler already measures these spans,
+    # so the only cost is one small object per response. Disable with
+    # --no-enable-timings-report.
+    enable_timings_report: bool = True
     anthropic_inline_system: str = "auto"
     # Comma-separated hostname allowlist for client-supplied image URLs; empty admits any domain.
     allowed_media_domains: str = ""
@@ -659,13 +661,14 @@ def parse_args(
 
     parser.add_argument(
         "--enable-timings-report",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=ServerArgs.enable_timings_report,
         help=(
             "Attach a llama.cpp-shaped per-request timings object to every chat completion, "
             "completion and Responses response (and to the final stream chunk), so frontends "
             "like llama-swap and Open Web UI can show prefill/decode rates and cache hits. "
-            "Spans are measured in the scheduler; queue_ms is a FreeToken extension."
+            "Spans are measured in the scheduler; queue_ms is a FreeToken extension. "
+            "On by default; pass --no-enable-timings-report to omit it."
         ),
     )
 

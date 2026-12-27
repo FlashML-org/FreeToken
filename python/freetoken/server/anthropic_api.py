@@ -322,6 +322,19 @@ def convert_anthropic_to_genspec(
     messages, template_tools, parser_tools, ctk = convert_anthropic_prompt(
         req, reasoning_parser=reasoning_parser
     )
+    # grammar view of the Anthropic choice, in the OpenAI shape the builder reads
+    grammar_tool_choice: Any | None = None
+    if req.tool_choice is not None:
+        grammar_tool_choice = {
+            "auto": "auto",
+            "any": "required",
+            "none": "none",
+        }.get(req.tool_choice.type)
+        if req.tool_choice.type == "tool" and req.tool_choice.name:
+            grammar_tool_choice = {
+                "type": "function",
+                "function": {"name": req.tool_choice.name},
+            }
     return GenSpec(
         messages=messages,
         sampling_params=resolve_sampling(
@@ -339,6 +352,7 @@ def convert_anthropic_to_genspec(
         template_tools=template_tools,
         parser_tools=parser_tools,
         inline_system_policy=inline_system_policy,
+        tool_choice=grammar_tool_choice,
     )
 
 

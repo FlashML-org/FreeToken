@@ -65,6 +65,15 @@ def _should_forward_unknown_tool(name: Any) -> bool:
     return FORWARD_UNKNOWN_TOOLS or (isinstance(name, str) and ":" in name)
 
 
+# OpenAI function-name rule: a name outside it can never round-trip through a
+# client, so MistralLarge5Detector drops such calls instead of forwarding them.
+_TOOL_NAME_RE = re.compile(r"^[a-zA-Z0-9_-]{1,64}$")
+
+
+def _is_valid_tool_name(name: Any) -> bool:
+    return isinstance(name, str) and _TOOL_NAME_RE.match(name) is not None
+
+
 TOOLS_TAG_LIST = [
     "<|plugin|>",
     "<|tool_call>",
@@ -1235,6 +1244,11 @@ class MistralLarge5Detector(BaseFormatDetector):
                 name, args_from = name.strip(), ("{" + rest) if brace else ""
             # The model may tag a call [CALL_ID]<id>; the serving layer assigns ids.
             name = name.split("[CALL_ID]", 1)[0].strip()
+            if not _is_valid_tool_name(name):
+                logger.warning(f"Mistral large5 tool call with invalid name: {name!r}")
+                leftovers.append(seg.strip())
+                i = j
+                continue
             js = self._extract_json_object(args_from)
             if js is None:
                 leftovers.append(seg.strip())
@@ -1303,13 +1317,19 @@ class MistralLarge5Detector(BaseFormatDetector):
                 logger.warning(f"Mistral large5 tool args not JSON: {js!r}: {e}")
                 parsed = None
             if not isinstance(parsed, dict):
-                if nxt == -1:
-                    break
-                normal_parts.append(seg.strip())
-                self._buffer = buf[len(self.bot_token) + len(seg):]
+                # Match detect_and_parse: a malformed closed args object is visible content,
+                # not stuck buffered markup that vanishes at end of stream.
+                after_tail = args_from[args_from.index(js) + len(js):] if nxt == -1 else ""
+                raw = seg[: len(seg) - len(after_tail)].strip()
+                if raw:
+                    normal_parts.append(raw)
+                self._buffer = buf[len(self.bot_token) + len(seg) - len(after_tail):]
                 continue
             name = name.split("[CALL_ID]", 1)[0].strip()
-            if name not in self._tool_indices and not _should_forward_unknown_tool(name):
+            if not _is_valid_tool_name(name):
+                logger.warning(f"Mistral large5 tool call with invalid name: {name!r}")
+                drop = True
+            elif name not in self._tool_indices and not _should_forward_unknown_tool(name):
                 logger.warning(f"Model attempted to call undefined function: {name!r}")
                 drop = True
             else:

@@ -91,7 +91,17 @@ def chat_request_to_genspec(
         chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
         parser_tools=(_all_tool_dicts(req.tools) if _should_parse_tools(req) else None),
+        tool_choice=_tool_choice_value(req.tool_choice),
+        response_format=req.response_format,
+        parallel_tool_calls=req.parallel_tool_calls if req.parallel_tool_calls is not None else True,
     )
+
+
+def _tool_choice_value(tool_choice: Any) -> Any:
+    """tool_choice as the grammar builder reads it: a string, a named-tool dict, or None."""
+    if isinstance(tool_choice, ToolChoiceObject):
+        return {"type": "function", "function": {"name": tool_choice.function.name}}
+    return tool_choice
 
 
 def _all_tool_dicts(tools) -> list[dict[str, Any]]:
@@ -165,11 +175,8 @@ async def handle_chat_completion(
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if _response_format_unsupported(req.response_format):
-        return create_error_response(
-            "response_format json_object/json_schema is not supported (no constrained decoding)",
-            param="response_format",
-        )
+    if (rf_error := _response_format_error(req.response_format)) is not None:
+        return create_error_response(rf_error, param="response_format")
     if req.n != 1:
         return create_error_response("Only n=1 is supported", param="n")
     # Case/whitespace and the "off" disable synonym stay accepted here because
@@ -737,9 +744,18 @@ def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -
     return usage
 
 
-def _response_format_unsupported(response_format: dict[str, Any] | None) -> bool:
-    # We have no constrained/guided decoding; only plain text ('text' or unset) is honored.
-    return response_format is not None and response_format.get("type") not in (None, "text")
+def _response_format_error(response_format: dict[str, Any] | None) -> str | None:
+    # json_object / json_schema are honored by grammar-guided decoding on tekken
+    # models and degrade to unconstrained generation elsewhere.
+    if response_format is None:
+        return None
+    kind = response_format.get("type")
+    if kind in (None, "text", "json_object"):
+        return None
+    if kind == "json_schema":
+        schema = (response_format.get("json_schema") or {}).get("schema")
+        return None if isinstance(schema, dict) else "response_format json_schema requires a 'json_schema.schema' object"
+    return f"response_format type {kind!r} is not supported"
 
 
 def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
@@ -753,9 +769,7 @@ def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
         return "suffix is not supported"
     if req.logit_bias is not None:
         return "logit_bias is not supported"
-    if _response_format_unsupported(req.response_format):
-        return "response_format json_object/json_schema is not supported (no constrained decoding)"
-    return None
+    return _response_format_error(req.response_format)
 
 
 def _is_token_prompt(prompt: Any) -> bool:

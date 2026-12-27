@@ -205,6 +205,11 @@ class GenSpec:
     template_tools: list[dict[str, Any]] | None = None   # tools the model sees (TokenizeMsg.tools)
     parser_tools: list[dict[str, Any]] | None = None     # tools for FunctionCallParser; None disables parsing
     inline_system_policy: str | None = None
+    # grammar-guided decoding inputs (tekken models only; ignored elsewhere): the
+    # raw tool_choice / response_format the grammar is rendered from
+    tool_choice: Any = None
+    response_format: dict[str, Any] | None = None
+    parallel_tool_calls: bool = True
 
     @property
     def parse_tools(self) -> bool:
@@ -386,6 +391,9 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
             tools=spec.template_tools,
             images=images,
             inline_system_policy=spec.inline_system_policy,
+            tool_choice=spec.tool_choice,
+            response_format=spec.response_format,
+            parallel_tool_calls=spec.parallel_tool_calls,
         )
     )
     return uid

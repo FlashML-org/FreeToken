@@ -261,6 +261,13 @@ def convert_responses_to_genspec(
     if req.reasoning:
         ctk = effort_toggle_kwargs(req.reasoning.get("effort"), ctk)
 
+    # grammar view of the choice, in the OpenAI shape the grammar builder reads
+    grammar_tool_choice: Any | None = None
+    if isinstance(tc, str):
+        grammar_tool_choice = tc
+    elif isinstance(tc, dict) and tc.get("type") == "function" and selected:
+        grammar_tool_choice = {"type": "function", "function": {"name": selected}}
+
     return GenSpec(
         messages=render_messages(messages),
         sampling_params=resolve_sampling(
@@ -276,6 +283,8 @@ def convert_responses_to_genspec(
         chat_template_kwargs=ctk,
         template_tools=template_tools,
         parser_tools=parser_tools,
+        tool_choice=grammar_tool_choice,
+        parallel_tool_calls=req.parallel_tool_calls if req.parallel_tool_calls is not None else True,
     )
 
 

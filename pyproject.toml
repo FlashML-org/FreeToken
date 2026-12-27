@@ -86,6 +86,9 @@ fi = ["flashinfer-python[cu13]==0.6.18.post1"]
 # renamed from sgl-kernel at 0.4; still imports as `sgl_kernel`, so never co-install both
 sgl = ["sglang-kernel==0.4.9"]
 accel = ["freetoken[fi,sgl]"]
+# Grammar-guided decoding (Mistral tekken models): without it grammar requests
+# degrade to unconstrained generation. Install `freetoken[grammar]` to enable.
+grammar = ["xgrammar>=0.2.9"]
 # NOTE: the Marlin W4A16 NVFP4 expert-GEMM path (sm_80-99) borrows vLLM's AOT wheel
 # (vllm>=0.14,<0.15), which pins transformers>=4.56,<5 and so is INCOMPATIBLE with the
 # core transformers>=5.5 requirement. It is therefore not a lockable extra and is left

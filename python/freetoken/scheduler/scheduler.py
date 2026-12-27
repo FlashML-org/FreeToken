@@ -132,6 +132,9 @@ class Scheduler(SchedulerIOMixin):
         # A /v1/cache/flush waiting for the idle safe point, with its time.monotonic() deadline.
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
         self.tokenizer = load_tokenizer(config.model_path)
+        from freetoken.engine.grammar import GrammarRuntime
+
+        self.grammar = GrammarRuntime(self.tokenizer)
         self.eos_token_ids = load_eos_token_ids(config.model_path, self.tokenizer)
         self.toolcall_anchor_id = None
         if config.special_token_ckpt and (
@@ -274,6 +277,18 @@ class Scheduler(SchedulerIOMixin):
         # table_idx can have its freshly copied prompt clobbered by the prior occupant's
         # still-pending output write -- corrupting tokens (e.g. dropping an image
         # placeholder, which the multimodal merge then rejects).
+        # Grammar masks are filled in _prepare_batch from the persistent
+        # matcher, which only advances in _commit_tokens (drain time). With
+        # a grammar batch in flight, scheduling first would mask the next
+        # batch against matcher state one committed token stale; drain it
+        # before scheduling instead (grammar batches are the minority, plain
+        # batches keep full overlap).
+        if last_data is not None and getattr(self, "grammar", None) is not None \
+                and self.grammar.enabled \
+                and any(req.grammar for req in last_data[0].batch.reqs):
+            self._process_last_data(last_data)
+            self._flush_abort_acks()
+            last_data = None
         self.stream.wait_stream(self.engine.stream)
         forward_input = self._schedule_next_batch()
         ongoing_data = None
@@ -497,6 +512,9 @@ class Scheduler(SchedulerIOMixin):
             req.append_host(tokens[j : j + 1])
             token = int(tokens[j].item())
             committed.append(token)
+            # getattr: scheduler unit tests build a bare namespace without one
+            if getattr(self, "grammar", None) is not None:
+                self.grammar.accept(req, token)
             # EOS / stop-string -> "stop", output budget exhausted -> "length";
             # EOS and stop strings win over length.
             # Overlap can advance device_len one token ahead of this host reply.
@@ -963,6 +981,15 @@ class Scheduler(SchedulerIOMixin):
             # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
             batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
         self.engine.attn_backend.prepare_metadata(batch)
+        if self.grammar.enabled and any(req.grammar for req in batch.reqs):
+            drafts_by_req: list[torch.Tensor | None] = []
+            for req in batch.reqs:
+                if batch.phase == "verify":
+                    row = self.token_pool[req.table_idx, req.cached_len + 1 : req.cached_len + batch.rows_per_req]
+                    drafts_by_req.append(row.to(torch.int64))
+                else:
+                    drafts_by_req.append(None)
+            batch.grammar_masks = self.grammar.fill_batch_masks(batch, drafts_by_req)
         return ForwardInput(
             batch=batch,
             sample_args=sample_args,

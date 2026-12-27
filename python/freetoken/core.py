@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, List, Literal, Tuple
+from typing import TYPE_CHECKING, Any, List, Literal, Tuple
 
 import torch
 
@@ -87,6 +87,8 @@ class Req:
     uid: int
     sampling_params: SamplingParams
     cache_handle: BaseCacheHandle
+    # rendered Lark grammar for grammar-guided decoding (None = unconstrained)
+    grammar: str | None = None
     # per-item processor outputs and the tokenizer's precomputed mrope rows and delta
     mm_items: list | None = None
     mrope_positions_full: torch.Tensor | None = None  # [3, prompt_len] int32, CPU
@@ -120,6 +122,10 @@ class Req:
     # the PrefillManager from the PendingReq's instance; a default blank otherwise).
     stats: ReqStats = field(default_factory=ReqStats, init=False, repr=False)
     output_token_counts: torch.Tensor | None = field(default=None, init=False, repr=False)
+    # grammar runtime state (engine/grammar.py): the live matcher and a kill switch
+    # set when a committed token ever falls outside the grammar
+    grammar_matcher: Any | None = field(default=None, init=False, repr=False)
+    grammar_disabled: bool = field(default=False, init=False, repr=False)
 
     def __post_init__(self) -> None:
         assert self.input_ids.is_cpu
@@ -215,6 +221,8 @@ class Batch:
     log_cached_tokens: int = field(default=0, init=False)
     # recorded on the engine stream right before a prefill forward; None on other batches
     prefill_started: torch.cuda.Event | None = field(default=None, init=False)
+    # grammar bitmask rows for this batch's sampling rows (scheduler-filled); None when unconstrained
+    grammar_masks: torch.Tensor | None = field(default=None, init=False)
     # (uid, complete prompt length, prefix-cache hit) for requests entering their first
     # prepared prefill batch. The scheduler turns these into PromptAdmittedMsg only AFTER
     # _prepare_batch succeeds. Continuation chunks leave this empty, so accounting is
