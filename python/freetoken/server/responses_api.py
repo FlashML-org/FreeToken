@@ -72,6 +72,7 @@ from .generation import (
     ToolCallStart,
     generate_events,
     generate_full,
+    prerender_error,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -169,6 +170,12 @@ async def handle_responses(
                 and getattr(state.config, "enable_timings_report", False)
             ),
         )
+        if req.stream:
+            # Surface a template rejection as HTTP 400 before committing SSE
+            # headers, like the OpenAI chat path does.
+            err = await prerender_error(spec, state)
+            if err is not None:
+                return _error_response(400, str(err), err.code)
         uid = await submit_generation(spec, state)
     except GenerationError as exc:
         return _error_response(400, str(exc), exc.code)
@@ -285,6 +292,7 @@ def convert_responses_to_genspec(
         parser_tools=parser_tools,
         tool_choice=grammar_tool_choice,
         parallel_tool_calls=req.parallel_tool_calls if req.parallel_tool_calls is not None else True,
+        response_format=_text_format_to_response_format(getattr(req, "text", None)),
     )
 
 
@@ -432,16 +440,19 @@ def _convert_tools(tools: list[dict[str, Any]] | None) -> list[dict[str, Any]] |
             # Built-in tools (web_search, code_interpreter, ...) are unsupported; skip.
             continue
         fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
-        converted.append(
-            {
-                "type": "function",
-                "function": {
-                    "name": fn.get("name", ""),
-                    "description": fn.get("description"),
-                    "parameters": fn.get("parameters") or {"type": "object"},
-                },
-            }
-        )
+        entry = {
+            "type": "function",
+            "function": {
+                "name": fn.get("name", ""),
+                "description": fn.get("description"),
+                "parameters": fn.get("parameters") or {"type": "object"},
+            },
+        }
+        # The grammar builder constrains strict tools to their real schema;
+        # dropping the flag would silently widen it to {"type": "object"}.
+        if isinstance(fn.get("strict"), bool):
+            entry["function"]["strict"] = fn["strict"]
+        converted.append(entry)
     return converted or None
 
 
@@ -500,6 +511,7 @@ def build_responses_response(
         ),
         incomplete_reason="max_output_tokens" if truncated else None,
         timings=timings_block(state, result.timings),
+        req=req,
     )
 
 
@@ -507,8 +519,11 @@ def _response_obj(
     response_id: str, created: int, model: str, output: list[Any],
     *, status: str, usage: ResponseUsage | None, error: ResponseError | None = None,
     incomplete_reason: str | None = None, timings: dict[str, Any] | None = None,
+    req: ResponsesRequest | None = None,
 ) -> Response:
     # Response allows extra fields, so timings rides along without forking the schema.
+    # Echo the request's tool surface instead of claiming every response was
+    # parallel/auto with no tools.
     extra: dict[str, Any] = {"timings": timings} if timings is not None else {}
     return Response(
         id=response_id,
@@ -520,16 +535,75 @@ def _response_obj(
         usage=usage,
         error=error,
         incomplete_details=IncompleteDetails(reason=incomplete_reason) if incomplete_reason else None,
-        parallel_tool_calls=True,
-        tool_choice="auto",
-        tools=[],
+        parallel_tool_calls=bool(req.parallel_tool_calls) if req is not None and req.parallel_tool_calls is not None else True,
+        tool_choice=_echo_tool_choice(req),
+        tools=_echo_tools(req),
         **extra,
     )
+
+
+def _echo_tool_choice(req: ResponsesRequest | None) -> Any:
+    """The request's tool_choice in the Responses wire shape (default auto)."""
+    if req is None or req.tool_choice is None:
+        return "auto"
+    tc = req.tool_choice
+    if isinstance(tc, str):
+        return tc
+    if isinstance(tc, dict) and tc.get("type") == "function":
+        name = tc.get("name") or (tc.get("function") or {}).get("name")
+        if name:
+            return {"type": "function", "name": name}
+    return "auto"
+
+
+def _echo_tools(req: ResponsesRequest | None) -> list[dict[str, Any]]:
+    """Function tools in the Responses (flat) shape. A Chat-style nested
+    ``function`` entry would fail the SDK's tool union validation, so it is
+    flattened; built-ins are dropped (never offered to the model)."""
+    if req is None or not req.tools:
+        return []
+    echoed: list[dict[str, Any]] = []
+    for tool in req.tools:
+        if not isinstance(tool, dict) or tool.get("type") not in (None, "function"):
+            continue
+        fn = tool.get("function") if isinstance(tool.get("function"), dict) else tool
+        flat: dict[str, Any] = {"type": "function", "name": fn.get("name", "")}
+        for key in ("description", "parameters", "strict"):
+            if fn.get(key) is not None:
+                flat[key] = fn[key]
+        echoed.append(flat)
+    return echoed
+
+
+def _text_format_to_response_format(text: Any) -> dict[str, Any] | None:
+    """Responses ``text.format`` -> the OpenAI response_format the grammar
+    builder reads. ``text`` itself means unconstrained (None)."""
+    if not isinstance(text, dict):
+        return None
+    fmt = text.get("format")
+    if not isinstance(fmt, dict):
+        return None
+    kind = fmt.get("type")
+    if kind == "json_object":
+        return {"type": "json_object"}
+    if kind == "json_schema":
+        if not isinstance(fmt.get("schema"), dict):
+            raise ValueError("text.format json_schema requires a 'schema' object")
+        json_schema: dict[str, Any] = {"schema": fmt["schema"]}
+        if fmt.get("name") is not None:
+            json_schema["name"] = fmt["name"]
+        if isinstance(fmt.get("strict"), bool):
+            json_schema["strict"] = fmt["strict"]
+        return {"type": "json_schema", "json_schema": json_schema}
+    return None
 
 
 def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> ResponseUsage:
     # input_tokens stays inclusive of the cached prefix (OpenAI semantics);
     # cached_tokens is nonzero only under --enable-cache-report.
+    # reasoning_tokens stays 0: the frontend only receives detokenized text,
+    # and splitting the token stream into reasoning vs content would need
+    # parser state in the detokenizer worker (it owns the token ids).
     return ResponseUsage(
         input_tokens=prompt_tokens,
         output_tokens=completion_tokens,
@@ -565,6 +639,7 @@ async def responses_stream_generator(
         return _response_obj(
             response_id, created, req.model, output,
             status=status, usage=usage, incomplete_reason=incomplete_reason,
+            req=req,
         )
 
     yield _sse(ResponseCreatedEvent(
@@ -805,6 +880,7 @@ async def responses_stream_generator(
                 error=ResponseError.model_construct(
                     code=exc.code or "server_error", message=str(exc)
                 ),
+                req=req,
             ),
         ))
     except Exception as exc:  # noqa: BLE001 — never leave the client without a terminal event
@@ -816,6 +892,7 @@ async def responses_stream_generator(
                 response_id, created, req.model, output_items, status="failed",
                 usage=_usage(usage_pt, usage_ct, usage_cached),
                 error=ResponseError(code="server_error", message=str(exc)),
+                req=req,
             ),
         ))
 

@@ -174,7 +174,9 @@ def test_convert_thinking_toggle_broadcasts_every_spelling():
             }
         )
 
-    on = {"enable_thinking": True, "thinking_mode": "enabled"}
+    # budget_tokens threads through as thinking_budget_tokens (mapped onto the
+    # checkpoint's effort gear worker-side); disabled requests carry no budget.
+    on = {"enable_thinking": True, "thinking_mode": "enabled", "thinking_budget_tokens": 1024}
     off = {"enable_thinking": False, "thinking_mode": "disabled"}
     for parser in ("minimax_m3", "qwen3", "minimax", None):
         spec = A.convert_anthropic_to_genspec(_req("enabled"), {}, reasoning_parser=parser)
@@ -653,7 +655,7 @@ def test_convert_native_thinking_toggle():
     on = A.convert_anthropic_to_genspec(
         AnthropicMessagesRequest.model_validate({**base, "thinking": {"type": "enabled", "budget_tokens": 1024}}), {}
     )
-    assert on.chat_template_kwargs == {"enable_thinking": True, "thinking_mode": "enabled"}
+    assert on.chat_template_kwargs == {"enable_thinking": True, "thinking_mode": "enabled", "thinking_budget_tokens": 1024}
     off = A.convert_anthropic_to_genspec(
         AnthropicMessagesRequest.model_validate({**base, "thinking": {"type": "disabled"}}), {}
     )

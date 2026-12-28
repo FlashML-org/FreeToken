@@ -99,7 +99,7 @@ class GrammarRuntime:
         width = batch.rows_per_req or 1
         # bitmask bit 1 = allowed, so an unconstrained row is all-ones, not
         # all-zeros (which would ban every token)
-        out = torch.full(len(rows) * width, self._vocab_size // 32, -1, dtype=torch.int32)
+        out = torch.full((len(rows) * width, self._vocab_size // 32), -1, dtype=torch.int32)
         rem = self._vocab_size % 32
         if rem:
             out[:, -1] &= (1 << rem) - 1

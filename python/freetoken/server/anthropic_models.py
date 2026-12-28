@@ -89,6 +89,8 @@ class AnthropicTool(BaseModel):
 class AnthropicToolChoice(BaseModel):
     type: Literal["auto", "any", "tool", "none"]
     name: str | None = None
+    # Anthropic: when True, at most one tool call per response.
+    disable_parallel_tool_use: bool = False
 
 
 class AnthropicMessagesRequest(BaseModel):

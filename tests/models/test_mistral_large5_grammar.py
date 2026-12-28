@@ -73,11 +73,53 @@ def test_none_mode_is_content_only():
 
 
 def test_json_object_only():
+    # GrammarFactory: json_object constrains to any JSON object or array
     grammar = build(
         tools=None, response_format={"type": "json_object"}, parallel_tool_calls=False
     )
-    assert grammar.startswith("start: think? SAFE_WS? %json {\"type\":\"object\"}")
+    assert grammar.startswith(
+        'start: think? SAFE_WS? %json {"anyOf":[{"type":"object"},{"type":"array"}]}'
+    )
     assert "fcalls" not in grammar
+
+
+def test_text_format_with_tools_still_constrains_tools():
+    # text is plain text: the tool logic applies, not the JSON path
+    grammar = build(tools=[_tool("get_weather")], response_format={"type": "text"})
+    assert "fcalls" in grammar and "%json" not in grammar
+    assert build(tools=None, response_format={"type": "text"}) is None
+
+
+def test_non_strict_json_schema_falls_back_to_object_or_array():
+    grammar = build(
+        tools=None,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"strict": False, "schema": {"type": "object", "properties": {"x": {}}}},
+        },
+    )
+    assert '"anyOf":[{"type":"object"},{"type":"array"}]' in grammar
+    assert '"properties"' not in grammar
+
+
+def test_strict_json_schema_keeps_its_schema():
+    grammar = build(
+        tools=None,
+        response_format={
+            "type": "json_schema",
+            "json_schema": {"strict": True, "schema": {"type": "object", "properties": {"x": {}}}},
+        },
+    )
+    assert '"properties":{"x":{}}' in grammar
+
+
+def test_json_format_with_required_tool_choice_raises():
+    with pytest.raises(ValueError, match="tool_choice"):
+        build(
+            tools=[_tool("get_weather")],
+            tool_choice="required",
+            response_format={"type": "json_object"},
+        )
 
 
 def test_json_schema_with_tools_promotes_auto_to_required():

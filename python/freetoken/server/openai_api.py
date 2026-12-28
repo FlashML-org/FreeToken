@@ -175,7 +175,7 @@ async def handle_chat_completion(
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if (rf_error := _response_format_error(req.response_format)) is not None:
+    if (rf_error := _response_format_error(req.response_format, req.tool_choice, req.tools)) is not None:
         return create_error_response(rf_error, param="response_format")
     if req.n != 1:
         return create_error_response("Only n=1 is supported", param="n")
@@ -744,17 +744,23 @@ def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -
     return usage
 
 
-def _response_format_error(response_format: dict[str, Any] | None) -> str | None:
+def _response_format_error(response_format: dict[str, Any] | None, tool_choice: Any = None, tools: Any = None) -> str | None:
     # json_object / json_schema are honored by grammar-guided decoding on tekken
     # models and degrade to unconstrained generation elsewhere.
     if response_format is None:
         return None
     kind = response_format.get("type")
     if kind in (None, "text", "json_object"):
+        if kind == "json_object" and tools and tool_choice not in (None, "auto", "none"):
+            return "response_format json_object cannot be combined with tool_choice other than auto/none"
         return None
     if kind == "json_schema":
         schema = (response_format.get("json_schema") or {}).get("schema")
-        return None if isinstance(schema, dict) else "response_format json_schema requires a 'json_schema.schema' object"
+        if not isinstance(schema, dict):
+            return "response_format json_schema requires a 'json_schema.schema' object"
+        if tools and tool_choice not in (None, "auto", "none"):
+            return "response_format json_schema cannot be combined with tool_choice other than auto/none"
+        return None
     return f"response_format type {kind!r} is not supported"
 
 
@@ -769,7 +775,7 @@ def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
         return "suffix is not supported"
     if req.logit_bias is not None:
         return "logit_bias is not supported"
-    return _response_format_error(req.response_format)
+    return _response_format_error(req.response_format, getattr(req, "tool_choice", None), getattr(req, "tools", None))
 
 
 def _is_token_prompt(prompt: Any) -> bool:

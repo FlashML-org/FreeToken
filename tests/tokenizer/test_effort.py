@@ -114,6 +114,42 @@ def test_probe_learns_the_dsv4_vocabulary_through_the_tools_round():
     assert profile.validates
 
 
+def _tools_only_gear_render(kwargs, tools):
+    # Reads effort only with tools, and there only low/high/xhigh: without
+    # tools every gear renders identically, so the no-tools round is
+    # uninformative and must neither widen nor narrow the vocabulary.
+    if not tools:
+        return "chat"
+    effort = kwargs.get("reasoning_effort") or "low"
+    assert effort in ("low", "high", "xhigh"), f"Invalid reasoning effort: {effort}"
+    return f"{effort}|thinking"
+
+
+def test_probe_keeps_a_gear_valid_only_with_tools():
+    profile = probe_effort_profile(_tools_only_gear_render)
+    assert profile.supported == frozenset({"low", "high", "xhigh"})
+    assert profile.validates
+    # the gear the no-tools round accepted vacuously must not be rejected
+    # when the request itself carries tools
+    assert quantize_effort("xhigh", profile) == "xhigh"
+    # a gear rejected in every informative round still raises
+    with pytest.raises(ValueError, match="not supported"):
+        quantize_effort("medium", profile)
+
+
+def test_quantize_rejects_an_out_of_vocabulary_named_level_on_a_validating_profile():
+    ml5 = EffortProfile(
+        supported=frozenset({"low", "high", "max"}), default="high",
+        consumes_effort=True, validates=True,
+    )
+    with pytest.raises(ValueError, match="not supported"):
+        quantize_effort("medium", ml5)
+    # in-vocabulary values still pass through untouched
+    assert quantize_effort("low", ml5) == "low"
+    # non-named values still drop to the template default
+    assert quantize_effort("bogus", ml5) is None
+
+
 def test_probe_marks_an_ignoring_template_as_not_consuming():
     profile = probe_effort_profile(lambda kwargs, tools: f"same|tools={bool(tools)}")
     assert not profile.consumes_effort

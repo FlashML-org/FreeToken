@@ -160,6 +160,15 @@ def quantize_effort(value: Any, profile: EffortProfile) -> str | int | None:
     position = EFFORT_SCALE.get(value) if isinstance(value, str) else None
     if position is None:
         return None
+    if profile.validates:
+        # The template hard-fails on anything outside its vocabulary (the
+        # probe observed rejections), so silently dropping the request to
+        # the template default would misrepresent it -- e.g. medium falling
+        # back to high on a low/high/max template. Reject explicitly.
+        raise ValueError(
+            f"reasoning_effort {value!r} is not supported by this checkpoint "
+            f"(supported: {', '.join(sorted(supported))})"
+        )
     ranked = sorted(
         (name for name in supported if name != "max"),
         key=lambda name: (abs(EFFORT_SCALE[name] - position), -EFFORT_SCALE[name]),
@@ -167,6 +176,31 @@ def quantize_effort(value: Any, profile: EffortProfile) -> str | int | None:
     if ranked and abs(EFFORT_SCALE[ranked[0]] - position) <= _MAX_QUANTIZE_DISTANCE:
         return ranked[0]
     return None
+
+
+def budget_to_effort(budget: int, profile: EffortProfile) -> str | None:
+    """Map an Anthropic thinking ``budget_tokens`` onto the profile's gear.
+
+    Budget is a token cap, not a strength dial, so the mapping is a coarse
+    log ladder onto EFFORT_SCALE positions, then the nearest supported gear.
+    Always lands on a supported gear (never raises like ``quantize_effort``
+    on a validating profile), or None when the profile takes no effort.
+    """
+    supported = effective_efforts(profile)
+    if not supported:
+        return None
+    if budget <= 1024:
+        target = 0.2
+    elif budget <= 4096:
+        target = 0.7
+    elif budget <= 16384:
+        target = 0.9
+    else:
+        target = 0.99
+    return min(
+        supported,
+        key=lambda name: (abs(EFFORT_SCALE[name] - target), -EFFORT_SCALE[name]),
+    )
 
 
 #: One tool flips tool-conditional paths (a template may grade effort only
@@ -222,16 +256,24 @@ def probe_effort_profile(
             render({**base_kwargs, "reasoning_effort": _UNKNOWN_EFFORT}, tools)
         except Exception:  # noqa: BLE001 -- any raise means "not accepted"
             rejects_unknown = True
+        # A round where no gear diverges and none is rejected never reads
+        # effort (e.g. DSV4 without tools): its acceptances are vacuous and
+        # must not widen the vocabulary, nor its rejections narrow it.
+        round_rejected: set[str] = set()
+        round_reads = False
         for name in KNOWN_REASONING_EFFORTS:
             try:
                 rendering = render({**base_kwargs, "reasoning_effort": name}, tools)
             except Exception:  # noqa: BLE001 -- any raise means "not accepted"
-                rejected.add(name)
+                round_rejected.add(name)
                 matches_baseline[name] = False
                 continue
             if _renderings_differ(rendering, baseline):
+                round_reads = True
                 diverged.add(name)
                 matches_baseline[name] = False
+        if round_rejected or round_reads:
+            rejected |= round_rejected
         # Only a validated budget range is a numeric capability; arbitrary Jinja
         # interpolation must not advertise support for numeric reasoning effort.
         if _accepts_integer_budget(render, base_kwargs, tools):

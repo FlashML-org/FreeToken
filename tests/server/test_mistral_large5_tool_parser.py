@@ -94,6 +94,29 @@ def test_streaming_invalid_name_is_dropped_not_forwarded():
     assert calls == []
 
 
+def test_streaming_text_between_calls_is_not_lost():
+    # prose between two calls in one chunk must stream as text, not vanish
+    # with the first segment (detect_and_parse keeps it in leftovers)
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    wire = (
+        '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"} between '
+        '[TOOL_CALLS]get_time[ARGS]{"zone": "UTC"} tail'
+    )
+    texts = []
+    calls = []
+    for chunk in wire:
+        text, chunk_calls = parser.parse_stream_chunk(chunk)
+        texts.append(text)
+        calls.extend(chunk_calls)
+    assert [c.name for c in calls] == ["get_weather", "get_time"]
+    joined = "".join(texts) + parser.finish_stream()
+    assert "between" in joined and "tail" in joined
+    # and the non-stream view agrees on both calls and the prose
+    result = _parse(wire)
+    assert [c.name for c in result.calls] == ["get_weather", "get_time"]
+    assert "between" in result.normal_text and "tail" in result.normal_text
+
+
 def test_streaming_bad_args_are_visible_and_do_not_stick():
     parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
     wire = 'Let me check. [TOOL_CALLS]get_weather[ARGS]{"city": "Paris"]} Done.'

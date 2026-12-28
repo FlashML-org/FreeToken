@@ -17,6 +17,9 @@ from collections.abc import Callable, Mapping
 from typing import Any
 
 _EMPTY_OBJECT = {"type": "object", "properties": {}, "additionalProperties": False}
+# GrammarFactory's get_schema: json_object, and json_schema without strict,
+# both fall back to any JSON object or array.
+_JSON_OBJECT_OR_ARRAY = {"anyOf": [{"type": "object"}, {"type": "array"}]}
 
 
 def _special(special_token_id: Callable[[str], int | None], name: str) -> str:
@@ -43,9 +46,15 @@ def _mode_from_choice(choice: Any) -> str:
 def _extract_json_schema(response_format: Mapping[str, Any]) -> dict[str, Any]:
     fmt = response_format.get("type")
     if fmt == "json_object":
-        return {"type": "object"}
+        return _JSON_OBJECT_OR_ARRAY
     if fmt == "json_schema":
-        schema = response_format.get("json_schema", {}).get("schema")
+        json_schema = response_format.get("json_schema") or {}
+        if not json_schema.get("strict", False):
+            # grammar rendering only (model settings keeps the schema): a
+            # non-strict schema is not enforceable, so fall back like
+            # GrammarFactory.get_schema does
+            return _JSON_OBJECT_OR_ARRAY
+        schema = json_schema.get("schema")
         if not isinstance(schema, dict):
             raise ValueError("response_format json_schema needs a 'json_schema.schema' dict")
         return schema
@@ -61,7 +70,9 @@ def _resolve(
 
     Mirrors GrammarFactory's _text_grammar_spec / _json_grammar_spec.
     """
-    if response_format is not None:
+    if response_format is not None and response_format.get("type") not in (None, "text"):
+        # text (or a typeless format) is plain text: fall through to the
+        # tool logic so tools still constrain instead of going unconstrained
         schema = _extract_json_schema(response_format)
         if tools and tool_choice not in (None, "auto", "none"):
             raise ValueError("json_schema/json_object cannot be combined with tool_choice other than auto/none")
@@ -75,7 +86,13 @@ def _resolve(
             return "none", None, None, False, False
         raise ValueError("tool_choice required/any or a named tool without tools")
     if _is_named(tool_choice):
-        return "required", tools, None, False, True
+        # GrammarFactory pins a named choice to that one tool; filter here so
+        # an unfiltered template-visible list cannot re-admit the others.
+        name = tool_choice.get("function", {}).get("name")
+        selected = [t for t in tools if (t.get("function") or {}).get("name") == name]
+        if not selected:
+            raise ValueError(f"tool_choice names a tool that is not available: {name!r}")
+        return "required", selected, None, False, True
     return _mode_from_choice(tool_choice), tools, None, False, False
 
 
@@ -97,25 +114,26 @@ def _tool_call_grammar(
 ) -> str:
     if mode == "none" or not tools:
         return ""
-    strict = [t for t in tools if (t.get("function") or {}).get("strict")]
-    if strict:
-        entries = []
-        for tool in strict:
-            fn = tool["function"]
-            params = fn.get("parameters") or _EMPTY_OBJECT
-            entries.append((_tool_name(fn), json.dumps(params, separators=(",", ":"))))
-    else:
+    if not any((t.get("function") or {}).get("strict") for t in tools):
         if force_tool_names:
-            # one alternative per tool, with that tool's own parameters
-            entries = []
-            for tool in tools:
-                fn = tool["function"]
-                params = fn.get("parameters") or {"type": "object"}
-                entries.append((_tool_name(fn), json.dumps(params, separators=(",", ":"))))
+            # GrammarFactory: one entry, the names as a union, arguments
+            # unconstrained -- a non-strict tool's parameters are not a schema.
+            names = " | ".join(_tool_name(t["function"]) for t in tools)
+            if len(tools) > 1:
+                names = f"({names})"
+            entries = [(names, '{"type":"object"}')]
         else:
             # Mistral's factory uses /.+/ here, but that lets the model emit
             # names like read" that clients reject; restrict to OpenAI's name class
-            entries = [("/[a-zA-Z0-9_-]+/", json.dumps({"type": "object"}, separators=(",", ":")))]
+            entries = [("/[a-zA-Z0-9_-]+/", '{"type":"object"}')]
+    else:
+        # At least one strict tool: every tool gets a literal-name entry,
+        # strict ones with their parameters, non-strict ones with any object.
+        entries = []
+        for tool in tools:
+            fn = tool["function"]
+            params = (fn.get("parameters") or _EMPTY_OBJECT) if fn.get("strict") else {"type": "object"}
+            entries.append((_tool_name(fn), json.dumps(params, separators=(",", ":"))))
     calls = " | ".join(
         f"{_special(special_token_id, '[TOOL_CALLS]')} SAFE_WS? {name} "
         f"{_special(special_token_id, '[ARGS]')} SAFE_WS? %json {args} SAFE_WS?"
@@ -165,12 +183,17 @@ def _think_grammar(
     body = {"auto": "think? (content | fcalls)", "required": "think? fcalls", "none": "think? content"}[mode]
     lines = [start, f"body: {body}"]
     if fcall:
-        lines.append(f"fcalls: pretool_content? {fcall}")
+        # GrammarFactory only restricts pre-tool text when a JSON schema is
+        # present (a bare object must not be swallowed as text before the
+        # tool call); otherwise plain content may precede the calls.
+        if json_schema is not None and not json_only:
+            lines.append(f"fcalls: pretool_content? {fcall}")
+            # flattened from the factory's repeated alternation: same language,
+            # one regex, no nested + loop (accept_token is O(history) per call)
+            lines.append(r"pretool_content: /([ \t\r\n]+|[ \t\r\n]*[^{\[\s](.|\n)*)/")
+        else:
+            lines.append(f"fcalls: content? {fcall}")
     lines.append(f"think: {begin} content {end}")
-    # pretool_content's first-char class excludes '[', so it can never swallow a
-    # special token (e.g. [TOOL_CALLS]) as text; the plain content rule could
-    # flattened from a repeated alternation: same language, no nested + loop
-    lines.append(r"pretool_content: /([ \t\r\n]|[^{\[\s])(.|\n)*/")
     lines += [r"content: /(.|\n)+/", r"SAFE_WS: /[ \t\r\n]{1,8}/"]
     return "\n".join(lines) + "\n"
 

@@ -47,6 +47,7 @@ from .generation import (
     count_prompt_tokens,
     generate_events,
     generate_full,
+    prerender_error,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -122,6 +123,12 @@ async def handle_anthropic_messages(
             ),
             inline_system_policy=getattr(state.config, "anthropic_inline_system", "auto"),
         )
+        if req.stream:
+            # Surface a template rejection as HTTP 400 before committing SSE
+            # headers, like the OpenAI chat path does.
+            err = await prerender_error(spec, state)
+            if err is not None:
+                return _anthropic_error_response(400, "invalid_request_error", str(err))
         uid = await submit_generation(spec, state)
     except ValueError as exc:
         return _anthropic_error_response(400, "invalid_request_error", str(exc))
@@ -243,6 +250,15 @@ def convert_anthropic_prompt(
             elif block.type == "tool_result":
                 text, images = _tool_result_parts(block.content)
                 if msg.role == "user":
+                    # Flush pending text/image parts first: appending the
+                    # tool message immediately would move text that
+                    # preceded it behind it.
+                    if content_parts:
+                        if len(content_parts) == 1 and content_parts[0]["type"] == "text":
+                            other.append({"role": "user", "content": content_parts[0]["text"]})
+                        else:
+                            other.append({"role": "user", "content": content_parts})
+                        content_parts = []
                     other.append(
                         {
                             "role": "tool",
@@ -306,6 +322,11 @@ def convert_anthropic_prompt(
     if req.thinking:
         if req.thinking.get("type") == "enabled":
             ctk = thinking_toggle_kwargs(True)
+            budget = req.thinking.get("budget_tokens")
+            if isinstance(budget, int) and not isinstance(budget, bool):
+                # Mapped onto the checkpoint's effort gear worker-side (the
+                # frontend does not know the template's vocabulary).
+                ctk["thinking_budget_tokens"] = budget
         elif req.thinking.get("type") == "disabled":
             ctk = thinking_toggle_kwargs(False)
 
@@ -353,6 +374,9 @@ def convert_anthropic_to_genspec(
         parser_tools=parser_tools,
         inline_system_policy=inline_system_policy,
         tool_choice=grammar_tool_choice,
+        parallel_tool_calls=not bool(
+            req.tool_choice and req.tool_choice.disable_parallel_tool_use
+        ),
     )
 
 

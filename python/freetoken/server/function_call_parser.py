@@ -1319,7 +1319,10 @@ class MistralLarge5Detector(BaseFormatDetector):
             if not isinstance(parsed, dict):
                 # Match detect_and_parse: a malformed closed args object is visible content,
                 # not stuck buffered markup that vanishes at end of stream.
-                after_tail = args_from[args_from.index(js) + len(js):] if nxt == -1 else ""
+                # Keep the text after the args object in the buffer: it is
+                # ordinary prose (possibly before the next opener), not part
+                # of this segment.
+                after_tail = args_from[args_from.index(js) + len(js):]
                 raw = seg[: len(seg) - len(after_tail)].strip()
                 if raw:
                     normal_parts.append(raw)
@@ -1334,9 +1337,19 @@ class MistralLarge5Detector(BaseFormatDetector):
                 drop = True
             else:
                 drop = False
-            if self.current_tool_id == -1:
-                self.current_tool_id = 0
-            if not drop:
+            # Text after the args object stays buffered as ordinary prose
+            # (before a next opener or at chunk end), matching
+            # detect_and_parse's leftovers.
+            after_tail = args_from[args_from.index(js) + len(js):]
+            if drop:
+                # detect_and_parse keeps a rejected call as content; do not
+                # silently swallow the markup in stream mode either.
+                raw = seg[: len(seg) - len(after_tail)].strip()
+                if raw:
+                    normal_parts.append(raw)
+            else:
+                if self.current_tool_id == -1:
+                    self.current_tool_id = 0
                 calls.append(
                     ToolCallItem(tool_index=self.current_tool_id, name=name, parameters="")
                 )
@@ -1350,9 +1363,23 @@ class MistralLarge5Detector(BaseFormatDetector):
                 self.prev_tool_call_arr.append({"name": name, "arguments": parsed})
                 self.streamed_args_for_tool.append(js)
                 self.current_tool_id += 1
-            after_tail = args_from[args_from.index(js) + len(js):] if nxt == -1 else ""
             self._buffer = buf[len(self.bot_token) + len(seg) - len(after_tail):]
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
+
+    def finish_streaming(self) -> str:
+        residual, self._buffer = self._buffer, ""
+        if not residual:
+            return ""
+        if self.bot_token in residual:
+            # A call cut off before its args object closed: detect_and_parse
+            # surfaces such a segment as content, so do not suppress the
+            # markup at end of stream either.
+            return residual.replace(self.bot_token, "", 1).strip()
+        if self.current_tool_name_sent:
+            return ""
+        if self.prev_tool_call_arr and residual.strip() in ("", self.tool_call_separator.strip()):
+            return ""
+        return residual
 
 
 class Llama32Detector(BaseFormatDetector):
