@@ -905,9 +905,14 @@ def test_frontend_tokenizer_concurrent_first_build_dedupes():
         _time.sleep(0.05)
         return _SlowTok()
 
-    orig_load, orig_tm = _utils.load_tokenizer, _tok.TokenizeManager
+    # Patch every lazy import frontend_tokenizer() does: get_mm_processor
+    # would otherwise hit the hub for the fake model_path and hang.
+    import freetoken.mm.processor as _mm
+
+    orig_load, orig_tm, orig_mm = _utils.load_tokenizer, _tok.TokenizeManager, _mm.get_mm_processor
     _utils.load_tokenizer = _slow_load
     _tok.TokenizeManager = lambda tok, mm=None, tokenizer_mode="auto": tok
+    _mm.get_mm_processor = lambda path, mm=None: None
     try:
         fm = FrontendManager(
             config=SimpleNamespace(model_path="dedupe-test", mm=None, tokenizer_mode="auto"),
@@ -926,6 +931,7 @@ def test_frontend_tokenizer_concurrent_first_build_dedupes():
     finally:
         _utils.load_tokenizer = orig_load
         _tok.TokenizeManager = orig_tm
+        _mm.get_mm_processor = orig_mm
     assert len(calls) == 1
     assert len(set(id(r) for r in results)) == 1
 
