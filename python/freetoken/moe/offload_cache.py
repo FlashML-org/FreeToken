@@ -1278,7 +1278,7 @@ class OffloadMoeCache:
             calls = int(self.stat_calls.item())
         else:
             active, missing, calls = (int(x) for x in self.lru_stats.sum(0))
-        fetched = int(self.stat_fetched.item())
+        fetched = int(self.stat_fetched.item()) if self.decode_target == "hybrid" else missing
         return {
             "layer_calls": calls,
             "active_per_layer": (active / calls) if calls else 0.0,
@@ -1331,7 +1331,7 @@ class OffloadMoeCache:
         else:
             cols = self.lru_stats.t().tolist()
             active, missing, steps = cols[Stat.ACTIVE], cols[Stat.MISS], cols[Stat.CALLS]
-        fetched = self.stat_fetched_layer.tolist()
+        fetched = self.stat_fetched_layer.tolist() if self.decode_target == "hybrid" else missing
         per_layer = []
         for L in range(self.num_layers):
             s, m, a, f = steps[L], missing[L], active[L], fetched[L]
