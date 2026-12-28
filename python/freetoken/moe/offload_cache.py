@@ -209,6 +209,7 @@ class OffloadMoeCache:
         # Attached by the engine for decode_target == "cpu" (CpuMoeExecutor); None
         # for the GPU decode path.
         self.cpu_executor = None
+        self.bf16_rows = None
         # True on a rank whose CPU-assigned routes another rank's pool computes (numa expert placement): it decodes
         # CPU layers as zero and hybrid layers as their GPU share only, with no executor of its own
         self.shares_cpu_pool = False
