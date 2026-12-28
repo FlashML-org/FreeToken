@@ -238,7 +238,7 @@ def run_mxfp4_splitk_decode_experts(
     device = hidden_states.device
     compute_type = hidden_states.dtype
 
-    route_experts = topk_ids.reshape(-1).to(torch.int64)
+    route_experts = topk_ids.reshape(-1).to(torch.int64).contiguous()
     route_weights = topk_weights.reshape(-1).contiguous()
     if M == 1:
         # all routes share the single token: broadcast it (stride_xe=0), no gather.
