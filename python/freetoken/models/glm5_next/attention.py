@@ -34,10 +34,12 @@ import torch
 from freetoken.layers.quantization import QuantKind, without_online
 from freetoken.core import get_global_ctx
 from freetoken.distributed import get_parallel
-from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, LinearRowParallel, RMSNorm
+from freetoken.layers import BaseOP, LinearColParallel, LinearReplicated, RMSNorm
 # Shared with GLM-5.2 (weight.py imports privately from the same package).
 from freetoken.models.glm_moe_dsa.attention import _IdxLayerNorm
 from freetoken.utils import nvtx_annotate
+
+from .mlp import GlmRowParallel
 
 if TYPE_CHECKING:
     from freetoken.models.config import ModelConfig
@@ -133,7 +135,7 @@ class Glm5NextAttention(BaseOP):
             quant_config=without_online(config.quant), prefix=f"{prefix}.kv_b_proj",
         )
         assert self.kv_b_proj.quant_method.kind is QuantKind.NONE, f"{prefix}.kv_b_proj: a quantized kv_b_proj needs a dequantized copy for the MLA absorption"
-        self.o_proj = LinearRowParallel(
+        self.o_proj = GlmRowParallel(
             args.num_heads * self.v_head_dim, args.hidden_size, has_bias=False,
             quant_config=config.quant, prefix=f"{prefix}.o_proj",
         )
