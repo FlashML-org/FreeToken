@@ -125,6 +125,9 @@ class GenDone:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # completion tokens consumed before the first non-reasoning delta (the
+    # closing think marker's ack included); 0 when no reasoning was parsed
+    reasoning_tokens: int = 0
 
 
 GenEvent = ReasoningDelta | ContentDelta | ToolCallStart | ToolCallArgsDelta | ToolCallsDelta | GenDone
@@ -138,6 +141,7 @@ class GenUsage:
     completion_tokens: int = 0
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    reasoning_tokens: int = 0
 
 
 @dataclass
@@ -151,6 +155,8 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # completion tokens consumed before the first non-reasoning text
+    reasoning_tokens: int = 0
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -804,6 +810,9 @@ async def _generate_events_impl(
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
+    # Snapshot the cumulative completion count when the first non-reasoning
+    # text appears: every token up to that ack was reasoning (the closing
+    # marker rides the same ack). 0 until then; stays 0 without a parser.
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -820,6 +829,8 @@ async def _generate_events_impl(
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
                     yield ReasoningDelta(stripped_reasoning)
+            if content_delta and usage.reasoning_tokens == 0:
+                usage.reasoning_tokens = usage.completion_tokens
         if content_delta:
             if tool_parser is not None:
                 for ev in _route_tool_text(content_delta):
@@ -895,7 +906,7 @@ async def _generate_events_impl(
     yield GenDone(
         finish_reason, usage.prompt_tokens, usage.completion_tokens,
         matched_stop=engine_matched_stop, cached_tokens=usage.cached_tokens,
-        timings=timings,
+        timings=timings, reasoning_tokens=usage.reasoning_tokens,
     )
 
 

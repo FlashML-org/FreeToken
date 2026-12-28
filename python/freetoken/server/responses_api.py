@@ -232,8 +232,21 @@ def convert_responses_to_genspec(
     if isinstance(req.input, str):
         other.append({"role": "user", "content": req.input})
     else:
+        # Images from a function_call_output ride on the user turn AFTER the
+        # whole run of tool messages: emitting them between two tool messages
+        # makes templates reject "tool after user".
+        deferred_images: list[dict[str, Any]] = []
         for item in req.input:
-            for m in _convert_input_item(item):
+            converted = _convert_input_item(item)
+            if item.get("type") == "function_call_output" and len(converted) == 2 \
+                    and converted[1].get("role") == "user":
+                other.append(converted[0])
+                deferred_images.extend(converted[1]["content"])
+                continue
+            if deferred_images:
+                other.append({"role": "user", "content": deferred_images})
+                deferred_images = []
+            for m in converted:
                 if m.get("role") == "system":
                     content = m.get("content")
                     if isinstance(content, list) and any(p.get("type") == "image" for p in content):
@@ -241,6 +254,8 @@ def convert_responses_to_genspec(
                     system_texts.append(_text_of(content))
                 else:
                     other.append(m)
+        if deferred_images:
+            other.append({"role": "user", "content": deferred_images})
         other = _merge_assistant_run(other)
 
     messages: list[dict[str, Any]] = []
@@ -508,6 +523,7 @@ def build_responses_response(
         usage=_usage(
             result.prompt_tokens, result.completion_tokens,
             result.cached_tokens if cache_report else 0,
+            result.reasoning_tokens,
         ),
         incomplete_reason="max_output_tokens" if truncated else None,
         timings=timings_block(state, result.timings),
@@ -598,18 +614,15 @@ def _text_format_to_response_format(text: Any) -> dict[str, Any] | None:
     return None
 
 
-def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -> ResponseUsage:
+def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0, reasoning_tokens: int = 0) -> ResponseUsage:
     # input_tokens stays inclusive of the cached prefix (OpenAI semantics);
     # cached_tokens is nonzero only under --enable-cache-report.
-    # reasoning_tokens stays 0: the frontend only receives detokenized text,
-    # and splitting the token stream into reasoning vs content would need
-    # parser state in the detokenizer worker (it owns the token ids).
     return ResponseUsage(
         input_tokens=prompt_tokens,
         output_tokens=completion_tokens,
         total_tokens=prompt_tokens + completion_tokens,
         input_tokens_details=InputTokensDetails(cached_tokens=cached_tokens, cache_write_tokens=0),
-        output_tokens_details=OutputTokensDetails(reasoning_tokens=0),
+        output_tokens_details=OutputTokensDetails(reasoning_tokens=reasoning_tokens),
     )
 
 
@@ -842,6 +855,7 @@ async def responses_stream_generator(
                 finish_reason = ev.finish_reason
                 usage_pt, usage_ct = ev.prompt_tokens, ev.completion_tokens
                 usage_cached = ev.cached_tokens if cache_report else 0
+                usage_rt = getattr(ev, "reasoning_tokens", 0)
                 final_timings = timings_block(state, ev.timings)
                 for f in close_current():
                     yield f
@@ -850,7 +864,7 @@ async def responses_stream_generator(
                         type="response.incomplete", sequence_number=seq.next(),
                         response=snapshot(
                             "incomplete", output_items,
-                            usage=_usage(usage_pt, usage_ct, usage_cached),
+                            usage=_usage(usage_pt, usage_ct, usage_cached, usage_rt),
                             incomplete_reason="max_output_tokens",
                         ),
                         **({"timings": final_timings} if final_timings is not None else {}),
@@ -860,7 +874,7 @@ async def responses_stream_generator(
                         type="response.completed", sequence_number=seq.next(),
                         response=snapshot(
                             "completed", output_items,
-                            usage=_usage(usage_pt, usage_ct, usage_cached),
+                            usage=_usage(usage_pt, usage_ct, usage_cached, usage_rt),
                         ),
                         **({"timings": final_timings} if final_timings is not None else {}),
                     ))

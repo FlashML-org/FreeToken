@@ -1027,6 +1027,48 @@ def test_tool_result_image_moves_to_the_following_user_turn():
     assert "vision" in r.json()["error"]["message"]
 
 
+def test_two_tool_results_first_with_image_keep_tool_run_adjacent():
+    # Images from the first tool_result must not split the run of tool
+    # messages: templates reject a user message between two tool messages.
+    body = {
+        "model": "claude-x",
+        "max_tokens": 16,
+        "messages": [
+            {"role": "user", "content": "look and tell"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "shot", "input": {}},
+                    {"type": "tool_use", "id": "toolu_2", "name": "clock", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": "shot taken"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+                        ],
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_2",
+                        "content": [{"type": "text", "text": "12:00"}],
+                    },
+                ],
+            },
+        ],
+    }
+    messages, _, _, _ = A.convert_anthropic_prompt(AnthropicMessagesRequest.model_validate(body))
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "tool", "user"]
+    assert messages[-1]["content"] == [
+        {"type": "image", "freetoken_ref": {"kind": "b64", "data": "aGk="}}
+    ]
+
+
 def test_tool_result_image_outside_a_user_message_is_rejected():
     # Anthropic only allows tool_result in user messages; an image there has no user turn to ride on.
     body = {

@@ -227,16 +227,26 @@ def convert_anthropic_prompt(
         content_parts: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         thinking_parts: list[str] = []
+        # Images from tool_results ride on the user turn AFTER the whole run
+        # of tool messages: flushing them as their own user message between
+        # two tool messages makes templates reject "tool after user".
+        deferred_images: list[dict[str, Any]] = []
         for block in msg.content:
             if block.type == "text" and block.text:
+                content_parts.extend(deferred_images)
+                deferred_images = []
                 content_parts.append({"type": "text", "text": block.text})
             elif block.type == "thinking" and block.thinking:
                 # -> reasoning_content; redacted_thinking stays skipped (opaque payload).
                 thinking_parts.append(block.thinking)
             elif block.type == "image":
+                content_parts.extend(deferred_images)
+                deferred_images = []
                 content_parts.append(_image_part(block.source))
                 continue
             elif block.type == "tool_use":
+                content_parts.extend(deferred_images)
+                deferred_images = []
                 tool_calls.append(
                     {
                         "id": block.id or f"call_{uuid.uuid4().hex[:8]}",
@@ -267,12 +277,13 @@ def convert_anthropic_prompt(
                         }
                     )
                     # Chat templates render tool messages as text, so the images ride on the user turn that follows the tool messages (vLLM does the same).
-                    content_parts.extend(images)
+                    deferred_images.extend(images)
                 else:
                     if images:
                         raise ValueError("images inside a tool_result are only accepted in a user message")
                     content_parts.append({"type": "text", "text": f"Tool result: {text}"})
 
+        content_parts.extend(deferred_images)
         openai_msg: dict[str, Any] = {"role": msg.role}
         if thinking_parts:
             openai_msg["reasoning_content"] = "\n\n".join(thinking_parts)

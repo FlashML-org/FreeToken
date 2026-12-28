@@ -133,6 +133,37 @@ def test_convert_function_call_output_image_moves_to_a_user_turn():
     ]
 
 
+def test_two_function_call_outputs_first_with_image_keep_tool_run_adjacent():
+    req = ResponsesRequest.model_validate(
+        {
+            "model": "gpt-x",
+            "input": [
+                {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "look and tell"}]},
+                {"type": "function_call", "call_id": "call_1", "name": "view_image", "arguments": '{}'},
+                {"type": "function_call", "call_id": "call_2", "name": "clock", "arguments": '{}'},
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_1",
+                    "output": [
+                        {"type": "input_text", "text": "viewed"},
+                        {"type": "input_image", "image_url": "data:image/png;base64,aGk="},
+                    ],
+                },
+                {
+                    "type": "function_call_output",
+                    "call_id": "call_2",
+                    "output": "12:00",
+                },
+            ],
+        }
+    )
+    spec = RP.convert_responses_to_genspec(req, {})
+    assert [m["role"] for m in spec.messages] == ["user", "assistant", "tool", "tool", "user"]
+    assert spec.messages[-1]["content"] == [
+        {"type": "image", "freetoken_ref": {"kind": "url", "data": "data:image/png;base64,aGk="}}
+    ]
+
+
 def test_convert_reasoning_item_merges_into_assistant_turn():
     # One turn's reasoning/message/function_call items fold into ONE assistant message.
     req = ResponsesRequest.model_validate(
