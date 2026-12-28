@@ -196,13 +196,12 @@ def _think_grammar(
     lines.append(f"think: {begin} think_content {end}")
     # xgrammar regexes match special tokens by text, so a plain `content`
     # inside think would swallow [/THINK] as text and the block would never
-    # close (the mask stays unconstrained for the whole think). Every
-    # segment must therefore start with a token that is neither a special
-    # token nor '{'/'[': the first segment forbids a leading '[', later
-    # segments allow only a whitespace run before the first content token.
-    lines.append(
-        r"think_content: /[^[]+/ (/[ \t\r\n]*[^\[\s](.|\n)*/)"
-    )
+    # close (the mask stays unconstrained for the whole think). Forbid a
+    # leading '[' on every content token: [/THINK] is then the only exit
+    # and no special token can be consumed as think text. A lone `+` loop
+    # keeps the rule closable -- an optional second segment traps the DFA
+    # in the content loop instead.
+    lines.append(r"think_content: /[^[]+/")
     lines += [r"content: /(.|\n)+/", r"SAFE_WS: /[ \t\r\n]{1,8}/"]
     return "\n".join(lines) + "\n"
 
