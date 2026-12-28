@@ -379,3 +379,54 @@ def test_streaming_support_flags():
     # test_streaming_model_matrix.py::test_non_streaming_detector_falls_back_to_buffered_parse).
     for name in SUPPORTED_TOOL_CALL_PARSERS:
         assert FunctionCallParser(TOOLS, tool_call_parser=name).supports_streaming() is True
+
+QWEN3_CODER_CALL = (
+    "<tool_call>\n<function=get_weather>\n<parameter=city>\nLima\n</parameter>\n"
+    "</function>\n</tool_call>"
+)
+
+@pytest.mark.parametrize("budget", range(1, len(QWEN3_CODER_CALL)))
+def test_qwen3_coder_truncated_markup_is_not_content(budget):
+    """A `max_tokens` cut inside the call returns no markup: not in `content`, not in
+    a call name, not in an argument value (#710). The streaming path already holds
+    the fragments back; one-shot parsing has to agree with it."""
+    cut = QWEN3_CODER_CALL[:budget]
+    parser = FunctionCallParser(TOOLS, tool_call_parser="qwen3_coder")
+
+    result = parser.parse_non_stream(cut)
+
+    assert "<tool_call" not in result.normal_text
+    assert "<function=" not in result.normal_text
+    assert not result.normal_text.strip().startswith("</")
+    for call in result.calls:
+        assert "<" not in call.name and ">" not in call.name
+        assert "</" not in call.parameters
+    # Nothing is fabricated: a call only appears with a name that was offered.
+    assert all(call.name == "get_weather" for call in result.calls)
+
+def test_qwen3_coder_cut_inside_parameter_close_keeps_the_value():
+    """The `</parameter` half-tag the cut left behind is not part of the value."""
+    cut = QWEN3_CODER_CALL[: QWEN3_CODER_CALL.index("</parameter>") + 6]
+    parser = FunctionCallParser(TOOLS, tool_call_parser="qwen3_coder")
+
+    result = parser.parse_non_stream(cut)
+
+    assert [(c.name, json.loads(c.parameters)) for c in result.calls] == [
+        ("get_weather", {"city": "Lima"})
+    ]
+    assert result.normal_text == ""
+
+def test_qwen3_coder_stop_inside_the_header_returns_no_markup():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="qwen3_coder")
+
+    for stop in ("function", "\n"):
+        cut = QWEN3_CODER_CALL[: QWEN3_CODER_CALL.index(stop) + len(stop)]
+        assert parser.parse_non_stream(cut).normal_text == ""
+
+def test_qwen3_coder_text_before_a_truncated_call_is_kept():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="qwen3_coder")
+
+    result = parser.parse_non_stream("Let me check.\n" + QWEN3_CODER_CALL[:15])
+
+    assert result.normal_text == "Let me check."
+    assert result.calls == []

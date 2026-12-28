@@ -2024,6 +2024,9 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
                 continue
             param_name = match[:idx].strip()
             param_value = match[idx + 1 :]
+            # A generation cut inside the closing tag (`</para` .. `</parameter`) is
+            # text the model never emitted; keep it out of the value.
+            param_value = self._strip_partial_close(param_value)
             # Strip leading/trailing newlines from value
             if param_value.startswith("\n"):
                 param_value = param_value[1:]
@@ -2037,6 +2040,13 @@ class Qwen3CoderDetector(InvokeParamStreamMixin, BaseFormatDetector):
             name=func_name,
             parameters=json.dumps(param_dict, ensure_ascii=False),
         )
+
+    def _strip_partial_close(self, value: str) -> str:
+        """Drop a trailing proper prefix of ``</parameter>`` from a value."""
+        for i in range(len(self._ps_param_close) - 1, 1, -1):
+            if value.endswith(self._ps_param_close[:i]):
+                return value[: -i]
+        return value
 
     def _build_partial_arguments_json(self, func_name: str, partial_body: str, tools: List[Tool]) -> Optional[str]:
         """Build the current argument JSON from a partial XML tool-call body."""
@@ -3947,7 +3957,27 @@ class FunctionCallParser:
                     parsed_result.normal_text = normal + tail
             return parsed_result
         else:
-            return StreamingParseResult(normal_text=full_text, calls=[])
+            # No call parsed: the text may still be markup the generation was cut
+            # inside of. The detector knows where its own content ends, so ask it
+            # instead of returning the whole wire text as content.
+            content = parsed_result.normal_text or ""
+            cut = self._markup_cut(full_text)
+            if cut != -1 and len(full_text[:cut].strip()) < len(content):
+                content = full_text[:cut].strip()
+            return StreamingParseResult(normal_text=content, calls=[])
+
+    def _markup_cut(self, text: str) -> int:
+        """Index where tool-call markup starts, counting a trailing PARTIAL marker
+        (``<tool_call`` with the ``>`` never generated) as a start."""
+        markers = (self.detector.bot_token, "<function=")
+        positions = [pos for pos in (text.find(m) for m in markers if m) if pos != -1]
+        stripped = text.rstrip()
+        for marker in markers:
+            for i in range(len(marker) - 1, 0, -1):
+                if stripped.endswith(marker[:i]):
+                    positions.append(len(stripped) - i)
+                    break
+        return min(positions) if positions else -1
 
     def parse_stream_chunk(self, chunk_text: str) -> Tuple[str, list[ToolCallItem]]:
         """
