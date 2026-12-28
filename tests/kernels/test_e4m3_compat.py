@@ -136,7 +136,8 @@ class TestPrimitives:
         y = torch.empty_like(x)
         k[(triton.cdiv(x.numel(), 1024),)](x, y, x.numel(), BLOCK=1024, NATIVE_CAST=native_cast)
         ref = x.to(FP8).to(torch.float32)
-        assert int(((y != ref) & ~(y.isnan() & ref.isnan())).sum()) == 0
+        same = (y.view(torch.int32) == ref.view(torch.int32)) | (y.isnan() & ref.isnan())
+        assert int((~same).sum()) == 0
 
 
 # ======================================================================================
