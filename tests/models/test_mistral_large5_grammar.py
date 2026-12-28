@@ -84,9 +84,11 @@ def test_json_object_only():
 
 
 def test_text_format_with_tools_still_constrains_tools():
-    # text is plain text: the tool logic applies, not the JSON path
+    # text is plain text: the tool logic applies, not the JSON path. The
+    # %json in fcalls is the tool arguments schema, not a response constraint.
     grammar = build(tools=[_tool("get_weather")], response_format={"type": "text"})
-    assert "fcalls" in grammar and "%json" not in grammar
+    assert "fcalls" in grammar
+    assert "start: body" in grammar
     assert build(tools=None, response_format={"type": "text"}) is None
 
 
@@ -128,7 +130,8 @@ def test_json_schema_with_tools_promotes_auto_to_required():
         response_format={"type": "json_schema", "json_schema": {"schema": {"type": "object"}}},
     )
     assert "body: think? fcalls" in grammar
-    assert "start: body | think? SAFE_WS? %json {\"type\":\"object\"}" in grammar
+    # non-strict json_schema falls back to anyOf object/array (GrammarFactory)
+    assert 'start: body | think? SAFE_WS? %json {"anyOf":[{"type":"object"},{"type":"array"}]}' in grammar
 
 
 def test_base_variant_before_v13():

@@ -108,7 +108,8 @@ def test_streaming_text_between_calls_is_not_lost():
         text, chunk_calls = parser.parse_stream_chunk(chunk)
         texts.append(text)
         calls.extend(chunk_calls)
-    assert [c.name for c in calls] == ["get_weather", "get_time"]
+    # each call streams as a name fragment then an arguments fragment
+    assert [c.name for c in calls if c.name] == ["get_weather", "get_time"]
     joined = "".join(texts) + parser.finish_stream()
     assert "between" in joined and "tail" in joined
     # and the non-stream view agrees on both calls and the prose
