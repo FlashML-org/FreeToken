@@ -46,7 +46,9 @@ def test_auto_tools_non_strict_uses_any_name_and_object_args():
     # names are restricted to the OpenAI class: /.+/ let the model emit read"
     assert "(<[9]> SAFE_WS? /[a-zA-Z0-9_-]+/ <[32]> SAFE_WS? %json {\"type\":\"object\"} SAFE_WS?)+" in grammar
     assert "/.+/" not in grammar
-    assert "think: <[34]> content <[35]>" in grammar
+    # think_content forbids a leading '[' so [/THINK] cannot be swallowed as text
+    assert "think: <[34]> think_content <[35]>" in grammar
+    assert "think_content: /[^[]+/" in grammar
 
 
 def test_named_choice_forces_tool_names():
@@ -136,7 +138,8 @@ def test_json_schema_with_tools_promotes_auto_to_required():
 
 def test_base_variant_before_v13():
     grammar = build(tools=[_tool("get_weather")], version_num=12)
-    assert "body: content | (content? fcalls)" in grammar
+    assert "body: content | (precall? fcalls)" in grammar
+    assert "precall: /[^[]+/" in grammar
     assert "[THINK]" not in grammar and "<[34]>" not in grammar
 
 
@@ -148,7 +151,7 @@ def test_missing_think_token_falls_back_to_base():
         special_token_id=no_think, version_num=15, supports_model_settings=True,
         tools=[_tool("get_weather")],
     )
-    assert "body: content | (content? fcalls)" in grammar
+    assert "body: content | (precall? fcalls)" in grammar
 
 
 def test_missing_tool_calls_token_raises():

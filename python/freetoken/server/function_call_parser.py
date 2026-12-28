@@ -4163,6 +4163,12 @@ class FunctionCallParser:
             return StreamingParseResult(normal_text=full_text, calls=[])
         parsed_result = self.detector.detect_and_parse(full_text, self.tools)
         tool_call_list = parsed_result.calls
+        if not tool_call_list:
+            # No complete call parsed: a truncated [TOOL_CALLS] segment must
+            # not leak into content as raw wire text (the streaming path
+            # drops it at finish_streaming); keep only the plain text that
+            # detect_and_parse already extracted.
+            return StreamingParseResult(normal_text=parsed_result.normal_text, calls=[])
         if tool_call_list:
             # Keep text after the LAST tool block: the streaming path emits it, so
             # one-shot parsing must agree instead of silently dropping it.
