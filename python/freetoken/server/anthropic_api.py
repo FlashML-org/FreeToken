@@ -51,6 +51,7 @@ from .generation import (
     resolve_sampling,
     split_tool_lists,
     submit_generation,
+    timings_block,
     with_keepalive,
 )
 from .request_logger import log_request
@@ -130,7 +131,7 @@ async def handle_anthropic_messages(
     if req.stream:
         events = anthropic_event_stream(
             generate_events(uid, spec, state, source="/v1/messages"),
-            req.model, uid, cache_report=cache_report,
+            req.model, uid, cache_report=cache_report, state=state,
         )
         if request is not None:
             events = state.stream_with_cancellation(events, request, uid)
@@ -143,7 +144,10 @@ async def handle_anthropic_messages(
             return _anthropic_error_response(500, "api_error", str(exc))
         return _anthropic_error_response(400, "invalid_request_error", str(exc))
     response = anthropic_full_response(result, req.model, uid, cache_report=cache_report)
-    return JSONResponse(content=response.model_dump(exclude_none=True))
+    payload = response.model_dump(exclude_none=True)
+    if (timings := timings_block(state, result.timings)) is not None:
+        payload["timings"] = timings
+    return JSONResponse(content=payload)
 
 
 async def handle_anthropic_count_tokens(req: AnthropicCountTokensRequest, state: Any):
@@ -431,7 +435,7 @@ def _anthropic_usage(
 
 
 async def anthropic_event_stream(
-    events: AsyncIterator[Any], model: str, uid: int, cache_report: bool = False
+    events: AsyncIterator[Any], model: str, uid: int, cache_report: bool = False, state: Any = None
 ) -> AsyncIterator[str]:
     """Format the protocol-neutral GenEvent stream into Anthropic SSE events.
 
@@ -587,6 +591,7 @@ async def anthropic_event_stream(
                     usage=_anthropic_usage(
                         ev.prompt_tokens, ev.completion_tokens, ev.cached_tokens, cache_report
                     ),
+                    timings=timings_block(state, ev.timings),
                 ))
                 yield _event(AnthropicStreamEvent(type="message_stop"))
                 # Anthropic streams terminate on message_stop — no OpenAI-style

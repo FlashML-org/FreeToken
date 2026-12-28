@@ -184,3 +184,6 @@ class AnthropicStreamEvent(BaseModel):
     index: int | None = None
     error: AnthropicError | None = None
     usage: AnthropicUsage | None = None
+    # llama.cpp server extension (mirrored upstream in #30244): the terminal
+    # message_delta carries the request's timings block under --enable-timings-report.
+    timings: dict[str, Any] | None = None

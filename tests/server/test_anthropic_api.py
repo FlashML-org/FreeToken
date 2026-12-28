@@ -43,12 +43,14 @@ async def _aiter(items):
         yield it
 
 
-def _collect_events(events, model="claude-x", uid=1, cache_report=False):
+def _collect_events(events, model="claude-x", uid=1, cache_report=False, state=None):
     """Run the Anthropic event stream over neutral GenEvents; return [(type, data), ...]."""
 
     async def run():
         out = []
-        async for frame in A.anthropic_event_stream(_aiter(events), model, uid, cache_report=cache_report):
+        async for frame in A.anthropic_event_stream(
+            _aiter(events), model, uid, cache_report=cache_report, state=state
+        ):
             etype = None
             data = None
             for line in frame.split("\n"):
@@ -411,6 +413,28 @@ def test_stream_message_delta_usage_cache_report():
     assert "cache_read_input_tokens" not in md["usage"]
 
 
+_TIMINGS_RAW = dict(
+    queue_ms=1.0, cache_n=2, prompt_n=5, prompt_ms=100.0,
+    predicted_n=3, predicted_ms=150.0, draft_n=0, draft_n_accepted=0,
+)
+
+
+def test_stream_message_delta_carries_timings_block():
+    state = SimpleNamespace(config=SimpleNamespace(enable_timings_report=True))
+    events = [ContentDelta("hi"), GenDone("stop", 4, 2, timings=_TIMINGS_RAW)]
+    collected = _collect_events(events, state=state)
+    md = next(e[1] for e in collected if e[0] == "message_delta")
+    assert md["timings"]["predicted_n"] == 3
+    assert md["timings"]["cache_n"] == 2
+    assert md["timings"]["predicted_per_second"] == 1e3 / 150.0 * 2
+    start = next(e[1] for e in collected if e[0] == "message_start")
+    assert "timings" not in start["message"]
+
+    # Server flag off: the raw snapshot on GenDone must not reach the wire.
+    md = next(e[1] for e in _collect_events(events) if e[0] == "message_delta")
+    assert "timings" not in md
+
+
 def test_stream_reasoning_as_thinking_block():
     events = [ReasoningDelta("thinking..."), ContentDelta("hi"), GenDone("stop", 1, 1)]
     collected = _collect_events(events)
@@ -475,8 +499,9 @@ def test_stream_empty_turn_terminates():
 # Route smoke tests (real app + shared primitive + fake engine)
 # --------------------------------------------------------------------------- #
 class FakeState:
-    def __init__(self, outputs):
+    def __init__(self, outputs, timings=None):
         self._outputs = outputs
+        self._timings = timings
         self.maintenance_state = "serving"
         self.config = SimpleNamespace(
             mm=SimpleNamespace(text_model_only=False, disabled_encoders=frozenset()),
@@ -507,6 +532,7 @@ class FakeState:
                 finished=finished,
                 prompt_tokens_delta=pt,
                 completion_tokens_delta=ct,
+                timings=self._timings if finished else None,
             )
 
     async def stream_with_cancellation(self, gen, request, uid):
@@ -574,6 +600,29 @@ def test_route_stream_text():
     assert "content_block_start" in etypes
     assert etypes[-1] == "message_stop"
     assert text == "Hello world"
+
+
+def test_route_timings_report_nonstream():
+    fake = FakeState([("Hello world", True, 5, 2)], timings=_TIMINGS_RAW)
+    fake.config.enable_timings_report = True
+    r = _client(fake).post(
+        "/v1/messages",
+        json={"model": "claude-x", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200, r.text
+    body = r.json()
+    assert body["timings"]["predicted_n"] == 3
+    assert body["timings"]["prompt_per_second"] == 1e3 / 100.0 * 5
+
+    # Flag off: no block on the wire (prompt_n would leak the cache hit that
+    # --enable-cache-report hides).
+    fake_off = FakeState([("Hello world", True, 5, 2)], timings=_TIMINGS_RAW)
+    r = _client(fake_off).post(
+        "/v1/messages",
+        json={"model": "claude-x", "max_tokens": 32, "messages": [{"role": "user", "content": "hi"}]},
+    )
+    assert r.status_code == 200, r.text
+    assert "timings" not in r.json()
 
 
 def test_stream_request_error_is_invalid_request_not_internal():
