@@ -289,3 +289,28 @@ def test_gen_done_and_result_carry_the_scheduler_timings():
         [_ack(prompt=5, completion=1, out="a"), _ack(completion=2, out="bc", finished=True, timings=raw)]
     )))
     assert result.timings is raw
+
+
+def test_generate_full_truncated_tool_call_does_not_leak_wire_text():
+    # max_tokens cuts the call mid-args: no complete call parses, but the
+    # reply must not fall back to the raw wire fragment as content.
+    st = FakeState([
+        _ack(prompt=3, completion=1, out='[TOOL_CALLS]bash[ARGS]{"command": "git -C /Users/chrisqian'),
+        _ack(completion=1, finished=True),
+    ])
+    st._replies[-1].finish_reason = "length"
+    st.config.tool_call_parser = "mistral_large5"
+    spec = GenSpec(
+        messages=[{"role": "user", "content": "hi"}],
+        sampling_params=SimpleNamespace(),
+        parser_tools=[{
+            "type": "function",
+            "function": {"name": "bash", "parameters": {"type": "object"}},
+        }],
+    )
+    result = asyncio.run(generate_full(42, spec, st))
+    assert result.tool_calls == []
+    assert result.finish_reason == "length"
+    assert "[TOOL_CALLS]" not in result.content
+    assert "[ARGS]" not in result.content
+    assert result.content == ""
