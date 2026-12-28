@@ -27,6 +27,7 @@ _SMALL_BANK_FEAT_BYTES = 256 * 1024
 
 from freetoken.kernel.fast_index_copy import default_blocks_per_bank
 from freetoken.utils import init_logger
+from freetoken.utils.device import DEVICE_TYPE, is_xpu
 
 if TYPE_CHECKING:
     from freetoken.moe.offload_kernels import HybridRoutes
@@ -621,8 +622,10 @@ class OffloadMoeCache:
             self._build_shard_copy_plan()
             return
         self._build_fused_copy_plan()
-        if self._copy_fused_ok or self.device.type != "cuda" or not self.banks:
+        if self._copy_fused_ok or self.device.type != DEVICE_TYPE or not self.banks:
             return
+        if is_xpu():
+            raise RuntimeError("XPU has only the fused multi-bank copy, which needs 16-byte aligned banks and no FREETOKEN_FUSED_COPY=0")
         for k, name in enumerate(self.bank_schema):
             for rows in self._row_bytes:
                 if rows[k] % 128:
@@ -650,7 +653,7 @@ class OffloadMoeCache:
         self._gather_feat_bytes: list[torch.Tensor | None] = []
         self._gather_stage_ptrs: list[list[torch.Tensor] | None] = []
         self._gather_pool_ptrs: list[torch.Tensor | None] = []
-        if not _FUSED_COPY or self.device.type != "cuda" or not self.banks:
+        if not _FUSED_COPY or self.device.type != DEVICE_TYPE or not self.banks:
             return
         from freetoken.kernel.pinned import device_ptr
 
@@ -678,7 +681,8 @@ class OffloadMoeCache:
                 layer_src_ptrs[layer_id].append(src_dev)
 
         def ptrs(values: list[int]) -> torch.Tensor:
-            return torch.tensor(values, dtype=torch.int64, device=self.device)
+            # XPU addresses have the top bit set, so wrap them to signed
+            return torch.tensor([v - (1 << 64) if v >> 63 else v for v in values], dtype=torch.int64, device=self.device)
 
         self._copy_dst_ptrs = ptrs(dst_ptrs)
         self._copy_dst_ptrs_pool = [
@@ -810,7 +814,7 @@ class OffloadMoeCache:
         self._stage_tails = []
         self.cache_size = cache_size
         self.pool_sizes = sizes
-        if self.device.type == "cuda":
+        if self.device.type == DEVICE_TYPE:
             torch.cuda.synchronize(self.device)
             torch.cuda.empty_cache()
         # 3. Reallocate the slot cache from the retained host sources.

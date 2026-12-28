@@ -159,6 +159,8 @@ void GpuSync::cpu_done() { flag_store_release(impl_->done, 1); }
 
 bool GpuSync::pending() const { return flag_load_acquire(impl_->ready) != 0 && flag_load_acquire(impl_->done) == 0; }
 
+bool GpuSync::timed_out() const { return false; }
+
 uintptr_t GpuSync::ready_word() const { return reinterpret_cast<uintptr_t>(impl_->device_block); }
 
 uintptr_t GpuSync::done_word() const { return reinterpret_cast<uintptr_t>(impl_->device_block) + 8 * sizeof(int64_t); }

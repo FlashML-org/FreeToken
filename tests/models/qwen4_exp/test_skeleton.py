@@ -22,6 +22,7 @@ from freetoken.models.config import ModelConfig
 from freetoken.models.qwen4_exp.config import parse_config
 from freetoken.models.qwen4_exp.hc import GatedResidual
 from freetoken.models.qwen4_exp.ple import GpuResidentTable, PLELayer, PLEMetadata
+from freetoken.utils.device import is_xpu
 
 from .common import EOS, hash_constants, parsed_config, requires_cuda, toy_hf_config
 
@@ -174,11 +175,13 @@ def int8_group(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
 )
 @pytest.mark.parametrize("tokens", [1, 2, 3, 5, MAX_TOKENS])
 def test_hc_decode_mix_kernel_matches_hf(hidden: int, lowrank: int, inject: bool, gated: bool, tokens: int, int8: str | None):
-    from freetoken.kernel.triton.hc_mix import hc_mix
+    from freetoken.kernel.triton.hc_mix import hc_mix, supported
     from freetoken.kernel.triton.int8_group_linear import int8_group_dequant
     from freetoken.kernel.triton.moe_shared_gate import shared_gate_mul_add
 
     hc, eps, dim = 4, 1e-6, 4 * hidden
+    if is_xpu() and not supported(hidden, lowrank, hc):
+        pytest.skip("hc_mix does not take this shape on XPU")
     gen = torch.Generator(device="cuda").manual_seed(0)
 
     def randn(*shape, scale=1.0):

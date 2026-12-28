@@ -26,6 +26,7 @@ from freetoken.kernel.triton.nvfp4_fused_moe import (
 )
 from freetoken.utils import init_logger
 from freetoken.utils.arch import get_rocm_gfx_arch
+from freetoken.utils.device import is_xpu
 
 logger = init_logger(__name__)
 
@@ -42,12 +43,17 @@ _DECODE_WARPS = 4
 _DECODE_MARLIN_TILES = ((16, 16, 2, 4), (8, 32, 2, 4))
 # gfx12, tuned on gfx1201 with Qwen4 down (N x K = 2048 x 512) and gate_up (1024 x 2048): one warp drops the LDS exchange and barriers of every short-K loop trip
 _DECODE_MARLIN_TILES_GFX12 = ((8, 16, 4, 1), (8, 64, 2, 8))
+# Arc Pro B70, cold weights: Qwen4 down (2048 x 512) at sub-group 16 runs 16.0 -> 15.1 us; gate_up keeps the default tile
+_DECODE_MARLIN_TILES_XPU = ((16, 16, 2, 2), (8, 32, 2, 4))
+_DECODE_MARLIN_WARP_SIZE_XPU = (16, 32)
 _DECODE_MARLIN_DEEPK_THRESHOLD = 2048
 
 
 def _decode_marlin_tiles() -> Tuple[Tuple[int, int, int, int], Tuple[int, int, int, int]]:
     if (get_rocm_gfx_arch() or "").startswith("gfx12"):
         return _DECODE_MARLIN_TILES_GFX12
+    if is_xpu():
+        return _DECODE_MARLIN_TILES_XPU
     return _DECODE_MARLIN_TILES
 
 
@@ -117,7 +123,9 @@ def decode_gemm_marlin(
     packed_i32 = packed.view(torch.int32)  # [S, N, K // 8]
     scale = e4m3_kernel_view(scale)
     total_routes = M * top_k
-    block_n, block_kw, unroll, warps = _decode_marlin_tiles()[K >= _DECODE_MARLIN_DEEPK_THRESHOLD]
+    deep = K >= _DECODE_MARLIN_DEEPK_THRESHOLD
+    block_n, block_kw, unroll, warps = _decode_marlin_tiles()[deep]
+    launch_opts = {"warp_size": _DECODE_MARLIN_WARP_SIZE_XPU[deep]} if is_xpu() else {}
     # int64 activation loads need contiguous 16-bit rows that start 16-byte aligned
     a_wide = (
         a.dtype in (torch.bfloat16, torch.float16)
@@ -141,8 +149,10 @@ def decode_gemm_marlin(
         A_ROW_IS_ROUTE=a_row_is_route,
         A_WIDE=a_wide,
         MUL_ROUTED_WEIGHT=mul_routed_weight,
+        SKIP_INACTIVE=is_xpu(),
         compute_type=_tl_dtype(c.dtype),
         num_warps=warps,
+        **launch_opts,
     )
 
 
@@ -287,7 +297,7 @@ def _device_rho_class(device_index: int) -> str:
 
 @functools.lru_cache(maxsize=None)
 def _prefill_tuning(device_index: int) -> _PrefillTuning:
-    if is_rocm():
+    if is_rocm() or is_xpu():
         # TODO: tune for AMD GPUs; they keep the H100 tuning
         return _TUNING_H100
     rho_class = _device_rho_class(device_index)
@@ -325,7 +335,7 @@ def _prefill_use_scale_words(scale: torch.Tensor, K: int, cfg: Dict[str, Any], d
 
 def _prefill_fast_decode(block_m: int, per_expert: float, device_index: int) -> int:
     """FAST_DECODE of the prefill kernel: 0 keeps the fp16 pair decode (ROCm: the fast decode is PTX inline asm), 1 words, 2 bytes."""
-    if is_rocm():
+    if is_rocm() or is_xpu():
         return 0
     tuning = _prefill_tuning(device_index)
     if per_expert < tuning.pair_decode_below:

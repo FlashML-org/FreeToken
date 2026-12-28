@@ -14,6 +14,7 @@ import triton.language as tl
 
 from freetoken.kernel.triton.bf16_linear import pdl_enabled
 from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
+from freetoken.utils.device import is_xpu
 
 
 # The column axis is sized for the longest context, so most programs of a short context exit at once.
@@ -21,6 +22,9 @@ from freetoken.kernel.triton.e4m3_compat import e4m3_native_cx, e4m3_u8_to_f32
 DECODE_MAX_ROWS = 64
 DECODE_PROGRAMS_PER_SM = 2
 PREFILL_PROGRAMS_PER_SM = 64
+# Intel decode reads the slab cold, after the step's weight streams, and needs many more loads in flight.
+DECODE_PROGRAMS_PER_SM_XPU = 8
+DECODE_WARPS_XPU = 8
 # A program scores up to this many rows of one request (spec verify) against each key tile it loads.
 MAX_ROWS_PER_REQUEST = 16
 
@@ -214,8 +218,9 @@ def qsa_mqa_paged(
     heads_p = triton.next_power_of_2(q.shape[1])
     row_slots = max(triton.next_power_of_2(rows_per_request), triton.cdiv(16, heads_p))
     groups = q.shape[0] // rows_per_request
+    xpu_decode = is_xpu() and q.shape[0] <= DECODE_MAX_ROWS
     if q.shape[0] <= DECODE_MAX_ROWS:
-        tiles_per_program, programs_per_sm = 1, DECODE_PROGRAMS_PER_SM
+        tiles_per_program, programs_per_sm = 1, DECODE_PROGRAMS_PER_SM_XPU if xpu_decode else DECODE_PROGRAMS_PER_SM
     else:
         tiles_per_program, programs_per_sm = 8, PREFILL_PROGRAMS_PER_SM
     chunks = triton.cdiv(columns, BLOCK_N * tiles_per_program)
@@ -260,7 +265,7 @@ def qsa_mqa_paged(
         FP8=fp8,
         USE_PDL=pdl,
         # with more warps Hopper takes wgmma, whose fp8 accumulation is not exact
-        num_warps=2,
+        num_warps=DECODE_WARPS_XPU if xpu_decode else 2,
         **({"launch_pdl": True} if pdl else {}),
     )
     return logits, visible_blocks

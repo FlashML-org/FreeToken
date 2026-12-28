@@ -25,7 +25,9 @@
 #include <utility>
 #include <vector>
 
+#if !FREETOKEN_USE_XPU
 #include <freetoken/hip_compat.h>
+#endif
 #include <torch/extension.h>
 
 #include "format.h"
@@ -477,6 +479,7 @@ struct CpuMoeExecutor {
     sync_cv.wait(lk, [&] { return completed.load(std::memory_order_acquire) >= target; });
   }
 
+#if !FREETOKEN_USE_XPU
   void submit_with_cuda_stream(uintptr_t stream, int layer_id, int num_tokens) {
     const MoeTask t = task(layer_id, num_tokens);
     HostTask& h = host_tasks.try_emplace(to_word(t), HostTask{this, t}).first->second;
@@ -486,6 +489,7 @@ struct CpuMoeExecutor {
   void sync_with_cuda_stream(uintptr_t stream) {
     cudaLaunchHostFunc(reinterpret_cast<cudaStream_t>(stream), &CpuMoeExecutor::sync_cb, this);
   }
+#endif
 
   // Start the busy-poll coordinator over the doorbell. ``pin_core`` >= 0
   // pins the coordinator to that logical CPU (the worker auto-sizing reserves it), so its
@@ -516,6 +520,7 @@ struct CpuMoeExecutor {
     kernel_io->combine(stream, reinterpret_cast<void*>(out), num_tokens, accumulate);
   }
   bool flag_pending() const { return gpu_sync && gpu_sync->pending(); }
+  bool flag_timed_out() const { return gpu_sync && gpu_sync->timed_out(); }
   // Complete a doorbell the coordinator never answered so the stream can make progress.
   void poison_flag() {
     if (gpu_sync) gpu_sync->cpu_done();
@@ -586,11 +591,13 @@ struct CpuMoeExecutor {
     sync();
   }
 
+#if !FREETOKEN_USE_XPU
   static void CUDART_CB submit_cb(void* ud) {
     HostTask* h = reinterpret_cast<HostTask*>(ud);
     h->exec->submit(h->task);
   }
   static void CUDART_CB sync_cb(void* ud) { reinterpret_cast<CpuMoeExecutor*>(ud)->sync(); }
+#endif
 };
 
 }  // namespace
@@ -611,11 +618,13 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("swiglu_alpha"), py::arg("swiglu_limit"),
            py::arg("core_ids"), py::arg("x_ptr"), py::arg("ids_ptr"), py::arg("w_ptr"),
            py::arg("y_ptr"))
+#if !FREETOKEN_USE_XPU
       .def("submit_with_cuda_stream", &CpuMoeExecutor::submit_with_cuda_stream,
            py::arg("stream"), py::arg("layer_id"), py::arg("num_tokens"),
            py::call_guard<py::gil_scoped_release>())
       .def("sync_with_cuda_stream", &CpuMoeExecutor::sync_with_cuda_stream,
            py::arg("stream"), py::call_guard<py::gil_scoped_release>())
+#endif
       .def("run", &CpuMoeExecutor::run, py::arg("layer_id"), py::arg("num_tokens"),
            py::call_guard<py::gil_scoped_release>())
       .def("flag_served", [](const CpuMoeExecutor& e) { return e.flag_served.load(); })
@@ -624,6 +633,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("num_tokens"))
       .def("flag_wait", &CpuMoeExecutor::flag_wait, py::arg("stream"))
       .def("flag_pending", &CpuMoeExecutor::flag_pending)
+      .def("flag_timed_out", &CpuMoeExecutor::flag_timed_out)
       .def("enable_kernel_io", &CpuMoeExecutor::enable_kernel_io)
       .def("flag_publish", &CpuMoeExecutor::flag_publish, py::arg("stream"), py::arg("x"), py::arg("ids"), py::arg("w"),
            py::arg("layer_id"), py::arg("num_tokens"))
@@ -635,7 +645,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            [](CpuMoeExecutor& e, bool v) { e.spin_wait.store(v, std::memory_order_relaxed); },
            py::arg("enabled"))
       .def("get_spin_wait", [](const CpuMoeExecutor& e) { return e.spin_wait.load(); });
+#if !FREETOKEN_USE_XPU
   freetoken::cpu_moe::bind_locked_fetch(m);
+#endif
   m.def("memops_probe", &GpuSync::probe, py::arg("stream"));
   m.def("kernel_io_probe", &freetoken::cpu_moe::KernelIo::probe, py::arg("stream"));
   m.def("host_func_capture_safe", &GpuSync::host_func_capture_safe);

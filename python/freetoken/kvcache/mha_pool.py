@@ -5,6 +5,7 @@ from typing import ClassVar, Sequence
 import torch
 from freetoken.distributed import get_tp_info
 from freetoken.utils import div_even
+from freetoken.utils.device import DEVICE_TYPE
 
 from .base import BaseKVCachePool
 from .format import NONE, ROW_SCALE_FORMATS, KVFormat
@@ -91,7 +92,7 @@ class MHAKVCache(BaseKVCachePool):
         self._v_buffer = None
         self._kv_buffer = None
         self._scale_buffer = None
-        if device.type == "cuda":
+        if device.type == DEVICE_TYPE:
             torch.cuda.synchronize(device)
             torch.cuda.empty_cache()
         self._alloc(num_storage_layers, num_pages, page_size, local_kv_heads)

@@ -22,7 +22,8 @@ from triton.language.extra import libdevice
 from triton.language.extra.cuda import gdc_wait, gdc_launch_dependents
 from triton.language import target_info
 
-from freetoken.utils.arch import is_rocm, is_sm90_supported
+from freetoken.utils.arch import is_sm90_supported
+from freetoken.utils.device import DEVICE_TYPE
 
 SILU = 0
 GELU = 1
@@ -54,7 +55,7 @@ def _pdl_supported() -> bool:
 
 @triton.jit
 def _fast_tanh(x):
-    if target_info.is_hip():
+    if not target_info.is_cuda():
         return libdevice.tanh(x)
     # PTX tanh.approx.f32 — single HW op, matches flashinfer math::tanh.
     return tl.inline_asm_elementwise(
@@ -65,7 +66,7 @@ def _fast_tanh(x):
 
 @triton.jit
 def _fast_ex2(x):
-    if target_info.is_hip():
+    if not target_info.is_cuda():
         return libdevice.exp2(x)
     # PTX ex2.approx.f32 — matches __expf fast path used by flashinfer silu.
     return tl.inline_asm_elementwise(
@@ -137,7 +138,7 @@ def _act_and_mul(
     alpha: float = 0.0,
     limit: float = 0.0,
 ):
-    assert x.is_cuda and x.is_contiguous()
+    assert x.device.type == DEVICE_TYPE and x.is_contiguous()
     d = x.shape[-1] // 2
     out_shape = x.shape[:-1] + (d,)
     if out is None:
@@ -154,7 +155,7 @@ def _act_and_mul(
     _act_and_mul_kernel[grid](
         o2, x2, d, alpha, limit, ACT=kind, ENABLE_PDL=pdl,
         BLOCK_D=block_d, num_warps=4, num_stages=num_stages,
-        **({} if is_rocm() else {"launch_pdl": pdl}),
+        **({"launch_pdl": True} if pdl else {}),
     )
     return out
 

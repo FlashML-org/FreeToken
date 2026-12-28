@@ -91,7 +91,7 @@ def get_free_memory(device: torch.device) -> int:
 
 @functools.cache
 def _cu_graph_upload():
-    if sys.platform != "linux" or torch.version.hip is not None:
+    if sys.platform != "linux" or torch.version.cuda is None:
         return None
     fn = ctypes.CDLL("libcuda.so.1").cuGraphUpload
     fn.argtypes = [ctypes.c_void_p, ctypes.c_void_p]

@@ -24,6 +24,7 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.bf16_linear import pdl_enabled
+from freetoken.utils.device import is_xpu
 
 # Shared with kernel/triton/dsv41/topk.py.
 _RADIX = 5
@@ -34,6 +35,8 @@ _PASSES = -(-32 // _RADIX)
 SELECT_RADIX = 8
 SELECT_BINS = 1 << SELECT_RADIX
 SELECT_PASSES = 32 // SELECT_RADIX
+# Intel SLM atomics serialize updates to one address, and real scores crowd a few bins; spread each bin over copies.
+_HIST_COPIES = tl.constexpr(32 if is_xpu() else 1)
 # Widest tile one program keeps in registers; wider rows split into chunks of this width.
 SELECT_CHUNK = 8192
 # The merge keeps up to this many candidates resident and streams past it (rows over ~512K tokens).
@@ -53,6 +56,15 @@ def _load_keys(logits_row, columns, limit):
     live = columns < limit
     value = tl.load(logits_row + columns, mask=live, other=-float("inf"))
     return tl.where(live & (value > -float("inf")), _monotone_key(value), 0)
+
+
+@triton.jit
+def _histogram(digit, mask, BINS: tl.constexpr):
+    if _HIST_COPIES == 1:
+        return tl.histogram(digit, BINS, mask=mask)
+    lane = tl.arange(0, digit.shape[0]) % _HIST_COPIES
+    hist = tl.histogram(digit * _HIST_COPIES + lane, BINS * _HIST_COPIES, mask=mask)
+    return tl.sum(tl.reshape(hist, (BINS, _HIST_COPIES)), axis=1)
 
 
 @triton.jit
@@ -84,11 +96,7 @@ def _resident_prefix(key, k_eff, BINS: tl.constexpr, RADIX: tl.constexpr, PASSES
     for step in tl.static_range(PASSES):
         shift = RADIX * (PASSES - 1 - step)
         if not settled:
-            hist = tl.histogram(
-                ((key >> shift) & (BINS - 1)).to(tl.int32),
-                BINS,
-                mask=(key != 0) & ((key & keep) == prefix),
-            )
+            hist = _histogram(((key >> shift) & (BINS - 1)).to(tl.int32), (key != 0) & ((key & keep) == prefix), BINS)
             prefix, keep, k_rem, settled = _narrow(hist, prefix, keep, k_rem, shift, BINS)
     return prefix, tl.where(settled, k_eff, k_rem)
 
@@ -211,11 +219,7 @@ def select_candidates_streamed(
                 index = tile * TILE + slots
                 key = tl.load(key_row + index, mask=index < count, other=0, cache_modifier=".cg")
                 key = key.to(tl.uint32, bitcast=True)
-                hist += tl.histogram(
-                    ((key >> shift) & (BINS - 1)).to(tl.int32),
-                    BINS,
-                    mask=(key != 0) & ((key & keep) == prefix),
-                )
+                hist += _histogram(((key >> shift) & (BINS - 1)).to(tl.int32), (key != 0) & ((key & keep) == prefix), BINS)
             prefix, keep, k_rem, settled = _narrow(hist, prefix, keep, k_rem, shift, BINS)
     ties = tl.where(settled, k_eff, k_rem)
     above = 0

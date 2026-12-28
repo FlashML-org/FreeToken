@@ -74,11 +74,13 @@ def if_runs_in_parallel(stream: torch.cuda.Stream | None) -> bool:
     from freetoken.env import ENV
 
     from .arch import is_rocm
+    from .device import is_xpu
 
     parallel = ENV.AUX_STREAM_PARALLEL.value
     if parallel is None:
         # ROCm has few HW queues (4 on gfx12xx) and extra streams slow the GPU down, so the aux branch stays serial there for now
-        parallel = not is_rocm()
+        # XPU graphs gain nothing from the fork and pay for its events
+        parallel = not is_rocm() and not is_xpu()
     return stream is not None and parallel and torch.cuda.is_current_stream_capturing()
 
 

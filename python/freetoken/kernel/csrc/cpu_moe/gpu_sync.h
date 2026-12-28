@@ -67,6 +67,9 @@ class GpuSync {
   // Submitted but not polled yet (watchdog only).
   bool pending() const;
 
+  // Whether a gpu_wait() gave up before cpu_done(), so the step after it read stale rows.
+  bool timed_out() const;
+
   // Device addresses of the two words, for KernelIo.
   uintptr_t ready_word() const;
   uintptr_t done_word() const;

@@ -22,6 +22,7 @@ import torch
 
 from freetoken.kernel import backend
 from freetoken.utils import init_logger
+from freetoken.utils.device import is_xpu
 
 from ..registry import LayerKind, register_method
 from ..scheme import NVFP4_GROUP as GROUP, QuantKind
@@ -41,6 +42,7 @@ class TritonNvfp4MoEKernel(MoEKernel):
     name = "triton"
     cpu_format = "nvfp4"
     shards = True
+    supports_inactive_slots = is_xpu()
 
     def unusable_reason(self, cfg: MoEConfig) -> str | None:
         reason = self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)

@@ -24,6 +24,7 @@ import torch
 
 from freetoken.kernel.pinned import alloc_pinned_tensor
 from freetoken.utils import init_logger
+from freetoken.utils.device import DEVICE_TYPE
 
 logger = init_logger(__name__)
 
@@ -351,13 +352,15 @@ class CpuMoeExecutor:
         # probe): its coordinator needs a core of its own, which the auto thread sizing
         # below reserves (a coordinator time-slicing against the GEMV workers measurably
         # destabilizes throughput on fully-subscribed boxes).
-        self._flag_sync = _FLAG_SYNC and device.type == "cuda"
+        self._flag_sync = _FLAG_SYNC and device.type == DEVICE_TYPE
         if self._flag_sync and not _cpu_moe.memops_probe(torch.cuda.current_stream().cuda_stream):
             logger.info_rank0(
                 "cpu-moe flag handshake unavailable: stream memory operations failed the "
                 "startup probe; using the cudaLaunchHostFunc sync"
             )
             self._flag_sync = False
+        if device.type == "xpu" and not self._flag_sync:
+            raise RuntimeError("CPU MoE on XPU runs only with the flag handshake: FREETOKEN_CPU_MOE_FLAG_SYNC=0 is set, or its startup probe failed on this GPU")
         # ROCm 7.14 returns wrong results when it replays host-function nodes, so there only the doorbell is graph-safe.
         self._graph_capture_safe = self._flag_sync or _cpu_moe.host_func_capture_safe()
 
@@ -778,6 +781,8 @@ class CpuMoeExecutor:
             self._ext.flag_publish(stream, x.data_ptr(), ids.data_ptr(), w.data_ptr(), layer_id, bs)
             return (bs, torch.empty_like(x), True)
 
+        if hidden_states.device.type == "xpu":
+            raise NotImplementedError(f"CPU MoE decode on XPU needs bf16 hidden states and kernel IO, got {hidden_states.dtype} with kernel IO {'on' if self._kernel_io else 'off'}")
         # D2H: ship this step's activations + routing to pinned host memory.
         io = self._io
         io["x"][:bs].copy_(hidden_states, non_blocking=True)
@@ -848,6 +853,8 @@ class CpuMoeExecutor:
         coordinator never responded). Called by the engine once per forward -- a single
         flag read -- so a dead coordinator surfaces as a loud error on the next step
         instead of silently shipping stale expert outputs."""
+        if self._flag_sync and self._ext.flag_timed_out():
+            raise RuntimeError("CPU MoE: the GPU gave up waiting for the CPU experts of a decode step, so its output is wrong")
         if self._unhealthy:
             raise RuntimeError(
                 "CPU MoE flag-handshake watchdog fired: a decode step's doorbell was "

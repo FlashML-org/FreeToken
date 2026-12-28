@@ -1,0 +1,294 @@
+#include <algorithm>
+#include <chrono>
+#include <cstring>
+#include <stdexcept>
+#include <thread>
+
+#include <c10/xpu/XPUFunctions.h>
+#include <sycl/ext/intel/experimental/cache_control_properties.hpp>
+#include <sycl/sycl.hpp>
+
+#include "gpu_sync.h"
+#include "gpu_sync_io.h"
+
+namespace freetoken::cpu_moe {
+namespace {
+
+namespace intel = sycl::ext::intel::experimental;
+namespace oneapi = sycl::ext::oneapi::experimental;
+
+using Uncached = intel::cache_control<intel::cache_mode::uncached, oneapi::cache_level::L1, oneapi::cache_level::L3>;
+using UncachedRead = decltype(oneapi::properties(intel::read_hint<Uncached>));
+using UncachedWrite = decltype(oneapi::properties(intel::write_hint<Uncached>));
+
+// A running kernel and the CPU see each other's writes only past the GPU caches; volatile and system-scope atomics still hit them.
+template <typename T>
+T host_load(const T* p) {
+  oneapi::annotated_ptr<T, UncachedRead> u(const_cast<T*>(p));
+  return u[0];
+}
+
+template <typename T>
+void host_store(T* p, T v) {
+  oneapi::annotated_ptr<T, UncachedWrite> u(p);
+  u[0] = v;
+}
+
+void system_fence() { sycl::atomic_fence(sycl::memory_order::seq_cst, sycl::memory_scope::system); }
+
+// An endless wait makes the driver reset the GPU, so a wait gives up after this many reads of host memory.
+constexpr int kMaxReads = 200000;
+
+struct Words {
+  alignas(64) int64_t ready;
+  alignas(64) int64_t done;
+  alignas(64) int64_t timed_out;
+};
+
+Words* alloc_words() {
+  auto* w = static_cast<Words*>(sycl::aligned_alloc_host(4096, sizeof(Words), c10::xpu::get_device_context()));
+  if (w == nullptr) throw std::runtime_error("CPU MoE flag allocation failed");
+  std::memset(w, 0, sizeof(Words));
+  return w;
+}
+
+sycl::queue& queue_of(uintptr_t stream) { return *reinterpret_cast<sycl::queue*>(stream); }
+
+struct Submit {
+  Words* words;
+  int64_t task;
+  void operator()() const {
+    host_store(&words->done, int64_t{0});
+    system_fence();
+    host_store(&words->ready, task);
+    system_fence();
+  }
+};
+
+struct Wait {
+  Words* words;
+  void operator()() const {
+    int reads = 0;
+    while (host_load(&words->done) < 1) {
+      if (++reads == kMaxReads) {
+        host_store(&words->timed_out, int64_t{1});
+        break;
+      }
+      sycl::atomic_fence(sycl::memory_order::acquire, sycl::memory_scope::system);
+    }
+    system_fence();
+  }
+};
+
+float bf16_bits_to_float(uint16_t b) { return sycl::bit_cast<float>(static_cast<uint32_t>(b) << 16); }
+
+// Round to nearest even, the same rounding as a torch bf16 add.
+uint16_t float_to_bf16_bits(float f) {
+  const uint32_t u = sycl::bit_cast<uint32_t>(f);
+  if ((u & 0x7fffffffu) > 0x7f800000u) return 0x7fc0;
+  return static_cast<uint16_t>((u + 0x7fffu + ((u >> 16) & 1u)) >> 16);
+}
+
+constexpr int kGroup = 256;
+
+// publish_kernel of gpu_sync_io.cu, one work-group.
+struct Publish {
+  const uint16_t* x;
+  const int32_t* ids;
+  const float* w;
+  int64_t n_x, n_ids;
+  uint16_t* io_x;
+  int32_t* io_ids;
+  float* io_w;
+  int64_t *ready, *done;
+  int64_t task;
+  int32_t* has_cpu;
+
+  void operator()(sycl::nd_item<1> it) const {
+    const int64_t lane = it.get_local_id(0);
+    bool mine = false;
+    for (int64_t i = lane; i < n_ids; i += kGroup) mine |= ids[i] >= 0;
+    if (!sycl::any_of_group(it.get_group(), mine)) {
+      if (lane == 0) {
+        *has_cpu = 0;
+        host_store(done, int64_t{1});
+        system_fence();
+      }
+      return;
+    }
+    const bool wide = (reinterpret_cast<uintptr_t>(x) | reinterpret_cast<uintptr_t>(io_x)) % 8 == 0 && n_x % 4 == 0;
+    if (wide) {
+      for (int64_t i = lane; i < n_x / 4; i += kGroup)
+        host_store(reinterpret_cast<uint64_t*>(io_x) + i, reinterpret_cast<const uint64_t*>(x)[i]);
+    } else {
+      for (int64_t i = lane; i < n_x; i += kGroup) host_store(io_x + i, x[i]);
+    }
+    for (int64_t i = lane; i < n_ids; i += kGroup) {
+      host_store(io_ids + i, ids[i]);
+      host_store(io_w + i, w[i]);
+    }
+    system_fence();
+    sycl::group_barrier(it.get_group());
+    if (lane == 0) {
+      *has_cpu = 1;
+      host_store(done, int64_t{0});
+      system_fence();
+      host_store(ready, task);
+      system_fence();
+    }
+  }
+};
+
+// Cached loads of io_y, although the spec does not promise that they see the CPU's last write: tests saw no stale row, and uncached loads cost about 70 us more per layer.
+struct Combine {
+  uint16_t* out;
+  const uint16_t* io_y;
+  const int32_t* has_cpu;
+  int64_t n;
+  bool accumulate;
+
+  void operator()(sycl::nd_item<1> it) const {
+    const bool on = *has_cpu != 0;
+    if (accumulate && !on) return;
+    for (int64_t i = it.get_global_id(0); i < n; i += it.get_global_range(0)) {
+      float v = accumulate ? bf16_bits_to_float(out[i]) : 0.0f;
+      if (on) v += bf16_bits_to_float(io_y[i]);
+      out[i] = float_to_bf16_bits(v);
+    }
+  }
+};
+
+sycl::nd_range<1> combine_range(int64_t n) {
+  return {static_cast<size_t>(std::min<int64_t>((n + kGroup - 1) / kGroup, 64)) * kGroup, kGroup};
+}
+
+}  // namespace
+
+struct GpuSync::Impl {
+  Words* words = nullptr;
+};
+
+GpuSync::GpuSync(bool) : impl_(std::make_unique<Impl>()) { impl_->words = alloc_words(); }
+
+GpuSync::~GpuSync() { sycl::free(impl_->words, c10::xpu::get_device_context()); }
+
+// One round trip with both kernels already running: the CPU must see the doorbell and the GPU the answer.
+bool GpuSync::probe(uintptr_t stream) {
+  GpuSync sync;
+  sync.gpu_submit(stream, 7);
+  sync.gpu_wait(stream);
+  const auto start = std::chrono::steady_clock::now();
+  uint64_t task = 0;
+  while ((task = sync.cpu_poll()) == 0 && std::chrono::steady_clock::now() - start < std::chrono::seconds(2)) std::this_thread::yield();
+  sync.cpu_done();
+  queue_of(stream).wait_and_throw();
+  return task == 7 && !sync.timed_out();
+}
+
+bool GpuSync::host_func_capture_safe() { return false; }
+
+void GpuSync::gpu_submit(uintptr_t stream, uint64_t task) {
+  queue_of(stream).single_task(Submit{impl_->words, static_cast<int64_t>(task)});
+}
+
+void GpuSync::gpu_wait(uintptr_t stream) { queue_of(stream).single_task(Wait{impl_->words}); }
+
+uint64_t GpuSync::cpu_poll() {
+  const int64_t task = flag_load_acquire(&impl_->words->ready);
+  if (task == 0) return 0;
+  flag_store_release(&impl_->words->ready, 0);
+  return static_cast<uint64_t>(task);
+}
+
+void GpuSync::cpu_done() { flag_store_release(&impl_->words->done, 1); }
+
+bool GpuSync::pending() const { return flag_load_acquire(&impl_->words->ready) != 0 && flag_load_acquire(&impl_->words->done) == 0; }
+
+bool GpuSync::timed_out() const { return flag_load_acquire(&impl_->words->timed_out) != 0; }
+
+uintptr_t GpuSync::ready_word() const { return reinterpret_cast<uintptr_t>(&impl_->words->ready); }
+
+uintptr_t GpuSync::done_word() const { return reinterpret_cast<uintptr_t>(&impl_->words->done); }
+
+KernelIo::KernelIo(uintptr_t ready, uintptr_t done, const void* x, const int32_t* ids, const float* w, const void* y, int hidden,
+                   int top_k)
+    : ready_(reinterpret_cast<volatile int64_t*>(ready)),
+      done_(reinterpret_cast<volatile int64_t*>(done)),
+      x_(static_cast<uint16_t*>(const_cast<void*>(x))),
+      ids_(const_cast<int32_t*>(ids)),
+      w_(const_cast<float*>(w)),
+      y_(static_cast<const uint16_t*>(y)),
+      hidden_(hidden),
+      top_k_(top_k) {
+  auto& device = c10::xpu::get_raw_device(c10::xpu::current_device());
+  has_cpu_ = sycl::malloc_device<int32_t>(1, device, c10::xpu::get_device_context());
+  if (has_cpu_ == nullptr) throw std::runtime_error("CPU MoE kernel IO: has_cpu allocation failed");
+  sycl::queue(c10::xpu::get_device_context(), device).fill(has_cpu_, 0, 1).wait();
+}
+
+KernelIo::~KernelIo() { sycl::free(has_cpu_, c10::xpu::get_device_context()); }
+
+void KernelIo::publish(uintptr_t stream, const void* x, const int32_t* ids, const float* w, int num_tokens, uint64_t task) {
+  queue_of(stream).parallel_for(
+      sycl::nd_range<1>(kGroup, kGroup),
+      Publish{static_cast<const uint16_t*>(x), ids, w, static_cast<int64_t>(num_tokens) * hidden_, static_cast<int64_t>(num_tokens) * top_k_,
+              x_, ids_, w_, const_cast<int64_t*>(ready_), const_cast<int64_t*>(done_), static_cast<int64_t>(task), has_cpu_});
+}
+
+void KernelIo::combine(uintptr_t stream, void* out, int num_tokens, bool accumulate) {
+  const int64_t n = static_cast<int64_t>(num_tokens) * hidden_;
+  if (n == 0) return;
+  queue_of(stream).parallel_for(combine_range(n), Combine{static_cast<uint16_t*>(out), y_, has_cpu_, n, accumulate});
+}
+
+// A ringing step, its combine and a skipped step on scratch memory, checking every word they write.
+std::string KernelIo::probe(uintptr_t stream) {
+  struct alignas(64) Area {
+    int64_t ready, done;
+    uint16_t x[8], io_x[8], io_y[8], out[8];
+    int32_t ids[2], io_ids[2], has_cpu;
+    float w[2], io_w[2];
+  };
+  const auto ctx = c10::xpu::get_device_context();
+  auto* h = static_cast<Area*>(sycl::aligned_alloc_host(64, sizeof(Area), ctx));
+  if (h == nullptr) return "pinned scratch allocation failed";
+  std::memset(h, 0, sizeof(Area));
+  for (int i = 0; i < 8; ++i) {
+    h->x[i] = static_cast<uint16_t>(0x3f80 + i);
+    h->io_y[i] = 0x3f80;  // 1.0
+    h->out[i] = 0x4000;   // 2.0
+  }
+  h->ids[0] = 3;
+  h->ids[1] = -1;
+  h->w[0] = 0.25f;
+  h->w[1] = 0.75f;
+  auto& q = queue_of(stream);
+  auto publish = [&] {
+    q.parallel_for(sycl::nd_range<1>(kGroup, kGroup),
+                   Publish{h->x, h->ids, h->w, 8, 2, h->io_x, h->io_ids, h->io_w, &h->ready, &h->done, 5, &h->has_cpu});
+  };
+  std::string reason;
+  try {
+    publish();
+    q.wait_and_throw();
+    if (h->ready != 5 || h->done != 0 || h->has_cpu != 1) reason = "publish wrote wrong handshake words";
+    if (std::memcmp(h->io_x, h->x, sizeof(h->x)) || std::memcmp(h->io_ids, h->ids, sizeof(h->ids)) || std::memcmp(h->io_w, h->w, sizeof(h->w)))
+      reason = "publish wrote wrong IO rows";
+    q.parallel_for(combine_range(8), Combine{h->out, h->io_y, &h->has_cpu, 8, true});
+    q.wait_and_throw();
+    if (reason.empty() && std::any_of(h->out, h->out + 8, [](uint16_t v) { return v != 0x4040; })) reason = "combine returned a wrong sum";
+    h->ready = 0;
+    h->ids[0] = -1;
+    publish();
+    q.parallel_for(combine_range(8), Combine{h->out, h->io_y, &h->has_cpu, 8, false});
+    q.wait_and_throw();
+    const bool zeros = std::all_of(h->out, h->out + 8, [](uint16_t v) { return v == 0; });
+    if (reason.empty() && (h->ready != 0 || h->done != 1 || h->has_cpu != 0 || !zeros)) reason = "a skipped step wrote wrong words";
+  } catch (const sycl::exception& e) {
+    reason = e.what();
+  }
+  sycl::free(h, ctx);
+  return reason;
+}
+
+}  // namespace freetoken::cpu_moe

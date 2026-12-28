@@ -8,6 +8,8 @@ import triton
 import triton.language as tl
 from flashlib.kernels.slot_cache import lru_ensure
 
+from freetoken.utils.device import DEVICE_TYPE
+
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
 # count). "recency" (default) fetches the experts most-recently active before this step
 # (LRU on the expert -> prioritizes recurring misses, lowering the steady miss rate);
@@ -85,7 +87,7 @@ def ensure_experts_hybrid(
     The same launch splits the routes: ``expert_ids`` becomes the GPU slots in place, and
     ``clamp`` gives CPU routes slot 0 instead of -1 for GEMM kernels that read every slot.
     ``fetch_cap`` bounds the fetch count after ``max_fetch`` / ``fetch_fraction`` (a fixed-size staging buffer)."""
-    assert expert_ids.is_cuda, "the hybrid ensure kernel runs on the GPU"
+    assert expert_ids.device.type == DEVICE_TYPE, "the hybrid ensure kernel runs on the GPU"
     # Q16 fixed point: the kernel caps in integers.
     frac_q16 = min(1 << 16, max(0, round(fetch_fraction * (1 << 16))))
     weights = weights.contiguous()
@@ -358,8 +360,9 @@ def _ensure_experts_hybrid_kernel(
     e_vec = tl.load(expert_ids_ptr + off_a, mask=a_mask, other=0)
     is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) > 0
     # FIXME: Remove once Triton 3.8 is unsupported. Its AMD backend folds histogram counts > 0 to false.
+    # The Intel backend of Triton 3.8 folds them too.
     # https://github.com/triton-lang/triton/pull/11246
-    if torch.version.hip is not None and tl.constexpr(triton.__version__).startswith("3.8."):
+    if torch.version.cuda is None and tl.constexpr(triton.__version__).startswith("3.8."):
         is_active = tl.histogram(e_vec, BLOCK_E, mask=a_mask) != 0
     tl.store(active_mask_ptr + off_e, is_active.to(tl.int32), mask=e_mask)
     slot = tl.load(slot_for_id_ptr + base + off_e, mask=e_mask, other=-1)

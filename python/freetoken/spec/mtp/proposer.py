@@ -17,6 +17,7 @@ from freetoken.models.blocks import embed_input_ids
 from freetoken.spec.proposer import DraftContext, Proposer, SpecProposal, check_draft_path
 from freetoken.spec.mtp.relay import HiddenRelay
 from freetoken.utils import init_logger
+from freetoken.utils.device import DEVICE_TYPE
 
 if TYPE_CHECKING:
     from freetoken.core import Req
@@ -181,7 +182,7 @@ class MTPProposer(Proposer):
 
     def __init__(self, config, target_model) -> None:
         super().__init__(config, target_model)
-        self.device = torch.device("cuda", torch.cuda.current_device())
+        self.device = torch.device(DEVICE_TYPE, torch.cuda.current_device())
         self.dtype = config.dtype
         path = config.speculative_draft_model_path or config.model_path
         from freetoken.layers.moe import OffloadMoELayer, iter_moe_layers

@@ -23,7 +23,8 @@ from freetoken.core import get_global_ctx
 from freetoken.distributed import get_parallel
 from freetoken.layers import BaseOP, OPList, ParallelLMHead, VocabParallelEmbedding
 from freetoken.models.blocks import BaseLLMModel
-from freetoken.utils import nvtx_annotate
+from freetoken.utils import init_logger, nvtx_annotate
+from freetoken.utils.device import is_xpu
 
 from .attention import Qwen4ExpAttention
 from .config import PLE_NGRAM_STATE
@@ -37,6 +38,8 @@ if TYPE_CHECKING:
     from freetoken.core import Batch
     from freetoken.models.blocks import FeatureSink
     from freetoken.models.config import ModelConfig
+
+logger = init_logger(__name__)
 
 
 def build_linear_mixer(config: ModelConfig, layer_id: int, prefix: str) -> BaseOP:
@@ -194,7 +197,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
         ple_layers = self.model.ple_layers
         if not ple_layers:
             return 0
-        from .ple import PinnedUVATable, ZeroTable, derive_ngram_hash_constants
+        from .ple import ChunkedUVATable, PinnedUVATable, ZeroTable, derive_ngram_hash_constants
 
         if getattr(engine_config, "use_dummy_weight", False):
             # Dummy fill leaves the int64 hash buffers garbage (a zero vocab size divides by
@@ -215,7 +218,7 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
                 emb.attach_table(ZeroTable(offsets[-1] + sizes[-1], args.ngram_head_dim))
             return 0
 
-        if engine_config.ple_backend == "disk":
+        if engine_config.ple_backend == "disk" and not is_xpu():
             from .ple_disk import DiskRowTable, resolve_row_source
 
             # one WAIT node per captured graph: the flag protocol supports a single consume
@@ -246,7 +249,15 @@ class Qwen4ExpForCausalLM(BaseLLMModel):
             self.forward_host_ctx = disk_table.forward_host_ctx
             return 0
 
-        from .weight import load_ple_table
+        from .weight import load_ple_table, load_ple_table_chunks
+
+        if is_xpu():
+            if engine_config.ple_backend == "disk":
+                logger.info_rank0("--ple-backend disk is not available on Intel XPU; loading the n-gram table to pinned host memory")
+            self._ple_table, rows_per_chunk, scale = load_ple_table_chunks(engine_config.model_path, self._config.qwen4_args)
+            for ple in ple_layers:
+                ple.ple_embedding.attach_table(ChunkedUVATable(self._ple_table, rows_per_chunk, float(scale)))
+            return sum(c.nbytes for c in self._ple_table)
 
         table = load_ple_table(engine_config.model_path, self._config.qwen4_args)
         self._ple_table = table  # owns the pinned HostBank; keep it alive

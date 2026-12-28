@@ -7,6 +7,7 @@ import triton
 import triton.language as tl
 
 from freetoken.kernel.triton.e4m3_compat import e4m3_kernel_view, e4m3_native_cx, e4m3_u8_to_f32
+from freetoken.utils.device import DEVICE_TYPE
 
 # E2M1 (NVFP4) value table indexed by the 4-bit code.
 _E2M1_VALUES = [
@@ -18,7 +19,7 @@ _E2M1_VALUES = [
 @functools.lru_cache(maxsize=None)
 def _e2m1_lut(device_index: int) -> torch.Tensor:
     return torch.tensor(
-        _E2M1_VALUES, dtype=torch.float32, device=torch.device("cuda", device_index)
+        _E2M1_VALUES, dtype=torch.float32, device=torch.device(DEVICE_TYPE, device_index)
     )
 
 
