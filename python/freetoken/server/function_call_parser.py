@@ -1227,8 +1227,10 @@ class MistralLarge5Detector(BaseFormatDetector):
             return StreamingParseResult(normal_text=text, calls=[])
         normal = text[:idx].strip()
         actions = []
-        # Unparsed segments and prose after an args object: surfaced as content
-        # instead of vanishing when a sibling call parses.
+        # Closed-but-unusable segments and prose after an args object: surfaced
+        # as content instead of vanishing when a sibling call parses. A segment
+        # whose args object never closes is a truncated call, not content:
+        # dropping it keeps wire fragments out of normal_text at length.
         leftovers = []
         i = idx
         while i != -1:
@@ -1251,7 +1253,10 @@ class MistralLarge5Detector(BaseFormatDetector):
                 continue
             js = self._extract_json_object(args_from)
             if js is None:
-                leftovers.append(seg.strip())
+                # No balanced args object: generation was cut off (or the call
+                # never carried args). Drop it; finish_reason stays length.
+                i = j
+                continue
             else:
                 try:
                     parsed = json.loads(js)
@@ -1267,8 +1272,6 @@ class MistralLarge5Detector(BaseFormatDetector):
                     else:
                         leftovers.append(seg.strip())
             i = j
-        if not actions:
-            return StreamingParseResult(normal_text=(normal + "\n" + text[idx:]).strip(), calls=[])
         content = "\n".join(part for part in [normal, *leftovers] if part)
         return StreamingParseResult(normal_text=content, calls=self.parse_base_json(actions, tools))
 
@@ -1308,7 +1311,9 @@ class MistralLarge5Detector(BaseFormatDetector):
             if js is None:
                 if nxt == -1:
                     break  # segment may still close with a later chunk
-                normal_parts.append(seg.strip())
+                # The next opener already arrived but this segment never
+                # closed: a truncated call, not content -- drop the markup
+                # instead of surfacing it as text.
                 self._buffer = buf[len(self.bot_token) + len(seg):]
                 continue
             try:
@@ -1371,10 +1376,11 @@ class MistralLarge5Detector(BaseFormatDetector):
         if not residual:
             return ""
         if self.bot_token in residual:
-            # A call cut off before its args object closed: detect_and_parse
-            # surfaces such a segment as content, so do not suppress the
-            # markup at end of stream either.
-            return residual.replace(self.bot_token, "", 1).strip()
+            # A call cut off before its args object closed (generation hit
+            # max_tokens mid-args): drop the unfinished segment. Surfacing
+            # it as content would leak raw wire markup into the reply;
+            # finish_reason stays length and no call is fabricated.
+            return ""
         if self.current_tool_name_sent:
             return ""
         if self.prev_tool_call_arr and residual.strip() in ("", self.tool_call_separator.strip()):

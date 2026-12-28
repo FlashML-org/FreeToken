@@ -65,16 +65,21 @@ def test_bad_args_do_not_sink_sibling_call():
     assert "get_time" in result.normal_text
 
 
-def test_args_without_brace_is_preserved():
+def test_args_without_brace_is_dropped_not_preserved():
+    # A segment whose args never close is a truncated call, not content:
+    # the complete sibling survives, the fragment does not leak as text.
     result = _parse('[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}[TOOL_CALLS]get_time[ARGS]')
     assert [c.name for c in result.calls] == ["get_weather"]
-    assert "get_time" in result.normal_text
+    assert "get_time" not in result.normal_text
+    assert "[TOOL_CALLS]" not in result.normal_text
 
 
-def test_all_bad_returns_raw_text():
+def test_truncated_call_returns_empty_content():
+    # Only a truncated call and nothing else: no fabricated call, no wire
+    # markup in the reply (finish_reason stays length upstream).
     result = _parse('[TOOL_CALLS]get_weather[ARGS]nope')
     assert result.calls == []
-    assert "[TOOL_CALLS]" in result.normal_text
+    assert result.normal_text == ""
 
 
 def test_invalid_name_is_dropped_not_forwarded():
@@ -116,6 +121,46 @@ def test_streaming_text_between_calls_is_not_lost():
     result = _parse(wire)
     assert [c.name for c in result.calls] == ["get_weather", "get_time"]
     assert "between" in result.normal_text and "tail" in result.normal_text
+
+
+def test_streaming_truncated_call_is_dropped_not_leaked():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    wire = 'Let me check. [TOOL_CALLS]bash[ARGS]{"command": "ls /'
+    texts = []
+    calls = []
+    for chunk in wire:
+        text, chunk_calls = parser.parse_stream_chunk(chunk)
+        texts.append(text)
+        calls.extend(chunk_calls)
+    joined = "".join(texts) + parser.finish_stream()
+    assert calls == []
+    assert "Let me check." in joined
+    assert "[TOOL_CALLS]" not in joined and "[ARGS]" not in joined
+    # and the non-stream view agrees
+    result = _parse(wire)
+    assert result.calls == []
+    assert "Let me check." in result.normal_text
+    assert "[TOOL_CALLS]" not in result.normal_text and "[ARGS]" not in result.normal_text
+
+
+def test_streaming_complete_then_truncated_keeps_first_call_only():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    wire = (
+        '[TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}'
+        '[TOOL_CALLS]get_time[ARGS]{"zone": "UT'
+    )
+    texts = []
+    calls = []
+    for chunk in wire:
+        text, chunk_calls = parser.parse_stream_chunk(chunk)
+        texts.append(text)
+        calls.extend(chunk_calls)
+    assert [c.name for c in calls if c.name] == ["get_weather"]
+    joined = "".join(texts) + parser.finish_stream()
+    assert "[TOOL_CALLS]" not in joined and "[ARGS]" not in joined
+    result = _parse(wire)
+    assert [c.name for c in result.calls] == ["get_weather"]
+    assert "[TOOL_CALLS]" not in result.normal_text
 
 
 def test_streaming_bad_args_are_visible_and_do_not_stick():
