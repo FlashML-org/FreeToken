@@ -196,11 +196,12 @@ def _think_grammar(
     lines.append(f"think: {begin} think_content {end}")
     # xgrammar regexes match special tokens by text, so a plain `content`
     # inside think would swallow [/THINK] as text and the block would never
-    # close: the first token must not start with '[', and a second segment
-    # must not start with '{' or '[' either (same shape as pretool_content).
-    # Once the first token is consumed, [/THINK] is the only exit.
+    # close (the mask stays unconstrained for the whole think). Every
+    # segment must therefore start with a token that is neither a special
+    # token nor '{'/'[': the first segment forbids a leading '[', later
+    # segments allow only a whitespace run before the first content token.
     lines.append(
-        r"think_content: /[^[]+/ (/[ \t\r\n]*[^{\[\s](.|\n)*/)"
+        r"think_content: /[^[]+/ (/[ \t\r\n]*[^\[\s](.|\n)*/)"
     )
     lines += [r"content: /(.|\n)+/", r"SAFE_WS: /[ \t\r\n]{1,8}/"]
     return "\n".join(lines) + "\n"
