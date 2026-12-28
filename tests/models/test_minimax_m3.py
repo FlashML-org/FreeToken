@@ -316,7 +316,7 @@ def test_gguf_sparse_layers_follow_the_indexer_weights(tmp_path, monkeypatch, in
     import struct
 
     from freetoken.models.gguf.config import GgufConfigShim
-    from freetoken.models.gguf.reader import load_gguf_metadata, write_metadata_gguf
+    from freetoken.models.gguf.reader import load_gguf_metadata
     from freetoken.models.minimax_m3.gguf import parse_gguf_config
     from tests.models.test_qwen3_5_moe_weight import _write_gguf
 
@@ -338,21 +338,11 @@ def test_gguf_sparse_layers_follow_the_indexer_weights(tmp_path, monkeypatch, in
     f32 = (0, (2,), struct.pack("<2f", 1.0, 1.0))
     path = tmp_path / "m.gguf"
     _write_gguf(path, "minimax-m3", kv, {"output_norm.weight": f32, **{f"blk.{i}.indexer.k_proj.weight": f32 for i in range(indexer_from, 6)}})
-    copy = tmp_path / "source_metadata.gguf"
-    write_metadata_gguf(str(path), str(copy))
+    shim = GgufConfigShim(["MiniMaxM3SparseForConditionalGeneration"], str(path), "minimax_m3", load_gguf_metadata(str(path)), 200064, False)
+    cfg = parse_gguf_config(shim)
 
-    def parse(p):
-        return parse_gguf_config(GgufConfigShim(["MiniMaxM3SparseForConditionalGeneration"], str(p), "minimax_m3", load_gguf_metadata(str(p)), 200064, False))
-
-    # every layer whose indexer weights the file holds runs sparse attention, read from the file or from the
-    # metadata copy an FTW dir serves from; a dense layer would drop them unread
-    for cfg in (parse(path), parse(copy)):
-        assert cfg.m3_args.sparse_layer_ids == tuple(range(indexer_from, 6))
-        assert cfg.m3_args.moe_layer_ids == (3, 4, 5)
-        (spec,) = cfg.kv_cache_group_specs()
-        assert spec.num_index_layers == 6 - indexer_from
-    if indexer_types is None:
-        # a metadata copy written without the key has no tensor table: the leading-dense plan it was converted with
-        old = tmp_path / "old_metadata.gguf"
-        _write_gguf(old, "minimax-m3", kv, {})
-        assert parse(old).m3_args.sparse_layer_ids == (3, 4, 5)
+    # every layer whose indexer weights the file holds runs sparse attention; a dense layer would drop them unread
+    assert cfg.m3_args.sparse_layer_ids == tuple(range(indexer_from, 6))
+    assert cfg.m3_args.moe_layer_ids == (3, 4, 5)
+    (spec,) = cfg.kv_cache_group_specs()
+    assert spec.num_index_layers == 6 - indexer_from

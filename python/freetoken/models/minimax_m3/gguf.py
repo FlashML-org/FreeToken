@@ -82,7 +82,7 @@ def _sparse_layers(shim: GgufConfigShim, num_layers: int, dense: int) -> list[in
     if types is None:
         index = gguf_tensor_index(shim.model_path)
         if not index:
-            # an FTW dir's metadata-only GGUF written before the key was recorded there: the plan it was converted with
+            # an FTW dir's metadata-only GGUF has no tensor table: MiniMax-M3's plan, llama.cpp's rule for a missing key
             return [0] * dense + [1] * (num_layers - dense)
         return [int(f"blk.{i}.indexer.k_proj.weight" in index) for i in range(num_layers)]
     # llama.cpp reads the key as a per-layer array or one value for every layer
