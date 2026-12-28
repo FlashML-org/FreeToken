@@ -811,8 +811,10 @@ async def _generate_events_impl(
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
     # Snapshot the cumulative completion count when the first non-reasoning
-    # text appears: every token up to that ack was reasoning (the closing
-    # marker rides the same ack). 0 until then; stays 0 without a parser.
+    # text appears, once reasoning has actually been seen: every token up to
+    # that ack was reasoning (the closing marker rides the same ack). 0
+    # until then; stays 0 without a parser or without any reasoning.
+    seen_reasoning = False
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -826,10 +828,11 @@ async def _generate_events_impl(
         if reasoning_parser is not None and content_delta:
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
             if reasoning_delta:
+                seen_reasoning = True
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
                     yield ReasoningDelta(stripped_reasoning)
-            if content_delta and usage.reasoning_tokens == 0:
+            if content_delta and seen_reasoning and not usage.reasoning_tokens:
                 usage.reasoning_tokens = usage.completion_tokens
         if content_delta:
             if tool_parser is not None:
@@ -920,6 +923,13 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     timings: dict[str, Any] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
+    # Count reasoning tokens the same way the streaming path does: feed each
+    # ack through an incremental parser and snapshot the cumulative
+    # completion count at the first non-reasoning delta (only once reasoning
+    # has actually been seen). Counting must never break generation.
+    count_parser = _make_reasoning_parser(spec, state)
+    seen_reasoning = False
+    reasoning_tokens = 0
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -929,12 +939,24 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
         full_content += ack.incremental_output
+        if count_parser is not None and ack.incremental_output:
+            try:
+                r_delta, c_delta = count_parser.parse_stream_chunk(ack.incremental_output)
+            except Exception:  # noqa: BLE001 -- counting is best-effort
+                r_delta, c_delta = "", ""
+            if r_delta:
+                seen_reasoning = True
+            if c_delta and seen_reasoning and not reasoning_tokens:
+                reasoning_tokens = completion_tokens
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
             break
 
     reasoning_text, content_text = _split_reasoning(full_content, spec, state)
+    if reasoning_tokens == 0 and reasoning_text.strip() and not content_text.strip():
+        # Reasoning-only generation: no non-reasoning delta ever arrived.
+        reasoning_tokens = completion_tokens
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
     tool_calls: list[ToolCallItem] = []
@@ -955,4 +977,5 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         matched_stop=engine_matched_stop,
         cached_tokens=cached_tokens,
         timings=timings,
+        reasoning_tokens=reasoning_tokens,
     )
