@@ -243,7 +243,10 @@ def convert_responses_to_genspec(
                 other.append(converted[0])
                 deferred_images.extend(converted[1]["content"])
                 continue
-            if deferred_images:
+            # A run of tool messages stays adjacent: flush deferred images
+            # only when a non-tool message follows (a text-only output is
+            # itself a tool message and must not split the run either).
+            if deferred_images and any(m.get("role") != "tool" for m in converted):
                 other.append({"role": "user", "content": deferred_images})
                 deferred_images = []
             for m in converted:
