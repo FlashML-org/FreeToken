@@ -149,11 +149,11 @@ def _tool_call_grammar(
 def _base_grammar(mode: str, fcall: str, json_schema: dict[str, Any] | None, json_only: bool) -> str:
     if json_only:
         return f"start: SAFE_WS? %json {json.dumps(json_schema, separators=(',', ':'))}\n"
-    body = {"auto": "content | (content? fcalls)", "required": "fcalls", "none": "content"}[mode]
+    body = {"auto": "content | (precall? fcalls)", "required": "fcalls", "none": "content"}[mode]
     lines = [f"start: body | SAFE_WS? %json {json.dumps(json_schema, separators=(',', ':'))}"
              if json_schema is not None else "start: body"]
     if fcall:
-        lines += [f"body: {body}", f"fcalls: {fcall}"]
+        lines += [f"body: {body}", f"fcalls: precall? {fcall}", r"precall: /[^[]+/"]
     else:
         lines.append(f"body: {body}")
     # a single regex, not a group repeated with +: xgrammar's accept_token is
@@ -183,16 +183,18 @@ def _think_grammar(
     body = {"auto": "think? (content | fcalls)", "required": "think? fcalls", "none": "think? content"}[mode]
     lines = [start, f"body: {body}"]
     if fcall:
-        # GrammarFactory only restricts pre-tool text when a JSON schema is
-        # present (a bare object must not be swallowed as text before the
-        # tool call); otherwise plain content may precede the calls.
+        # Pre-call text must never swallow [TOOL_CALLS] as regex text: with a
+        # plain `content` prefix the mask stays unconstrained and a required
+        # call can be deferred forever. A `precall` token with no '[' forces
+        # the call path (free text still flows through `content` in auto).
         if json_schema is not None and not json_only:
             lines.append(f"fcalls: pretool_content? {fcall}")
             # flattened from the factory's repeated alternation: same language,
             # one regex, no nested + loop (accept_token is O(history) per call)
             lines.append(r"pretool_content: /([ \t\r\n]+|[ \t\r\n]*[^{\[\s](.|\n)*)/")
         else:
-            lines.append(f"fcalls: content? {fcall}")
+            lines.append(f"fcalls: precall? {fcall}")
+            lines.append(r"precall: /[^[]+/")
     lines.append(f"think: {begin} think_content {end}")
     # xgrammar regexes match special tokens by text, so a plain `content`
     # inside think would swallow [/THINK] as text and the block would never
