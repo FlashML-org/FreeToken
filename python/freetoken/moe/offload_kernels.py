@@ -70,6 +70,7 @@ def ensure_experts_hybrid(
     fetch_fraction: float = 0.0,
     clamp: bool = False,
     fetch_cap: int | None = None,
+    backoff: torch.Tensor | None = None,
 ) -> HybridRoutes:
     """Capped-fetch variant of ``ensure_experts`` (hybrid backend).
 
@@ -84,14 +85,15 @@ def ensure_experts_hybrid(
 
     The same launch splits the routes: ``expert_ids`` becomes the GPU slots in place, and
     ``clamp`` gives CPU routes slot 0 instead of -1 for GEMM kernels that read every slot.
-    ``fetch_cap`` bounds the fetch count after ``max_fetch`` / ``fetch_fraction`` (a fixed-size staging buffer)."""
+    ``backoff`` temporarily lifts the auto split when CPU jobs finish late. The slot
+    limit and ``fetch_cap`` (a fixed-size staging buffer) always apply."""
     assert expert_ids.is_cuda, "the hybrid ensure kernel runs on the GPU"
     # Q16 fixed point: the kernel caps in integers.
     frac_q16 = min(1 << 16, max(0, round(fetch_fraction * (1 << 16))))
     weights = weights.contiguous()
     routes = HybridRoutes(expert_ids, torch.empty_like(weights), torch.empty_like(expert_ids))
     cap = cache.num_experts if fetch_cap is None else fetch_cap
-    _ensure_experts_hybrid_gpu(cache, layer_id, expert_ids, weights, routes, clamp, max_fetch, frac_q16, cap)
+    _ensure_experts_hybrid_gpu(cache, layer_id, expert_ids, weights, routes, clamp, max_fetch, frac_q16, cap, backoff)
     return routes
 
 
@@ -147,6 +149,7 @@ def _ensure_experts_hybrid_gpu(
     max_fetch: int,
     frac_q16: int,
     fetch_cap: int,
+    backoff: torch.Tensor | None,
 ) -> None:
     id_of_slot, usage = cache.pool_state(layer_id)
     num_slots = id_of_slot.numel()
@@ -170,6 +173,7 @@ def _ensure_experts_hybrid_gpu(
         weights,
         routes.cpu_ids,
         routes.gpu_w,
+        backoff,
         *(cache.hybrid_stats if cache.collect_stats else (expert_ids,) * 2),
         layer_id,
         expert_ids.numel(),
@@ -306,6 +310,7 @@ def _ensure_experts_hybrid_kernel(
     weights_ptr,
     cpu_ids_ptr,
     gpu_w_ptr,
+    backoff_ptr,
     stats_ptr,
     stats_layer_ptr,
     layer_id,
@@ -384,6 +389,12 @@ def _ensure_experts_hybrid_kernel(
                 (lo + 1) * ((1 << 16) - fetch_frac_q16), (num_missing - lo - 1) * fetch_frac_q16
             )
             max_fetch = tl.where(cost_lo <= cost_hi, lo, lo + 1)
+    if backoff_ptr is not None:
+        # Spend a retry interval only when the original split would send work to the CPU.
+        remaining = tl.load(backoff_ptr)
+        bypass = (remaining > 0) & (num_missing > max_fetch)
+        max_fetch = tl.where(bypass, num_missing, max_fetch)
+        tl.store(backoff_ptr, remaining - bypass.to(tl.int32))
     is_hit = is_active & (slot >= 0)
     # a pool smaller than num_experts may hold fewer free slots than misses
     num_fetch = tl.minimum(tl.minimum(num_missing, tl.minimum(max_fetch, fetch_cap)), cache_size - tl.sum(is_hit.to(tl.int32)))

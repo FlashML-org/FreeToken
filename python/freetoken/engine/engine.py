@@ -1187,6 +1187,16 @@ class Engine:
         """
         if config.moe_hybrid_max_fetch >= 0:
             return  # explicit fixed cap
+        if os.getenv("FREETOKEN_HYBRID_ADAPTIVE") == "1":
+            executor = cache.cpu_executor
+            # Independent feedback on ranks sharing a CPU pool could drop or duplicate routes.
+            if config.tp_info.size == 1 and executor is not None and executor._kernel_io and self.dtype == torch.bfloat16:
+                cache.hybrid_backoff = torch.zeros(
+                    (cache.num_layers, executor.max_tokens + 1, 2), dtype=torch.int32, device=cache.device
+                )
+                logger.info_rank0("adaptive hybrid enabled for overlapped decode of pinned experts")
+            else:
+                logger.warning_rank0("adaptive hybrid requires TP1 and bf16 kernel IO, using the usual split")
         if self.split_experts and self.split_experts.shares_cpu_pools:
             # ranks sharing a node's CPU pool must split the routes the same way: rank 0 (which always runs a pool)
             # decides; a rank with its own pool covers its whole slice either way, so it resolves its own fraction

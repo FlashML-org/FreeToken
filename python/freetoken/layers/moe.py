@@ -369,7 +369,17 @@ class OffloadMoELayer(MoELayer):
         # complete payload or the bank's zero fill (never uninitialized storage), times weight 0
         # with several quants this holds only because the cache zeroes its staging area after prefill
         clamp = not self.skips_inactive_slots
-        gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(self.layer_id, topk_ids, topk_weights, clamp=clamp)
+        backoff = None
+        if (
+            cache.hybrid_backoff is not None
+            and _HYBRID_OVERLAP
+            and self.layer_id not in cache.locked_hybrid
+            and hidden_states.dtype == torch.bfloat16
+        ):
+            backoff = cache.hybrid_backoff[self.layer_id, hidden_states.shape[0]]
+        gpu_slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(
+            self.layer_id, topk_ids, topk_weights, clamp=clamp, backoff=backoff
+        )
         if self.expert_shard is not None:
             split_check.check_split(self.layer_id, cpu_ids)
         if executor is None:
@@ -400,7 +410,7 @@ class OffloadMoELayer(MoELayer):
         )
         if not _HYBRID_OVERLAP:
             return gpu_routed + cpu_routed_early
-        return executor.decode_sync(pending, add_to=gpu_routed)
+        return executor.decode_sync(pending, add_to=gpu_routed, backoff=backoff)
 
     def _prefill_routed(
         self,

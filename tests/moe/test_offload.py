@@ -951,6 +951,36 @@ def test_hybrid_ensure_matches_lru_reference(monkeypatch, layout, clamp, mode):
 
 
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+def test_hybrid_backoff_expires_on_cpu_splits_in_graph():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    _init_tp()
+    cache = OffloadMoeCache(num_layers=1, num_experts=16, cache_size=16, device=torch.device("cuda"),
+                           decode_target="hybrid", hybrid_max_fetch=1)
+    cache.hybrid_backoff = torch.zeros((1, 2, 2), dtype=torch.int32, device="cuda")
+    backoff = cache.hybrid_backoff[0, 1]
+    ids = torch.tensor([[0, 1, 2]], dtype=torch.int32, device="cuda")
+    weights = torch.rand_like(ids, dtype=torch.float32)
+    cache.ensure_experts_hybrid(0, ids.clone(), weights, backoff=backoff)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        slots, gpu_w, cpu_ids = cache.ensure_experts_hybrid(0, ids.clone(), weights, backoff=backoff)
+    cache.reset()
+    backoff.fill_(2)
+    # An all-hit replay between two bypasses must not make the second bypass expire early.
+    for first, remaining, cpu in [(0, 1, 0), (0, 1, 0), (3, 0, 0), (6, 0, 2)]:
+        ids.copy_(torch.arange(first, first + 3, device="cuda").view_as(ids))
+        graph.replay()
+        assert backoff.tolist() == [remaining, 2]
+        assert (cpu_ids >= 0).sum().item() == cpu
+        assert torch.equal(cpu_ids, torch.where(slots < 0, ids, -1))
+        assert torch.equal(gpu_w, torch.where(slots < 0, 0.0, weights))
+        assert torch.equal(cache.id_of_slot[slots[slots >= 0].long()], ids[slots >= 0])
+    cache.reset()
+    assert backoff.tolist() == [0, 0]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 @pytest.mark.parametrize("rows,top_k,E", [(16, 8, 256), (4, 8, 256), (13, 5, 192)])
 @pytest.mark.parametrize("by_recency", [True, False])
 @pytest.mark.parametrize("fetch_cap", [None, 0, 3])

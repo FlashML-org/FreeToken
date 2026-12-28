@@ -504,6 +504,9 @@ struct CpuMoeExecutor {
     gpu_sync->gpu_submit(stream, to_word(task(layer_id, num_tokens)));
   }
   void flag_wait(uintptr_t stream) { gpu_sync->gpu_wait(stream); }
+  void flag_observe(uintptr_t stream, uintptr_t backoff) {
+    kernel_io->observe(stream, reinterpret_cast<int32_t*>(backoff));
+  }
   void enable_kernel_io() {
     kernel_io = std::make_unique<KernelIo>(gpu_sync->ready_word(), gpu_sync->done_word(), io_x, io_ids, io_w, io_y, params.H,
                                            params.top_k);
@@ -623,6 +626,7 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
       .def("flag_signal", &CpuMoeExecutor::flag_signal, py::arg("stream"), py::arg("layer_id"),
            py::arg("num_tokens"))
       .def("flag_wait", &CpuMoeExecutor::flag_wait, py::arg("stream"))
+      .def("flag_observe", &CpuMoeExecutor::flag_observe, py::arg("stream"), py::arg("backoff"))
       .def("flag_pending", &CpuMoeExecutor::flag_pending)
       .def("enable_kernel_io", &CpuMoeExecutor::enable_kernel_io)
       .def("flag_publish", &CpuMoeExecutor::flag_publish, py::arg("stream"), py::arg("x"), py::arg("ids"), py::arg("w"),

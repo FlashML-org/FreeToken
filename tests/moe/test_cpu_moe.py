@@ -861,11 +861,14 @@ def test_cpu_moe_graph_dtype_and_hybrid_accumulation(dtype, accumulate):
     ids = torch.tensor([[0, 2, -1, 5], [-1, -1, -1, -1]], device="cuda", dtype=torch.int32)
     weights = torch.rand(2, 4, device="cuda")
     add = torch.randn_like(hidden)
+    backoff = None
+    if ex._kernel_io and dtype == torch.bfloat16 and accumulate:
+        backoff = torch.zeros(2, device="cuda", dtype=torch.int32)
 
     def forward():
         pending = ex.decode_submit(1, hidden, weights, ids)
         assert pending[2] == (ex._kernel_io and dtype == torch.bfloat16)
-        return ex.decode_sync(pending, add_to=add.clone() if accumulate else None)
+        return ex.decode_sync(pending, add_to=add.clone() if accumulate else None, backoff=backoff)
 
     forward()
     torch.cuda.synchronize()
@@ -877,8 +880,13 @@ def test_cpu_moe_graph_dtype_and_hybrid_accumulation(dtype, accumulate):
     for step in range(6):
         hidden.add_(0.125)
         ids.fill_(-1) if step % 2 else ids[0].copy_(torch.tensor([1, 3, -1, 7], device="cuda"))
+        if backoff is not None:
+            backoff.fill_(2)
         graph.replay()
         torch.cuda.synchronize()
+        if backoff is not None:
+            # Skipped jobs preserve history. A real job either finishes in time or extends the delay.
+            assert backoff.tolist() in ([[2, 2]] if step % 2 else [[0, 0], [5, 5]])
         ex._io["x"][:2].copy_(hidden.cpu())
         ex._io["ids"][:2].copy_(ids.cpu())
         ex._io["w"][:2].copy_(weights.cpu())

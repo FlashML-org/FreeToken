@@ -269,6 +269,8 @@ class OffloadMoeCache:
         self.expert_recency = torch.full(
             (self.num_layers, self.num_experts), -1, dtype=torch.int64, device=self.device
         )
+        # [layer, decode rows, (remaining, last delay)] at stable addresses across graph replays.
+        self.hybrid_backoff: torch.Tensor | None = None
         # Host source banks (one [num_experts, ...] tensor per layer, so layers can
         # carry independent host attributes -- see layer_residency) and their GPU
         # slot caches, keyed by the format's bank schema (attached by
@@ -829,6 +831,8 @@ class OffloadMoeCache:
         self.num_indices.zero_()
         self.num_missing_full.zero_()
         self.expert_recency.fill_(-1)
+        if self.hybrid_backoff is not None:
+            self.hybrid_backoff.zero_()
         self.stat_missing.zero_()
         self.stat_active.zero_()
         self.stat_calls.zero_()
@@ -1209,13 +1213,19 @@ class OffloadMoeCache:
         ensure_experts(self, layer_id, expert_ids)
 
     def ensure_experts_hybrid(
-        self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
+        self,
+        layer_id: int,
+        expert_ids: torch.Tensor,
+        weights: torch.Tensor,
+        clamp: bool = False,
+        backoff: torch.Tensor | None = None,
     ) -> HybridRoutes:
         """Capped-fetch LRU for the hybrid backend.
 
         Like :meth:`ensure_experts` but assigns slots to (and schedules copies for) at
         most ``hybrid_max_fetch`` -- or ``~hybrid_fetch_fraction * misses`` when the
-        fraction is set -- of this step's missing experts; the overflow misses are
+        fraction is set -- of this step's missing experts. During adaptive backoff
+        the GPU fetches as many misses as fit. The overflow misses are
         left non-resident and ``expert_ids`` is rewritten to their cache slot (hit or
         freshly fetched) or ``-1`` (overflow -> compute on the CPU). ``num_indices`` holds
         the capped fetch count (for ``copy_missing``); ``num_missing_full`` the pre-cap
@@ -1234,7 +1244,7 @@ class OffloadMoeCache:
             # a locked layer fetches through the staging, so at most its rows per step
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
         self._pending_fetch_cap = cap
-        return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
+        return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap, backoff)
 
     def materialize_layer(self, layer_id: int) -> None:
         from freetoken.moe.offload_kernels import materialize_layer
@@ -1250,6 +1260,8 @@ class OffloadMoeCache:
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)
+        if self.hybrid_backoff is not None:
+            self.hybrid_backoff.zero_()
 
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0
