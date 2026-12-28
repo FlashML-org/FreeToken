@@ -35,6 +35,8 @@ parsers all resolve automatically from the checkpoint and the GPU.
 | `--model-path`, `--model` | required | Local dir, HF repo id, a `.gguf` file, or an FTW dir (auto-detected) |
 | `--served-model-name` | basename of `--model` | Model id reported by `/v1/models` |
 | `--hf-overrides` | — | JSON object applied to the checkpoint's config as vLLM's `--hf-overrides`: a nested config section updates key by key, any other value is replaced whole. A YaRN `rope_parameters` override serves `original_max_position_embeddings * factor` positions |
+| `--lora-path` | — | Path to a PEFT LoRA adapter directory (`adapter_config.json` and `adapter_model.safetensors`, or `peft/` subdir) |
+| `--lora-scale` | 1.0 | Multiplier applied on top of PEFT scaling (`lora_alpha / r`); `0.0` disables the delta |
 
 ### Server & runtime
 

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 from dataclasses import dataclass, field
 from typing import List, Tuple
@@ -48,6 +49,8 @@ class ServerArgs(SchedulerConfig):
     # a turn cannot also kill the engine — see server/launch.py:_detach_process_group.
     shell_mode: bool = False
     served_model_name: str | None = None
+    lora_path: str | None = None
+    lora_scale: float = 1.0
     tool_call_parser: str = "llama3"
     # How chat prompts are rendered: "hf", "dsv4", "dsv41" or "qwen4" (see tokenizer/renderers); parse_args resolves "auto" once
     tokenizer_mode: str = "auto"
@@ -1083,6 +1086,20 @@ def parse_args(
     )
 
     parser.add_argument(
+        "--lora-path",
+        type=str,
+        default=ServerArgs.lora_path,
+        help="Path to a PEFT LoRA adapter directory (adapter_config.json + adapter_model.safetensors).",
+    )
+
+    parser.add_argument(
+        "--lora-scale",
+        type=float,
+        default=ServerArgs.lora_scale,
+        help="Multiplier applied on top of PEFT scaling (lora_alpha / r); 0.0 disables the delta.",
+    )
+
+    parser.add_argument(
         "--shell-mode",
         action="store_true",
         help="Run the server in shell mode.",
@@ -1135,6 +1152,13 @@ def parse_args(
 
     if kwargs["model_path"].startswith("~"):
         kwargs["model_path"] = os.path.expanduser(kwargs["model_path"])
+
+    if math.isnan(kwargs["lora_scale"]) or math.isinf(kwargs["lora_scale"]):
+        parser.error(f"--lora-scale must be finite, got {kwargs['lora_scale']}")
+    if kwargs["lora_path"] == "":
+        parser.error("--lora-path is empty; omit it to disable LoRA")
+    if kwargs["lora_path"] is not None and kwargs["lora_path"].startswith("~"):
+        kwargs["lora_path"] = os.path.expanduser(kwargs["lora_path"])
 
     # every process reads the GGUF config, tokenizer workers included, so the choice travels in the environment
     from freetoken.models.gguf.mmproj import MMPROJ_ENV

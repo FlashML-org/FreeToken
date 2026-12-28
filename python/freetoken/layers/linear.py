@@ -59,6 +59,7 @@ class _LinearTPImpl(BaseOP):
         self.quant_method = quant_method_for(quant_config, self, prefix)
         self.quant_method.create_weights(self)
         self.bias = torch.empty(local_osize) if has_bias else None
+        self._lora = None
         if self.split_axis is not None:
             full = full_osize if self.split_axis == 0 else full_isize
             _register_split(self, self.split_axis, full, group, segments)
@@ -66,8 +67,14 @@ class _LinearTPImpl(BaseOP):
     def finalize(self) -> None:
         self.quant_method.finalize(self)
 
+    def _apply_with_lora(self, x: torch.Tensor) -> torch.Tensor:
+        y = self.quant_method.apply(self, x)
+        if self._lora is not None:
+            y = self._lora.apply(x, y)
+        return y
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.quant_method.apply(self, x)
+        return self._apply_with_lora(x)
 
 
 class LinearReplicated(_LinearTPImpl):
@@ -216,7 +223,7 @@ class LinearOProj(_LinearTPImpl):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        y = self.quant_method.apply(self, x)
+        y = self._apply_with_lora(x)
         return self._group.all_reduce(y)
 
 
@@ -243,7 +250,7 @@ class LinearRowParallel(_LinearTPImpl):
 
     def forward(self, x: torch.Tensor, *, reduce: bool = True) -> torch.Tensor:
         """``reduce=False`` returns this rank's partial sum, for a caller that folds it into a later all-reduce."""
-        y = self.quant_method.apply(self, x)
+        y = self._apply_with_lora(x)
         if reduce:
             y = self._group.all_reduce(y)
         return y
