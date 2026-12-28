@@ -205,7 +205,7 @@ ft ctl [--base-url http://127.0.0.1:1919] [--api-key KEY] [--timeout 10] [--json
 ## ft launch
 
 ```bash
-ft launch {claude,codex,dsh,hermes,openclaw,opencode,pi} [options] [-- <agent args>]
+ft launch {claude,codex,dsh,freehand,hermes,openclaw,opencode,ouroboros,pi} [options] [-- <agent args>]
 ```
 
 Discovers the served model via `/v1/models`, writes the agent's provider
@@ -223,10 +223,16 @@ the default in `settings.json`. A later plain `pi` uses it too, unless your
 first. Pi's `/thinking` offers the levels the model supports. To use another
 config directory, set `PI_CODING_AGENT_DIR`.
 
+Freehand runs with its own home, `~/.freehand/freetoken-launch`, so `~/.freehand`
+and the sessions and skills in it are neither changed nor used. Ouroboros has every
+model slot pointed at the server in `~/Ouroboros/data/settings.json`, which has to
+happen while it is stopped: if one is running with other settings, `ft launch` says
+so and changes nothing.
+
 | Flag | Meaning |
 |---|---|
 | `--server URL` | Server to point the agent at (default `http://127.0.0.1:1919`) |
-| `--api-key KEY` | Key of a server started with `--api-key` (default `$FREETOKEN_API_KEY`). The agent gets it in its environment; Hermes and OpenClaw keep it in their config files |
+| `--api-key KEY` | Key of a server started with `--api-key` (default `$FREETOKEN_API_KEY`). The agent gets it in its environment; Hermes, OpenClaw and Ouroboros keep it in their config files |
 | `--dry-run` | Print the planned config changes and command, touch nothing |
 | `-y`, `--yes` | Approve install/config prompts |
 | `--config` | Configure without launching |
