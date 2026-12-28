@@ -89,7 +89,11 @@ if IS_ROCM:
 else:
     runtime_include_dirs, runtime_library_dirs = _cuda_runtime_paths()
     runtime_lib = "cudart"
-    runtime_link_args = []
+    # _host links libtvm_ffi.so (site-packages) and cudart (CUDA toolkit):
+    # neither is on the default loader path, so stamp both dirs as rpaths or
+    # the extension fails to load at import time.
+    runtime_link_args = [f"-Wl,-rpath,{d}" for d in runtime_library_dirs]
+    runtime_link_args.append(f"-Wl,-rpath,{str(Path(tvm_ffi.libinfo.find_libtvm_ffi()).parent)}")
     extra_compile = ["-O3", "-std=c++20"]
     # Device sources (.cu, built by nvcc): SASS for each major arch, which also runs on the newer minors of that major,
     # plus PTX for the oldest arch nvcc 13 supports, which the driver builds for any other GPU at load.
