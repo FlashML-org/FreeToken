@@ -468,6 +468,10 @@ async def prerender_error(spec: GenSpec, state: Any) -> GenerationError | None:
         manager = await asyncio.to_thread(build)
     except Exception:  # noqa: BLE001 -- server fault, not this request's problem
         return None
+    if manager is None or not hasattr(manager, "render_prompt"):
+        # A state whose tokenizer is not built yet (tests, pre-warmup):
+        # skip validation rather than turning a healthy request into a 400.
+        return None
     try:
         await asyncio.to_thread(manager.render_prompt, msg)
     except Exception as exc:  # noqa: BLE001 -- mirror the worker's classification
