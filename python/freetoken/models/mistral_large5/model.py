@@ -345,7 +345,6 @@ class _SparseState:
     def __init__(self):
         self.sel: dict[int, torch.Tensor] = {}
         self.sel_remaining: dict[int, int] = {}
-        self.slabs: dict[int, torch.Tensor] = {}
 
 
 class SparseMQA(BaseOP):
@@ -375,6 +374,9 @@ class SparseMQA(BaseOP):
         self.sharing = sharing
         self.leader = leader
         self.sel_followers = 0  # shared blocks consuming this leader's picks
+        # Persistent indexer-K, keyed by KV row: a per-forward slab re-zeroes
+        # prior chunks' keys, so chunked prefill top-k picks all-zero rows.
+        self.slabs: dict[int, torch.Tensor] = {}
         self.topk = args.index_topk
         self.idx_heads = args.index_n_heads
         self.idx_dim = args.index_head_dim
@@ -415,12 +417,12 @@ class SparseMQA(BaseOP):
             off += el
         return sel
 
-    def _slab_for(self, state: _SparseState, leader: SparseMQA, kv_cache: Any) -> torch.Tensor:
-        slab = state.slabs.get(leader.block_idx)
+    def _slab_for(self, leader: SparseMQA, kv_cache: Any) -> torch.Tensor:
+        slab = leader.slabs.get(leader.block_idx)
         if slab is None:
             slab = torch.zeros(kv_cache.num_rows, leader.idx_dim, dtype=torch.bfloat16,
                                device=self._wqkv.device)
-            state.slabs[leader.block_idx] = slab
+            leader.slabs[leader.block_idx] = slab
         return slab
 
     def forward(self, x: torch.Tensor, state: _SparseState | None = None,
@@ -446,14 +448,14 @@ class SparseMQA(BaseOP):
             sel = state.sel.get(leader.block_idx)
             if self.indexer is not None:
                 q_idx, k_idx, w_idx = self.indexer.forward(x)
-                slab = self._slab_for(state, leader, kv_cache)
+                slab = self._slab_for(leader, kv_cache)
                 slab[batch.out_loc] = k_idx
                 sel = self._select(q_idx, w_idx, slab, batch)
                 if self.sel_followers:
                     state.sel[leader.block_idx] = sel
                     state.sel_remaining[leader.block_idx] = self.sel_followers
             else:
-                slab = state.slabs[leader.block_idx]
+                slab = self._slab_for(leader, kv_cache)
             kv_cache.store_kv(k.contiguous(), v.contiguous(), batch.out_loc, self.layer_id)
             k_rows, v_rows = kv_cache.kv_rows(self.layer_id)
             o = ml5_sparse_mqa(q, k_rows, v_rows, sel, 1.0 / self.head_dim**0.5)
@@ -469,7 +471,7 @@ class SparseMQA(BaseOP):
         if self.indexer is not None and state is not None and leader is not None:
             # decode inside a captured graph: keep dense attention, keep the index rows fresh
             _, k_idx, _ = self.indexer.forward(x)
-            slab = state.slabs.get(leader.block_idx)
+            slab = leader.slabs.get(leader.block_idx)
             if slab is not None:
                 slab[batch.out_loc] = k_idx
         o = ctx.attn_backend.forward(
