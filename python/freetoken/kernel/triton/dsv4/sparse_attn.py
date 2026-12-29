@@ -51,6 +51,22 @@ BLOCK_H = 16
 BLOCK_T = 32
 MAX_SPLITS = 32
 MIN_TILES_PER_SPLIT = 4
+# Decode split-K launch shape: (BLOCK_T, num_warps, num_stages, MIN_TILES_PER_SPLIT).
+_DECODE_CFG = (BLOCK_T, 8, 2, MIN_TILES_PER_SPLIT)
+# gfx1201 (RDNA4), swept at bs=1 with the TP4 head count: BLOCK_T=32 x 8 warps (the prefill tile) takes ~250 us per
+# call whatever the live count (the fp32 [BLOCK_T, D] gather tile plus the [BLOCK_H, D] accumulator no longer fit the registers),
+# BLOCK_T=16 x 8 warps x 1 stage ~39 us, and one tile per split keeps every program short. Fewer warps or the 32-wide tile fall back to
+# the slow regime, so change these together with a re-sweep. Other devices keep the shape above: these numbers were measured on gfx1201 only.
+_DECODE_CFG_GFX1201 = (16, 8, 1, 1)
+_SWEPT_ARCHS = ("gfx1201",)
+
+
+def decode_cfg(device) -> tuple[int, int, int, int]:
+    """(BLOCK_T, num_warps, num_stages, min_tiles_per_split) of the decode split-K kernel on ``device``."""
+    if torch.version.hip is not None:
+        if torch.cuda.get_device_properties(device).gcnArchName.split(":")[0] in _SWEPT_ARCHS:
+            return _DECODE_CFG_GFX1201
+    return _DECODE_CFG
 
 
 @triton.jit
@@ -294,9 +310,10 @@ def split_count(b: int, m: int, h: int, topk: int, device) -> int:
     if m != 1:
         return 0
     sm_count = torch.cuda.get_device_properties(device).multi_processor_count
+    block_t, _, _, min_tiles = decode_cfg(device)
     n_splits = min(
         MAX_SPLITS,
-        triton.cdiv(topk, MIN_TILES_PER_SPLIT * BLOCK_T),
+        triton.cdiv(topk, min_tiles * block_t),
         max(1, sm_count // (b * triton.cdiv(h, BLOCK_H))),
     )
     return n_splits if n_splits > 1 else 0
@@ -377,6 +394,7 @@ def _sparse_attn_paged_splitk(
     b, m, h, d, topk, n_window, softmax_scale, has_counts, stride_nb, stride_nm, n_splits,
 ):
     head_blocks = triton.cdiv(h, BLOCK_H)
+    block_t, warps, stages, _ = decode_cfg(q.device)
     mid_o = torch.empty((b, m, h, n_splits, d), dtype=torch.float32, device=q.device)
     mid_lse = torch.empty((b, m, h, n_splits), dtype=torch.float32, device=q.device)
 
@@ -392,11 +410,11 @@ def _sparse_attn_paged_splitk(
         D=d,
         ROW_BYTES=FP8_E8M0_B64_ROPE.row_bytes(d),
         BLOCK_H=BLOCK_H,
-        BLOCK_T=BLOCK_T,
+        BLOCK_T=block_t,
         HAS_COUNTS=has_counts,
         NUM_SPLITS=n_splits,
-        num_warps=8,
-        num_stages=2,
+        num_warps=warps,
+        num_stages=stages,
     )
     _sparse_attn_splitk_merge_kernel[(m, b, h)](
         mid_o, mid_lse, o, sink,
@@ -410,4 +428,4 @@ def _sparse_attn_paged_splitk(
     return o
 
 
-__all__ = ["sparse_attn_paged", "split_count"]
+__all__ = ["sparse_attn_paged", "split_count", "decode_cfg"]
