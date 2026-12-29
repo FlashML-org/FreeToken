@@ -176,3 +176,57 @@ def test_streaming_bad_args_are_visible_and_do_not_stick():
     assert parser.detector._buffer == ""
     assert "get_weather[ARGS]" in "".join(texts) + parser.finish_stream()
     assert "Done." in "".join(texts) + parser.finish_stream()
+
+
+def test_bare_call_without_opener_parses_non_stream():
+    # grammar off, so the model skipped [TOOL_CALLS]: a bare name[ARGS]
+    # call is still a call, not normal text
+    result = _parse('Let me check. get_weather[ARGS]{"city": "Paris"}')
+    assert len(result.calls) == 1 and result.calls[0].name == "get_weather"
+    assert json.loads(result.calls[0].parameters) == {"city": "Paris"}
+    assert "Let me check." in result.normal_text
+    assert "[ARGS]" not in result.normal_text
+
+
+def test_bare_truncated_call_is_dropped_non_stream():
+    result = _parse('get_weather[ARGS]{"city: "Par')
+    assert result.calls == []
+    assert "[ARGS]" not in result.normal_text
+
+
+def test_streaming_bare_call_parses_and_holds_until_args_close():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    wire = 'Checking. get_weather[ARGS]{"city": "Paris"} Done.'
+    texts = []
+    calls = []
+    for chunk in wire:
+        text, chunk_calls = parser.parse_stream_chunk(chunk)
+        texts.append(text)
+        calls.extend(chunk_calls)
+    assert [c.name for c in calls if c.name] == ["get_weather"]
+    assert json.loads(calls[-1].parameters) == {"city": "Paris"}
+    joined = "".join(texts) + parser.finish_stream()
+    assert "Checking." in joined and "Done." in joined
+    assert "[ARGS]" not in joined
+
+
+def test_streaming_bare_truncated_call_is_dropped_not_leaked():
+    parser = FunctionCallParser(TOOLS, tool_call_parser="mistral_large5")
+    wire = 'get_weather[ARGS]{"city: "Par'
+    texts = []
+    calls = []
+    for chunk in wire:
+        text, chunk_calls = parser.parse_stream_chunk(chunk)
+        texts.append(text)
+        calls.extend(chunk_calls)
+    assert calls == []
+    joined = "".join(texts) + parser.finish_stream()
+    assert "[ARGS]" not in joined and "get_weather" not in joined
+    assert parser.detector._buffer == ""
+
+
+def test_bare_marker_in_prose_stays_text():
+    # no valid tool name before the marker: ordinary text, not a call
+    result = _parse("See the [ARGS] section for details.")
+    assert result.calls == []
+    assert "[ARGS]" in result.normal_text

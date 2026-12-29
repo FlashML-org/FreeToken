@@ -74,6 +74,56 @@ def _is_valid_tool_name(name: Any) -> bool:
     return isinstance(name, str) and _TOOL_NAME_RE.match(name) is not None
 
 
+def _bare_call_start(buf: str, known_names: set[str] | None = None) -> int | None:
+    """Start of a bare `name[ARGS]` call in buf (no [TOOL_CALLS] opener), or None.
+
+    A complete marker or a trailing partial one (`[AR`, ...) both count, so
+    a call split across chunks is held instead of streamed as prose. The
+    name is the last whitespace-delimited token before the marker and must
+    be a known tool (or carry the `:` namespace rule) when known_names is
+    given; any valid name matches when it is None.
+    """
+    idx = buf.find("[ARGS]")
+    if idx != -1:
+        head_end = idx
+    else:
+        for k in range(min(5, len(buf)), 0, -1):
+            if buf.endswith("[ARGS]"[:k]):
+                head_end = len(buf) - k
+                break
+        else:
+            return None
+    head = buf[:head_end].rstrip()
+    start = max(head.rfind(" "), head.rfind("\n"), head.rfind("\t")) + 1
+    name = head[start:].split("[CALL_ID]", 1)[0].strip()
+    if not _is_valid_tool_name(name):
+        return None
+    if known_names is not None and name not in known_names and ":" not in name:
+        return None
+    return start
+
+
+def _trailing_tool_prefix_start(buf: str, known_names: set[str]) -> int | None:
+    """Start of a trailing word that may still grow into a bare call, or None.
+
+    Streaming releases text before the [ARGS] marker ever arrives, so a
+    bare call is only holdable if the tool-name word is held while the
+    next chunk is still undecided: any trailing token that is a prefix of
+    a known tool name (or a namespaced `:` name) stays buffered.
+    """
+    if not buf or buf[-1].isspace():
+        return None
+    start = max(buf.rfind(" "), buf.rfind("\n"), buf.rfind("\t")) + 1
+    name = buf[start:].split("[CALL_ID]", 1)[0].strip()
+    if not name:
+        return None
+    if any(k.startswith(name) for k in known_names):
+        return start
+    if ":" in name and _is_valid_tool_name(name):
+        return start
+    return None
+
+
 TOOLS_TAG_LIST = [
     "<|plugin|>",
     "<|tool_call>",
@@ -1223,18 +1273,32 @@ class MistralLarge5Detector(BaseFormatDetector):
 
     def detect_and_parse(self, text: str, tools: List[Tool]) -> StreamingParseResult:
         idx = text.find(self.bot_token)
+        bare = None
         if idx == -1:
-            return StreamingParseResult(normal_text=text, calls=[])
-        normal = text[:idx].strip()
+            # A bare `name[ARGS]{...}` call with no opener (grammar off, so
+            # the model skipped [TOOL_CALLS]): still a call, not prose.
+            known = {
+                name
+                for t in tools
+                if (name := getattr(getattr(t, "function", None), "name", None))
+            }
+            bare = _bare_call_start(text, known)
+            if bare is None:
+                return StreamingParseResult(normal_text=text, calls=[])
+        normal = text[: bare if bare is not None else idx].strip()
         actions = []
         # Closed-but-unusable segments and prose after an args object: surfaced
         # as content instead of vanishing when a sibling call parses. A segment
         # whose args object never closes is a truncated call, not content:
         # dropping it keeps wire fragments out of normal_text at length.
         leftovers = []
-        i = idx
+        i = bare if bare is not None else idx
+        first = True
         while i != -1:
-            seg_start = i + len(self.bot_token)
+            # The first bare segment starts at the name; opened segments
+            # start just after their [TOOL_CALLS] token.
+            seg_start = (bare if first and bare is not None else i + len(self.bot_token))
+            first = False
             j = text.find(self.bot_token, seg_start)
             seg = text[seg_start : j if j != -1 else len(text)]
             head, sep, tail = seg.partition("[ARGS]")
@@ -1282,6 +1346,7 @@ class MistralLarge5Detector(BaseFormatDetector):
         self._buffer += new_text
         if not hasattr(self, "_tool_indices"):
             self._tool_indices = self._get_tool_indices(tools)
+        self._bare_known = set(self._tool_indices)
 
         normal_parts: List[str] = []
         calls: List[ToolCallItem] = []
@@ -1289,16 +1354,38 @@ class MistralLarge5Detector(BaseFormatDetector):
             buf = self._buffer
             pos = buf.find(self.bot_token)
             if pos == -1:
-                hold = self._ends_with_partial_token(buf, self.bot_token)
-                release = buf[: len(buf) - hold] if hold else buf
-                if release:
-                    normal_parts.append(release)
-                    self._buffer = buf[len(release):]
-                break
-            if pos > 0:
-                normal_parts.append(buf[:pos])
-                self._buffer = buf = buf[pos:]
-            after_open = buf[len(self.bot_token):]
+                bstart = _bare_call_start(buf, self._bare_known)
+                if bstart is None:
+                    tstart = _trailing_tool_prefix_start(buf, self._bare_known)
+                    if tstart is not None:
+                        # A known tool name at the tail may become a bare
+                        # call once [ARGS] arrives: hold the word.
+                        if tstart > 0:
+                            normal_parts.append(buf[:tstart])
+                        self._buffer = buf[tstart:]
+                        break
+                    hold = self._ends_with_partial_token(buf, self.bot_token)
+                    release = buf[: len(buf) - hold] if hold else buf
+                    if release:
+                        normal_parts.append(release)
+                        self._buffer = buf[len(release):]
+                    break
+                if bstart > 0:
+                    normal_parts.append(buf[:bstart])
+                    self._buffer = buf = buf[bstart:]
+                if "[ARGS]" not in buf:
+                    break  # partial marker only: hold until it completes
+                # Bare `name[ARGS]` call with no opener: parse the segment
+                # like an opened one (prefix_len 0), holding it until its
+                # args object closes.
+                after_open = buf
+                prefix_len = 0
+            else:
+                if pos > 0:
+                    normal_parts.append(buf[:pos])
+                    self._buffer = buf = buf[pos:]
+                after_open = buf[len(self.bot_token):]
+                prefix_len = len(self.bot_token)
             nxt = after_open.find(self.bot_token)
             seg = after_open[:nxt] if nxt != -1 else after_open
             head, sep, tail = seg.partition("[ARGS]")
@@ -1314,7 +1401,7 @@ class MistralLarge5Detector(BaseFormatDetector):
                 # The next opener already arrived but this segment never
                 # closed: a truncated call, not content -- drop the markup
                 # instead of surfacing it as text.
-                self._buffer = buf[len(self.bot_token) + len(seg):]
+                self._buffer = buf[prefix_len + len(seg):]
                 continue
             try:
                 parsed = json.loads(js)
@@ -1331,7 +1418,7 @@ class MistralLarge5Detector(BaseFormatDetector):
                 raw = seg[: len(seg) - len(after_tail)].strip()
                 if raw:
                     normal_parts.append(raw)
-                self._buffer = buf[len(self.bot_token) + len(seg) - len(after_tail):]
+                self._buffer = buf[prefix_len + len(seg) - len(after_tail):]
                 continue
             name = name.split("[CALL_ID]", 1)[0].strip()
             if not _is_valid_tool_name(name):
@@ -1368,14 +1455,14 @@ class MistralLarge5Detector(BaseFormatDetector):
                 self.prev_tool_call_arr.append({"name": name, "arguments": parsed})
                 self.streamed_args_for_tool.append(js)
                 self.current_tool_id += 1
-            self._buffer = buf[len(self.bot_token) + len(seg) - len(after_tail):]
+            self._buffer = buf[prefix_len + len(seg) - len(after_tail):]
         return StreamingParseResult(normal_text="".join(normal_parts), calls=calls)
 
     def finish_streaming(self) -> str:
         residual, self._buffer = self._buffer, ""
         if not residual:
             return ""
-        if self.bot_token in residual:
+        if self.bot_token in residual or _bare_call_start(residual, getattr(self, "_bare_known", None)) is not None:
             # A call cut off before its args object closed (generation hit
             # max_tokens mid-args): drop the unfinished segment. Surfacing
             # it as content would leak raw wire markup into the reply;
