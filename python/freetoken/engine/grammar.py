@@ -187,7 +187,9 @@ def build_grammar(
             parallel_tool_calls=parallel_tool_calls,
         )
     except Exception:
-        logger.debug("grammar build skipped", exc_info=True)
+        # Silent here would look like grammar working while the model
+        # free-generates malformed calls; surface it without failing.
+        logger.warning("grammar build skipped; generating unconstrained", exc_info=True)
         return None
 
 
