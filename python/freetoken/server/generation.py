@@ -47,6 +47,8 @@ from .reasoning_parser import (
 )
 
 
+logger = logging.getLogger(__name__)
+
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
 
@@ -667,6 +669,41 @@ def _record_generation(
     )
 
 
+# Tool-call guard (opt-in, --tool-call-guard): some preview weights on long agentic
+# contexts end a tools turn with a promise monologue and </s> instead of a tool call.
+# The retry forces tool_choice=required, which the tekken grammar renders as a hard
+# "fcalls only" constraint, so the retry cannot answer in prose again. Detection is
+# deliberately narrow -- tools present, stop, no calls, promise-like content -- so a
+# genuine final answer (and any request that forbade tools) is never rewritten.
+_PROMISE_RE = re.compile(
+    r"我会继续|我会接着|接着推进|继续推进|不能宣称|不能宣布|不宣称|不宣布|暂不宣布|"
+    r"i(?:'ll| will) continue|will continue|not claim|not declare|keep advancing",
+    re.IGNORECASE,
+)
+
+
+def _guard_retry_spec(spec: GenSpec) -> GenSpec | None:
+    """The required-tool retry of `spec`, or None when the guard may not rewrite it."""
+    if not spec.parse_tools or spec.tool_choice == "none" or isinstance(spec.tool_choice, dict):
+        return None  # no tools, tools forbidden, or a named tool already forced
+    if spec.response_format is not None and spec.response_format.get("type") not in (None, "text"):
+        return None  # json_object/json_schema cannot combine with tool_choice=required
+    return replace(spec, tool_choice="required")
+
+
+def _guard_triggered(spec: GenSpec, finish_reason: str, tool_calls: Any, content: str) -> bool:
+    return (
+        finish_reason == "stop"
+        and not tool_calls
+        and _guard_retry_spec(spec) is not None
+        and bool(_PROMISE_RE.search(content or ""))
+    )
+
+
+def _guard_enabled(state: Any) -> bool:
+    return bool(getattr(getattr(state, "config", None), "tool_call_guard", False))
+
+
 async def generate_events(
     uid: int, spec: GenSpec, state: Any, *, source: str | None = None, usage: GenUsage | None = None
 ) -> AsyncIterator[GenEvent]:
@@ -679,14 +716,49 @@ async def generate_events(
     first_token_at: float | None = None
     error: str | None = None
     try:
-        async for ev in _generate_events_impl(
-            uid, spec, state, usage if usage is not None else GenUsage()
-        ):
+        usage = usage if usage is not None else GenUsage()
+        guard = _guard_enabled(state) and _guard_retry_spec(spec) is not None
+        content = ""
+        saw_calls = False
+        async for ev in _generate_events_impl(uid, spec, state, usage):
             if isinstance(ev, GenDone):
+                if guard and _guard_triggered(spec, ev.finish_reason, saw_calls, content):
+                    # Streamed content cannot be retracted, so keep it and append
+                    # the forced retry's tool calls; only the first GenDone is
+                    # withheld. The retry accumulates into its own usage so the
+                    # discarded attempt is not billed twice.
+                    retry = _guard_retry_spec(spec)
+                    assert retry is not None
+                    logger.warning("tool-call guard triggered (uid=%s); retrying with tool_choice=required", uid)
+                    retry_usage = GenUsage()
+                    async for rev in _generate_events_impl(
+                        await submit_generation(retry, state), retry, state, retry_usage
+                    ):
+                        if isinstance(rev, GenDone):
+                            prompt_tokens = rev.prompt_tokens
+                            completion_tokens = rev.completion_tokens
+                            usage.prompt_tokens = retry_usage.prompt_tokens
+                            usage.completion_tokens = retry_usage.completion_tokens
+                            usage.cached_tokens = retry_usage.cached_tokens
+                            usage.reasoning_tokens = retry_usage.reasoning_tokens
+                            usage.timings = retry_usage.timings
+                            logger.warning(
+                                "tool-call guard retry finished (uid=%s): finish_reason=%s", uid, rev.finish_reason
+                            )
+                            yield rev
+                        elif isinstance(rev, (ToolCallStart, ToolCallArgsDelta, ToolCallsDelta)):
+                            yield rev
+                    return
                 prompt_tokens = ev.prompt_tokens
                 completion_tokens = ev.completion_tokens
-            elif first_token_at is None:
-                first_token_at = time.monotonic()
+            else:
+                if guard:
+                    if isinstance(ev, ContentDelta):
+                        content += ev.text
+                    elif isinstance(ev, (ToolCallStart, ToolCallsDelta)):
+                        saw_calls = True
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
             yield ev
     except GenerationError as exc:
         error = str(exc)
@@ -709,6 +781,18 @@ async def generate_full(
     error: str | None = None
     try:
         result = await _generate_full_impl(uid, spec, state)
+        if (
+            _guard_enabled(state)
+            and _guard_triggered(spec, result.finish_reason, result.tool_calls, result.content)
+        ):
+            retry = _guard_retry_spec(spec)
+            assert retry is not None
+            logger.warning("tool-call guard triggered (uid=%s); retrying with tool_choice=required", uid)
+            result = await _generate_full_impl(await submit_generation(retry, state), retry, state)
+            logger.warning(
+                "tool-call guard retry finished (uid=%s): finish_reason=%s tool_calls=%d",
+                uid, result.finish_reason, len(result.tool_calls),
+            )
         return result
     except GenerationError as exc:
         error = str(exc)

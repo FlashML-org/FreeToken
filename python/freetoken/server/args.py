@@ -70,6 +70,11 @@ class ServerArgs(SchedulerConfig):
     # so the only cost is one small object per response. Disable with
     # --no-enable-timings-report.
     enable_timings_report: bool = True
+    # Tool-call guard for models that end a tools turn with a promise monologue and
+    # </s> instead of calling a tool (NemoChonk preview on long agentic contexts):
+    # a finish=stop with no tool calls and promise-like content is retried once with
+    # tool_choice=required. Off by default; enable only on instances serving such a model.
+    tool_call_guard: bool = False
     anthropic_inline_system: str = "auto"
     # Comma-separated hostname allowlist for client-supplied image URLs; empty admits any domain.
     allowed_media_domains: str = ""
@@ -669,6 +674,18 @@ def parse_args(
             "like llama-swap and Open Web UI can show prefill/decode rates and cache hits. "
             "Spans are measured in the scheduler; queue_ms is a FreeToken extension. "
             "On by default; pass --no-enable-timings-report to omit it."
+        ),
+    )
+
+    parser.add_argument(
+        "--tool-call-guard",
+        action="store_true",
+        default=ServerArgs.tool_call_guard,
+        help=(
+            "Retry once with tool_choice=required when a tools request finishes with "
+            "stop, no tool calls, and promise-like content (\"I will continue...\"). "
+            "Off by default; enable only on instances serving a model known to end "
+            "agentic turns with a promise instead of a tool call."
         ),
     )
 
