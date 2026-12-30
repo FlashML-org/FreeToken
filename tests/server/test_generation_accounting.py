@@ -295,7 +295,7 @@ def test_generate_full_truncated_tool_call_does_not_leak_wire_text():
     # max_tokens cuts the call mid-args: no complete call parses, but the
     # reply must not fall back to the raw wire fragment as content.
     st = FakeState([
-        _ack(prompt=3, completion=1, out='[TOOL_CALLS]bash[ARGS]{"command": "git -C /Users/chrisqian'),
+        _ack(prompt=3, completion=1, out='[TOOL_CALLS]bash[ARGS]{"command": "git -C /Users/example'),
         _ack(completion=1, finished=True),
     ])
     st._replies[-1].finish_reason = "length"
