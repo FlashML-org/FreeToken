@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import request_ring
@@ -78,11 +80,17 @@ class GenerationError(ValueError):
 @dataclass
 class ReasoningDelta:
     text: str
+    # logprobs of the tokens this reasoning delta decodes (think models emit their
+    # first tokens here; dropping them would lose the stream's logprobs entirely)
+    logprobs: list | None = None
 
 
 @dataclass
 class ContentDelta:
     text: str
+    # per-token entries [sampled_logprob, [top ids], [top logprobs]] for the tokens this
+    # delta carries; None unless the request asked for logprobs
+    logprobs: list | None = None
 
 
 @dataclass
@@ -157,6 +165,8 @@ class GenResult:
     timings: dict[str, Any] | None = None
     # completion tokens consumed before the first non-reasoning text
     reasoning_tokens: int = 0
+    # per-token logprob dicts for content tokens (vLLM shape), None unless requested
+    logprob_entries: list | None = None
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -245,6 +255,8 @@ def resolve_sampling(
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
+    logprobs: bool = False,
+    top_logprobs: int = 0,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -270,6 +282,8 @@ def resolve_sampling(
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
+        logprobs=logprobs,
+        top_logprobs=top_logprobs,
     )
 
 
@@ -780,7 +794,7 @@ async def _generate_events_impl(
                     out.append(done)
                 stripped = strip_special_tokens(payload, specials)
                 if stripped and not (stripped.strip() == "" and suppress_ws):
-                    out.append(ContentDelta(stripped))
+                    out.append(ContentDelta(stripped, _take_lp()))
                     if stripped.strip():
                         suppress_ws = False
                 continue
@@ -817,6 +831,14 @@ async def _generate_events_impl(
     # that ack was reasoning (the closing marker rides the same ack). 0
     # until then; stays 0 without a parser or without any reasoning.
     seen_reasoning = False
+    # logprob entries of the current ack, attached to the first content delta it yields
+    pending_lp: list | None = None
+
+    def _take_lp() -> list | None:
+        nonlocal pending_lp
+        lp, pending_lp = pending_lp, None
+        return lp
+
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -827,13 +849,21 @@ async def _generate_events_impl(
             timings = ack.timings
             usage.timings = timings
         content_delta = ack.incremental_output
+        # accumulate across acks: an ack whose text strips to nothing (special-only,
+        # e.g. the [THINK] opener) must not drop or overwrite its entries
+        ack_lp = getattr(ack, "logprobs", None)
+        if ack_lp:
+            if pending_lp:
+                pending_lp.extend(ack_lp)
+            else:
+                pending_lp = list(ack_lp)
         if reasoning_parser is not None and content_delta:
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
             if reasoning_delta:
                 seen_reasoning = True
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
-                    yield ReasoningDelta(stripped_reasoning)
+                    yield ReasoningDelta(stripped_reasoning, _take_lp())
             if content_delta and seen_reasoning and not usage.reasoning_tokens:
                 usage.reasoning_tokens = usage.completion_tokens
         if content_delta:
@@ -843,7 +873,7 @@ async def _generate_events_impl(
             elif parse_tools:
                 pending += content_delta
             else:
-                yield ContentDelta(strip_special_tokens(content_delta, specials))
+                yield ContentDelta(strip_special_tokens(content_delta, specials), _take_lp())
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
@@ -933,6 +963,7 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     count_parser = _make_reasoning_parser(spec, state)
     seen_reasoning = False
     reasoning_tokens = 0
+    logprob_entries: list | None = None
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -941,6 +972,11 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens += ack.cached_tokens
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
+        ack_lp = getattr(ack, "logprobs", None)
+        if ack_lp is not None:
+            if logprob_entries is None:
+                logprob_entries = []
+            logprob_entries.extend(ack_lp)
         full_content += ack.incremental_output
         if count_parser is not None and ack.incremental_output:
             try:
@@ -981,4 +1017,5 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens=cached_tokens,
         timings=timings,
         reasoning_tokens=reasoning_tokens,
+        logprob_entries=logprob_entries,
     )

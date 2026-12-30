@@ -67,6 +67,42 @@ class ForwardInput(NamedTuple):
 ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 
 
+def _logprob_entries(rows: torch.Tensor | None, tokenizer, tokens: list) -> list | None:
+    """pack rows [n, 1+2N] -> per-token dicts {token, logprob, top_logprobs:[{token,logprob}]}
+    (vLLM shape); None rows where the engine had no distribution (e.g. grammar-masked).
+    id->text via a per-call cache: hot ids dominate, misses pay one decode each."""
+    if rows is None:
+        return None
+    cache: dict = {}
+
+    def text(tid: int) -> str:
+        t = cache.get(tid)
+        if t is None:
+            t = tokenizer.decode([tid], skip_special_tokens=False) if tokenizer is not None else ""
+            cache[tid] = t
+        return t
+
+    entries = []
+    for j, tid in enumerate(tokens):
+        row = rows[j].tolist()
+        lp = row[0]
+        n = (len(row) - 1) // 2
+        tops = [
+            {"token": text(int(t)), "logprob": v}
+            for t, v in zip(row[1:1 + n], row[1 + n:], strict=True)
+            if v == v and v != float("-inf")
+        ]
+        if (lp is None or lp != lp or lp == float("-inf")) and not tops:
+            entries.append(None)
+            continue
+        entries.append({
+            "token": text(int(tid)),
+            "logprob": None if lp is None or lp != lp or lp == float("-inf") else float(lp),
+            "top_logprobs": tops,
+        })
+    return entries
+
+
 class Scheduler(SchedulerIOMixin):
     def __init__(self, config: SchedulerConfig):
         from freetoken.engine import Engine
@@ -368,6 +404,7 @@ class Scheduler(SchedulerIOMixin):
 
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
+        logprobs_cpu = output[3] if len(output) > 3 else None
         copy_done.synchronize()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
@@ -404,7 +441,10 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
-                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
+                    msg, _ = self._commit_tokens(
+                        req, next_tokens_cpu[i : i + 1],
+                        None if logprobs_cpu is None else logprobs_cpu[i : i + 1],
+                    )
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -471,7 +511,10 @@ class Scheduler(SchedulerIOMixin):
             assert not req.aborted, "a verify batch drained an aborted request"
             cached = req.cached_len
             emitted = int(output.emitted_cpu[i])
-            msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1])
+            msg, n = self._commit_tokens(
+                req, output.next_tokens_cpu[i, : emitted + 1],
+                None if output.logprobs_cpu is None else output.logprobs_cpu[i, : emitted + 1],
+            )
             # k drafts were proposed; the step hands _commit_tokens the emitted accepted
             # drafts plus the target's own token, so when a stop lands on a draft every
             # committed token is an accepted draft: count min(n, emitted), with n already
@@ -503,7 +546,7 @@ class Scheduler(SchedulerIOMixin):
             new_finished_reqs.add(req)
         return sum(counts)
 
-    def _commit_tokens(self, req: Req, tokens: torch.Tensor) -> Tuple[DetokenizeMsg, int]:
+    def _commit_tokens(self, req: Req, tokens: torch.Tensor, lp_rows: torch.Tensor | None = None) -> Tuple[DetokenizeMsg, int]:
         """Append sampled tokens in order until one finishes the request; returns the reply and how many tokens were committed."""
         params = req.sampling_params
         committed: List[int] = []
@@ -534,6 +577,7 @@ class Scheduler(SchedulerIOMixin):
             finish_reason=finish_reason,
             matched_stop=matched_stop,
             stop_strs=params.stop_strs or None,
+            logprobs=(None if lp_rows is None else _logprob_entries(lp_rows, self.tokenizer, committed)),
         )
         return msg, len(committed)
 

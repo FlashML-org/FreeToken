@@ -50,6 +50,10 @@ class UserReply(BaseFrontendMsg):
     # the terminal reply of a served request, and on every reply when the request asked
     # for per-token timings; None otherwise.
     timings: dict | None = None
+    # Per-token logprob entries [sampled_logprob, [top ids], [top logprobs]] aligned to the
+    # tokens this reply committed (passthrough of DetokenizeMsg.logprobs); None unless the
+    # request asked for logprobs.
+    logprobs: list | None = None
     # Set (with finished=True) when a request failed before producing output — e.g. a chat
     # template that the tokenizer cannot render, or a prompt that exceeds the KV budget the
     # scheduler can serve. Carries a human-readable reason. Without this, such a request would

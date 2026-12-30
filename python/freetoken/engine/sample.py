@@ -18,6 +18,7 @@ class BatchSamplingArgs:
     min_p: torch.Tensor | None = None
     greedy_mask: torch.Tensor | None = None
     penalties: list[tuple[int, torch.Tensor, float, float]] = field(default_factory=list)
+    logprobs_n: int = 0
 
 
 def make_device_tensor(data: List, dtype: torch.dtype, device: torch.device) -> torch.Tensor:
@@ -69,6 +70,18 @@ def sample_impl(
     return sampling.top_k_top_p_sampling_from_probs(probs, top_k, top_p)
 
 
+def token_logprobs(logits: torch.Tensor, tokens: torch.Tensor, n: int) -> torch.Tensor:
+    """[rows, 1 + 2n] pack per row of raw (grammar-masked, pre-penalty) logits:
+    log-softmax at ``tokens``, then top-n ids and their logprobs (vLLM default:
+    unfiltered, temperature not applied). Greedy argmax rows land at ~0.0."""
+    logp = torch.log_softmax(logits.float(), dim=-1)
+    cols = [logp.gather(1, tokens.long().unsqueeze(1))]
+    if n:
+        top = logp.topk(n, dim=-1)
+        cols += [top.indices.to(torch.int32), top.values]
+    return torch.cat(cols, dim=1)
+
+
 @dataclass
 class Sampler:
     device: torch.device
@@ -90,7 +103,11 @@ class Sampler:
                 (row, req.output_token_counts, p.presence_penalty, p.frequency_penalty)
             )
         if all(is_greedy):
-            return BatchSamplingArgs(temperatures=None, penalties=penalties)
+            return BatchSamplingArgs(
+                temperatures=None,
+                penalties=penalties,
+                logprobs_n=max((p.top_logprobs if p.logprobs else 0 for p in params), default=0),
+            )
 
         MIN_P = MIN_T = 1e-6
         # Greedy outputs are selected explicitly in sample(); use neutral sampling
@@ -126,6 +143,7 @@ class Sampler:
             min_p=min_p,
             greedy_mask=greedy_mask,
             penalties=penalties,
+            logprobs_n=max((p.top_logprobs if p.logprobs else 0 for p in params), default=0),
         )
 
     @nvtx_annotate("Sampler")

@@ -41,6 +41,10 @@ class DetokenizeMsg(BaseTokenizerMsg):
     # through to the frontend for the shell status bar. 0/0 for owned-KV models.
     kv_used_pages: int = 0
     kv_total_pages: int = 0
+    # per committed token: [sampled logprob, [top ids], [top logprobs]] from unfiltered
+    # logits (vLLM default), or None where the engine had no distribution; None overall
+    # unless the request asked for logprobs. Rendered by the detokenizer worker.
+    logprobs: List[list | None] | None = None
     # GDN (mamba) state-pool slot usage (used/total) for hybrid models, else 0/0.
     mamba_used_slots: int = 0
     mamba_total_slots: int = 0
