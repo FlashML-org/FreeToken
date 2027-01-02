@@ -288,6 +288,8 @@ def parse_args(
             return "ricursive"
         if "flint" in marker:
             return "flint"
+        if cfg.get("model_type") == "nemochonk":
+            return "nemochonk"
         if "gpt_oss" in marker or "gpt-oss" in marker or "gptoss" in marker:
             return "gpt_oss"
         if "deepseek" in marker and any(
@@ -695,7 +697,7 @@ def parse_args(
         "--tokenizer-mode",
         type=str,
         default="auto",
-        choices=["auto", "hf", "dsv4", "dsv41", "qwen4"],
+        choices=["auto", "hf", "dsv4", "dsv41", "qwen4", "nemochonk"],
         help=(
             "How chat prompts become token ids. 'hf' renders the chat template; 'dsv4', 'dsv41' "
             "and 'qwen4' use that family's chat encoder. 'auto' picks the encoder for DeepSeek-V4, DeepSeek-V4.1 "
@@ -734,7 +736,7 @@ def parse_args(
         type=str,
         default="auto",
         choices=[
-            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
+            "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm", "nemochonk",
             "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
         ],
         help=(

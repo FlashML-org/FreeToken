@@ -35,6 +35,7 @@ LEGACY_FORMAT = {
     (QuantKind.NVFP4, "marlin"): "nvfp4_marlin",
     (QuantKind.NVFP4, "b12x"): "nvfp4_b12x",
     (QuantKind.MXFP4, "triton_gptoss"): "mxfp4_triton",
+    (QuantKind.MXFP4, "triton_nemochonk"): "mxfp4_nemochonk",
     (QuantKind.MXFP4, "triton"): "ds_fp4",
     (QuantKind.MXFP8, "triton"): "mxfp8",
 }

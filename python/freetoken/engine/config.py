@@ -224,7 +224,15 @@ class EngineConfig:
     def max_seq_len(self) -> int:
         if self.max_seq_len_override is not None:
             return self.max_seq_len_override
+        if getattr(self.model_config, "model_type", None) == "nemochonk":
+            return min(8192, self.model_config.rotary_config.table_positions)
         return self.model_config.rotary_config.table_positions
+
+    @property
+    def advertised_context(self) -> int:
+        if getattr(self.model_config, "model_type", None) == "nemochonk" and self.speculative_algorithm == "mtp":
+            return self.max_seq_len - (self.speculative_num_steps or 3)
+        return self.max_seq_len
 
     @property
     def max_forward_len(self) -> int:

@@ -796,7 +796,7 @@ def _model_context_length(state: Any) -> int | None:
     """The model ceiling, not `min(ceiling, KV budget)`: a rebuild moves the latter, and agents
     read this once at startup."""
     try:  # never 500 a metadata route: max_seq_len walks into the HF config on some builds
-        value = int(state.config.max_seq_len)
+        value = int(getattr(state.config, "advertised_context", state.config.max_seq_len))
     except Exception:  # noqa: BLE001
         return None
     return value if value > 0 else None

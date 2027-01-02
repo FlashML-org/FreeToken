@@ -462,6 +462,12 @@ _MODEL_REGISTRY: dict[str, ModelSpec] = {
         mm_processor=_MUSE_GLIMMER_PROCESSOR,
         encoders=_MUSE_GLIMMER_ENCODERS,
     ),
+    "NemoChonkForCausalLM": ModelSpec(
+        "freetoken.models.nemochonk",
+        "NemoChonkForCausalLM",
+        spec_drafts=(("nano_mtp", "freetoken.models.nemochonk.mtp:NanoDraft"),),
+        validate_parallel="validate_parallel",
+    ),
     "MistralForCausalLM": ModelSpec(
         "freetoken.models.mistral",
         "MistralForCausalLM",

@@ -112,7 +112,7 @@ def derive_model_card(config: Any) -> dict:
         attn = "mha"
     return {
         "id": config.served_model_name,
-        "ctx": config.max_seq_len,
+        "ctx": getattr(config, "advertised_context", config.max_seq_len),
         "attn": attn,
         "moe": bool(getattr(mc, "is_moe", False)),
         "input_modalities": ["text", *sorted(config.served_modalities)],

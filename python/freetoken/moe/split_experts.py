@@ -84,6 +84,9 @@ class SplitExperts:
         nodes = [node for _, node, *_ in records]
         node_cores = _merge_node_cores([r[2] for r in records])
         mode = config.moe_host_pool
+        if getattr(model_config, "model_type", None) == "nemochonk":
+            if mode != "numa" or None in nodes or slicing.bank_axes is None:
+                raise ValueError(f"NemoChonk needs NUMA-local expert banks and known GPU nodes, got {nodes}")
         if mode == "numa" and slicing.bank_axes is None:
             logger.warning_rank0(
                 f"--moe-host-pool numa: the {method.kernel.name} {method.kind} expert kernel's banks are repacked or padded, so a GPU "
@@ -149,6 +152,7 @@ class SplitExperts:
         return load_placed_expert_banks(
             self.placement, self.rank, method, None if config.use_dummy_weight else read,
             num_experts=config.model_config.num_experts, num_layers=config.model_config.num_moe_layers, device=device,
+            require_numa=getattr(config.model_config, "model_type", None) == "nemochonk",
         )
 
     def pinned_bank_bytes(self, config: EngineConfig, method) -> int:

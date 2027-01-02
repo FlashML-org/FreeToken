@@ -32,6 +32,11 @@ def resolve_pool_class(model_config: ModelConfig) -> type[BaseKVCachePool]:
     cover duck-typed test configs that don't implement it."""
     from freetoken.attention import AttnType
 
+    if getattr(model_config, "model_type", None) == "nemochonk" and model_config.context_slots > 8192:
+        from .nano_pool import NanoKVCache
+
+        return NanoKVCache
+
     specs_fn = getattr(model_config, "kv_cache_group_specs", None)
     if specs_fn is None:
         if getattr(model_config, "dsv4_args", None) is not None:
@@ -90,6 +95,11 @@ def create_kv_pool(config, num_pages: int, device: torch.device, dtype: torch.dt
     from .dsv4.v4_pool import DSV4PagedKVCache
 
     model_config = config.model_config
+    if getattr(model_config, "model_type", None) == "nemochonk" and model_config.context_slots > 8192:
+        return resolve_pool_class(model_config)(
+            num_kv_heads=1, num_layers=8, head_dim=256, num_pages=num_pages + 1,
+            page_size=config.page_size, device=device, dtype=dtype,
+        )
     if resolve_pool_class(model_config) is DSV4PagedKVCache:
         # DSV4 is driven by the generic CacheManager over the shared page table; the pool is
         # the only DSV4-specific piece (the swa_pool plug-in: window tier + cmp/idx/state

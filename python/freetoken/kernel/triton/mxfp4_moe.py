@@ -50,7 +50,9 @@ def mxfp4_splitk_gemv_kernel(
     pid_e = pid_ek // NUM_K_SPLITS
     pid_k = pid_ek % NUM_K_SPLITS
 
-    expert_id = tl.load(expert_ids_ptr + pid_e)
+    # Nano's 13,500-slot banks exceed 2**31 int16 elements. Widen before
+    # multiplying by the expert stride, including on single-token decode.
+    expert_id = tl.load(expert_ids_ptr + pid_e).to(tl.int64)
     offs_n = pid_n * BLOCK_N + tl.arange(0, BLOCK_N)
     mask_n = offs_n < N
     # w_ptr / s_ptr are int16 views: one element holds the bytes of columns 2p (low) and 2p+1 (high)
@@ -115,7 +117,7 @@ def mxfp4_splitk_reduce_kernel(
         )
     if HAS_EXPERT_WTS:
         acc *= ewt
-    tl.store(out_ptr + pid_e * N + offs_n, acc.to(tl.bfloat16), mask=mask_n)
+    tl.store(out_ptr + pid_e * N + offs_n, acc.to(out_ptr.dtype.element_ty), mask=mask_n)
 
 
 @triton.jit

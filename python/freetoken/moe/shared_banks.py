@@ -195,7 +195,7 @@ def check_node_memory(placement, bank_bytes: list[int], node_bytes: Callable[[in
 
 
 def load_placed_expert_banks(placement, rank: int, method, read_pieces: Callable | None, *, num_experts: int, num_layers: int,
-                             device: torch.device, timeout: float = 3 * 3600):
+                             device: torch.device, timeout: float = 3 * 3600, require_numa: bool = False):
     """This rank's host banks under ``placement``; a collective over the default process group.
 
     Every bank is a ``memfd`` arena bound to its NUMA node, created by its owner and mapped by all
@@ -240,6 +240,9 @@ def load_placed_expert_banks(placement, rank: int, method, read_pieces: Callable
             for i, bank in enumerate(placement.banks):
                 if bank.owner == rank:
                     arena = SharedBankArena(arena_bytes(layouts[i], E, L), bank.node, keep_alive=False)
+                    if require_numa and (bank.node is None or not arena.bound):
+                        arena.close()
+                        raise RuntimeError(f"Cannot bind expert bank {i} to NUMA node {bank.node}")
                     offsets = {role: [arena.allocate((E, *spec.shape), spec.dtype).offset for _ in range(L)] for role, spec in layouts[i].items()}
                     created[i] = (arena, offsets)
         except BaseException as exc:
@@ -342,6 +345,21 @@ def load_placed_expert_banks(placement, rank: int, method, read_pieces: Callable
                     failure.__cause__ = exc
                 except BaseException as exc:
                     failure = exc
+            _raise_any(group, failure)
+        if require_numa:
+            # Verify actual resident pages after registration. Propagate a failure to all ranks
+            # before any worker enters inference collectives.
+            failure = None
+            try:
+                with open("/proc/self/numa_maps") as maps:
+                    entry = next((line for line in maps if line.startswith(f"{owned_addr:x} ")), "")
+                pages = {int(k[1:]): int(v) for field in entry.split() if field.startswith("N")
+                         for k, v in [field.split("=")] if k[1:].isdigit()}
+                if set(pages) != {bank.node} or pages[bank.node] == 0:
+                    raise RuntimeError(f"rank {rank} expected expert pages on node {bank.node} only, observed {pages}")
+                logger.info(f"rank {rank} pinned expert pages by NUMA node: {pages}")
+            except BaseException as exc:
+                failure = exc
             _raise_any(group, failure)
         _LIVE.append(owned_buffer)
         succeeded = True
