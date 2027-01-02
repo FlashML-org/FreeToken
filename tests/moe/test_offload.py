@@ -437,7 +437,7 @@ def test_adjust_config_converts_moe_cache_rate_to_cache_size(monkeypatch):
         model_path="/tmp/freetoken-test-model",
         tp_info=DistributedInfo(rank=0, size=1),
         dtype=torch.float16,
-        attention_backend="triton" if torch.version.hip is not None else "fi",
+        attention_backend="triton" if torch.version.hip is not None or not torch.cuda.is_available() else "fi",
         moe_cache_rate=0.3,
     )
     object.__setattr__(
@@ -1167,7 +1167,7 @@ def test_locked_hybrid_layer_fetches_through_staging_in_a_graph(monkeypatch, mem
             resident = {e for e, s in enumerate(cache.slot_for_id[1].tolist()) if s >= 0}
 
     replay(graph, 12)
-    # --moe-collect-stats: the locked layer reports as its own group, and each line clears the counters
+    # --moe-collect-stats: the locked layer reports as its own group, and each line reports only new activity
     line = cache.decode_stats_line()
     assert "locked 1 layer: hit" in line and "pinned" not in line, line
     assert cache.decode_stats_line() is None
@@ -1290,6 +1290,30 @@ def test_lock_failure_downgrades_echoed_residency(monkeypatch):
     assert plan2.actual == {1: hb.HostResidency.PAGEABLE.value}
 
 
+def test_decode_stat_totals_reads_both_decode_targets():
+    from flashlib.kernels.slot_cache import Stat
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    gpu_target = OffloadMoeCache(num_layers=2, num_experts=4, cache_size=8, device=torch.device("cpu"))
+    assert gpu_target.decode_stat_totals() == (0, 0, 0)
+    gpu_target.lru_stats[0, Stat.ACTIVE] = 5
+    gpu_target.lru_stats[0, Stat.MISS] = 2
+    gpu_target.lru_stats[0, Stat.CALLS] = 1
+    gpu_target.lru_stats[1, Stat.ACTIVE] = 3
+    gpu_target.lru_stats[1, Stat.MISS] = 1
+    gpu_target.lru_stats[1, Stat.CALLS] = 1
+    # (calls, active, missing) summed over layers
+    assert gpu_target.decode_stat_totals() == (2, 8, 3)
+
+    hybrid = OffloadMoeCache(
+        num_layers=2, num_experts=4, cache_size=8, device=torch.device("cpu"), decode_target="hybrid"
+    )
+    hybrid.stat_calls.fill_(4)
+    hybrid.stat_active.fill_(20)
+    hybrid.stat_missing.fill_(9)
+    assert hybrid.decode_stat_totals() == (4, 20, 9)
+
+
 def test_host_ram_fits_parallel_sizes_subdirectory_shards(tmp_path, monkeypatch):
     """The RAM probe must size the shards the reader will actually open, indexed subdirectory layouts included."""
     import builtins
@@ -1321,3 +1345,56 @@ def test_host_ram_fits_parallel_sizes_subdirectory_shards(tmp_path, monkeypatch)
 
     monkeypatch.setattr(builtins, "open", fake_open)
     assert not _host_ram_fits_parallel(str(tmp_path))
+
+
+def test_lrfu_and_prefetch_use_pool_local_slots():
+    from freetoken.moe.offload_cache import OffloadMoeCache
+    from freetoken.moe.offload_kernels import prefetch_admit
+
+    cache = OffloadMoeCache(
+        num_layers=2, num_experts=4, cache_size=6, device=torch.device("cpu"),
+        cache_policy="lrfu", pool_of_layer=[0, 1], pool_sizes=[2, 4],
+    )
+    cache.ensure_experts(0, torch.tensor([[1, 2]], dtype=torch.int32))
+    first = cache.id_of_slot[:2].clone()
+    cache.ensure_experts(1, torch.tensor([[2, 3]], dtype=torch.int32))
+    assert (cache.id_of_slot[2:4] == torch.tensor([6, 7])).all()
+
+    dst = torch.empty(2, dtype=torch.int32)
+    src = torch.empty_like(dst)
+    num = torch.zeros(1, dtype=torch.int64)
+    prefetch_admit(cache, 1, torch.tensor([0, 1], dtype=torch.int32), dst, src, num, 2)
+    assert int(num.item()) == 2
+    assert sorted(dst.tolist()) == [2, 3]
+    cache.ensure_experts(1, torch.tensor([[0, 1]], dtype=torch.int32))
+    assert cache.num_indices.item() == 0
+    assert torch.equal(first, cache.id_of_slot[:2])
+    for expert in range(4):
+        slot = int(cache.slot_for_id[1, expert])
+        assert 0 <= slot < 4
+        assert cache.id_of_slot[2 + slot].item() == 4 + expert
+
+
+def test_logging_preserves_completion_counters():
+    from flashlib.kernels.slot_cache import Stat
+    from freetoken.moe.offload_cache import OffloadMoeCache
+
+    for target in ("gpu", "hybrid"):
+        cache = OffloadMoeCache(
+            num_layers=1, num_experts=4, cache_size=4, device=torch.device("cpu"), decode_target=target
+        )
+        for misses in (1, 2):
+            if target == "hybrid":
+                for stats in cache.hybrid_stats:
+                    stats.add_(torch.tensor([misses, misses, 4, 1]))
+            else:
+                cache.lru_stats[0, Stat.CALLS] += 1
+                cache.lru_stats[0, Stat.ACTIVE] += 4
+                cache.lru_stats[0, Stat.MISS] += misses
+            assert f"miss {misses:.2f}" in cache.decode_stats_line()
+            assert cache.decode_stats_line() is None
+        assert cache.decode_stat_totals() == (2, 8, 3)
+        assert cache.decode_miss_stats()["miss_rate"] == 3 / 8
+        cache.reset_stats()
+        assert cache.decode_stats_line() is None
+        assert cache.decode_stat_totals() == (0, 0, 0)

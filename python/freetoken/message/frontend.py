@@ -45,6 +45,18 @@ class UserReply(BaseFrontendMsg):
     swa_total_tokens: int = 0
     # Bytes the engine process holds on the GPU (torch reserved pool). 0 when not reported.
     gpu_mem_bytes: int = 0
+    # Expert slot-cache counters, cumulative since the cache last reset its stats, stamped on
+    # the finished reply only (one device read per request). 0/0/0 when stats are off.
+    moe_calls: int = 0
+    moe_active: int = 0
+    moe_missing: int = 0
+    # NVMe expert tier counters, cumulative like the three above; 0 without the tier.
+    moe_disk_rows: int = 0
+    moe_staged_rows: int = 0
+    moe_disk_bytes: int = 0
+    moe_promotions: int = 0
+    # experts copied ahead by --moe-prefetch router, cumulative; 0 when off
+    moe_prefetched: int = 0
     # Scheduler-measured per-request timings (queue/prompt/predicted spans, cache/prompt/
     # predicted counts, draft counters), passthrough of DetokenizeMsg.timings: present on
     # the terminal reply of a served request, and on every reply when the request asked

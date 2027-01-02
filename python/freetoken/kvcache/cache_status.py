@@ -1,6 +1,9 @@
 from __future__ import annotations
 
-from typing import Any, Dict
+from typing import TYPE_CHECKING, Any, Dict
+
+if TYPE_CHECKING:
+    from freetoken.engine.engine import Engine
 
 
 def window_pool_spec(config):
@@ -147,7 +150,8 @@ def compute_cache_pools(engine: "Engine") -> Dict[str, int]:
     scheduler's reported totals. 0 for pools the model lacks; never raises."""
     pools = {
         "num_pages": 0, "page_size": 0, "moe_cache_size": 0, "num_mamba_slots": 0,
-        "swa_page_size": 0, "num_swa_pages": 0,
+        "swa_page_size": 0, "num_swa_pages": 0, "moe_host_pool_slots": 0, "moe_host_pool_bytes": 0,
+        "moe_expert_source": None,
     }
     try:
         config = engine.config
@@ -161,6 +165,13 @@ def compute_cache_pools(engine: "Engine") -> Dict[str, int]:
         moe = engine.moe_offload_cache
         if moe is not None:
             pools["moe_cache_size"] = int(moe.cache_size or 0)
+            pool = getattr(moe, "pool", None)
+            # the expert source as the engine resolved it (the API server holds the parent's
+            # copy of the config, so auto stays auto there) and the tier's pool geometry
+            pools["moe_expert_source"] = "ram" if pool is None else "disk"
+            if pool is not None:
+                pools["moe_host_pool_slots"] = int(pool.rows)
+                pools["moe_host_pool_bytes"] = int(pool.rows * pool.bytes_per_row)
         lsp = engine.linear_state_pool
         if lsp is not None:
             pools["num_mamba_slots"] = max(0, int(lsp.num_slots or 0) - 1)

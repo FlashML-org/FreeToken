@@ -417,6 +417,30 @@ class Scheduler(SchedulerIOMixin):
                 m.swa_used_tokens = swa_used
                 m.swa_total_tokens = swa_total
                 m.gpu_mem_bytes = mem
+            # getattr: scheduler unit tests drive _process_last_data with a stub that has no engine
+            cache = getattr(getattr(self, "engine", None), "moe_offload_cache", None)
+            if cache is not None and cache.disk_service is not None:
+                # the NVMe tier's threads report failures here, once per batch, on the engine thread;
+                # tick hands the promoter a counter snapshot every few batches
+                cache.disk_service.check()
+                cache.disk_service.tick()
+                if cache.prefill_stager is not None:
+                    cache.prefill_stager.check()
+            if cache is not None and any(m.finished for m in reply):
+                # one device read per finished request, never on the per-step path; the tier's
+                # counters are host integers and cost nothing, so they are stamped regardless
+                totals = cache.decode_stat_totals() if cache.collect_stats else None
+                pool = cache.pool
+                prefetched = cache.prefetcher.issued_total() if cache.prefetcher is not None else None
+                for m in reply:
+                    if m.finished:
+                        if totals is not None:
+                            m.moe_calls, m.moe_active, m.moe_missing = totals
+                        if pool is not None:
+                            m.moe_disk_rows, m.moe_staged_rows = pool.disk_rows, pool.staged_rows
+                            m.moe_disk_bytes, m.moe_promotions = pool.disk_bytes, pool.promotions
+                        if prefetched is not None:
+                            m.moe_prefetched = prefetched
         self.status_reporter.report_batch(
             batch,
             running_reqs=len(self.decode_manager.running_reqs),

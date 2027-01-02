@@ -76,8 +76,8 @@ family's row above.
 
 - **fused** — experts resident on GPU (needs the VRAM). Serves every expert
   format except DeepSeek-V4's.
-- **offload** — experts live in host RAM, an LRU cache of expert slots on GPU;
-  misses stream over PCIe.
+- **offload** — experts live in host RAM, a cache of expert slots on GPU (`lru`, or
+  `lrfu` with `--moe-cache-policy lrfu`); misses stream over PCIe.
 - **cpu** — misses are computed on the CPU instead of fetched.
 - **hybrid** — per step, fetches some misses over PCIe and computes the rest on
   CPU, overlapped. Run `ft bench bw --model <checkpoint>` once per machine and

@@ -1,11 +1,16 @@
 // Disk-backed row store: fixed-width rows read straight from checkpoint shard tensors
 // through an extent table (row i of extent e at extent_base[e] + i * row_stride).
-// Engine-thread only, no locks. Duplicate rows in one fill dedup into ONE batched read
-// round; no RAM cache and no per-sequence state.
+// RowStore and PleStore are engine-thread only, with no locks; duplicate rows in one fill
+// dedup into ONE batched read round; no RAM cache and no per-sequence state.
 //
-//   RowStore  -- hash-agnostic: stage_rows(row_ids) + flush(); callers supply row ids.
-//   PleStore  -- RowStore plus the Qwen3.8-Flash-Next PLE n-gram hash: stage(tokens).
-//                Hash reference: tests/models/qwen4_exp/test_ple_disk.py.
+//   RowStore    -- hash-agnostic: stage_rows(row_ids) + flush(); callers supply row ids.
+//   PleStore    -- RowStore plus the Qwen3.8-Flash-Next PLE n-gram hash: stage(tokens).
+//                  Hash reference: tests/models/qwen4_exp/test_ple_disk.py.
+//   ExpertStore -- arbitrary-length rows (multi-MiB expert weights) addressed by explicit
+//                  (file, offset, length, destination) requests; page-multiple rows DMA
+//                  straight into the caller's pinned destination, the rest bounce. No dedup.
+//                  Each instance belongs to one thread: stage() and flush() must never run
+//                  concurrently on the same store.
 //
 // Platform seams: TableFile (O_DIRECT+pread; Win: NO_BUFFERING), BatchReader (io_uring,
 // pread-pool fallback = the portable shape), stream memops (CUDA driver or HIP signal memory).
@@ -210,11 +215,41 @@ int memop_wait_geq(uintptr_t stream, uintptr_t addr, uint64_t value) {
 // WAIT(>=1) then RESET: resetting first would race a fast host signal and deadlock the stream.
 void memop_wait_reset(uintptr_t stream, uintptr_t flag_addr) {
   if (memop_wait_geq(stream, flag_addr, 1) != 0 || memop_write(stream, flag_addr, 0) != 0)
-    throw std::runtime_error("stream memops rejected in capture; set FREETOKEN_PLE_SYNC=gate");
+    throw std::runtime_error("stream memops rejected in capture (the PLE store falls back with "
+                             "FREETOKEN_PLE_SYNC=gate; the NVMe expert tier needs them)");
 }
 
 void signal_flag(uintptr_t flag_addr) {
   release_store_i64(reinterpret_cast<int64_t *>(flag_addr), 1);
+}
+
+// Wait until one of n consecutive pinned flags is nonzero (a stream memop wrote it), claim it
+// by resetting it to zero in one atomic exchange, and return its index; -1 once timeout_us
+// passed. The claim is what keeps two waiters (the coordinator and a watchdog that took over)
+// from ever answering the same ring. The caller releases the GIL around this: a Python spin
+// starves every other interpreter thread. The first spin_us are a hard spin (a decode ring
+// arrives within a millisecond of the previous one); after that the checks are spaced by
+// short sleeps so an idle coordinator does not peg a core between requests.
+int64_t spin_any_flag(uintptr_t flags_addr, int64_t n, int64_t spin_us, int64_t timeout_us) {
+  auto *ptr = reinterpret_cast<int64_t *>(flags_addr);
+  auto start = std::chrono::steady_clock::now();
+  auto relax_after = start + std::chrono::microseconds(spin_us);
+  auto deadline = start + std::chrono::microseconds(timeout_us);
+  for (uint32_t spins = 0;; ++spins) {
+    for (int64_t i = 0; i < n; i++)
+      if (__atomic_load_n(ptr + i, __ATOMIC_ACQUIRE) != 0 &&
+          __atomic_exchange_n(ptr + i, (int64_t)0, __ATOMIC_ACQ_REL) != 0)
+        return i;
+    if ((spins & 63u) == 0) {
+      auto now = std::chrono::steady_clock::now();
+      if (now >= deadline) return -1;
+      if (now >= relax_after) std::this_thread::sleep_for(std::chrono::microseconds(50));
+    }
+  }
+}
+
+bool spin_flag(uintptr_t flag_addr, int64_t spin_us, int64_t timeout_us) {
+  return spin_any_flag(flag_addr, 1, spin_us, timeout_us) == 0;
 }
 
 // ---- TableFile: platform seam for on-disk files ----
@@ -752,6 +787,144 @@ class PleStore final : public RowStore {
   int64_t eos_;
 };
 
+// ---- expert store: arbitrary-length rows by explicit request ----
+
+// Requests arrive as int64 rows [file, off, len, dst, mode]. mode 0 (direct): off, len and dst
+// are page multiples, so each 4 MiB chunk is read straight into dst (no bounce, no copy);
+// mode 1 (bounce): the aligned span around [off, off+len) is read into a bounce slot and the
+// payload copied out, for sub-page rows such as fp8 block scales. flush() completes every
+// staged read before it returns, then signals; there is no per-row completion.
+class ExpertStore {
+ public:
+  ExpertStore(std::vector<std::string> paths, bool use_io_uring, int64_t chunk_bytes)
+      : chunk_bytes_(chunk_bytes) {
+    if (paths.empty()) throw std::runtime_error("expert store: no files");
+    if (chunk_bytes_ <= 0 || chunk_bytes_ % kPage != 0)
+      throw std::runtime_error("expert store: chunk_bytes must be a positive page multiple");
+    for (const std::string &p : paths) files_.push_back(std::make_unique<TableFile>(p));
+    reader_ = make_batch_reader(use_io_uring);
+    bounce_ = page_aligned_alloc((size_t)reader_->capacity() * kBounceSpan);
+  }
+
+  ~ExpertStore() {
+    reader_.reset();
+    free(bounce_);
+  }
+
+  ExpertStore(const ExpertStore &) = delete;
+  ExpertStore &operator=(const ExpertStore &) = delete;
+
+  int64_t chunk_bytes() const { return chunk_bytes_; }
+
+  // Queue n requests (int64 [n, 5] at reqs_addr). Geometry is checked before any I/O.
+  // Validates every request before queueing any: a rejected batch leaves nothing behind
+  // for the next flush to read into destinations the caller has since re-planned.
+  void stage(uintptr_t reqs_addr, int64_t n) {
+    const int64_t *r = reinterpret_cast<const int64_t *>(reqs_addr);
+    std::vector<Pending> add;
+    for (int64_t i = 0; i < n; i++) {
+      const int64_t file = r[i * 5 + 0], off = r[i * 5 + 1], len = r[i * 5 + 2];
+      const uintptr_t dst = (uintptr_t)r[i * 5 + 3];
+      const int64_t mode = r[i * 5 + 4];
+      if (file < 0 || (size_t)file >= files_.size())
+        throw std::out_of_range("expert store: file index " + std::to_string(file) + " outside [0, " +
+                                std::to_string(files_.size()) + ")");
+      if (off < 0 || len <= 0 || off + len > files_[(size_t)file]->size())
+        throw std::out_of_range("expert store: range [" + std::to_string(off) + ", +" +
+                                std::to_string(len) + ") outside file " + std::to_string(file));
+      if (mode == 0) {
+        if (off % kPage || len % kPage || dst % kPage)
+          throw std::runtime_error("expert store: direct requests need page-aligned off, len and dst");
+        for (int64_t c = 0; c < len; c += chunk_bytes_) {
+          const int64_t take = std::min(chunk_bytes_, len - c);
+          add.push_back(Pending{files_[(size_t)file].get(), off + c, take, take, 0,
+                                reinterpret_cast<uint8_t *>(dst + (uintptr_t)c), true});
+        }
+      } else if (mode == 1) {
+        const int64_t read_off = off & ~(kPage - 1);
+        const int64_t read_len = ((off + len + kPage - 1) & ~(kPage - 1)) - read_off;
+        if (read_len > kBounceSpan)
+          throw std::runtime_error("expert store: bounce request of " + std::to_string(len) +
+                                   " bytes exceeds the bounce span; use a direct request");
+        add.push_back(Pending{files_[(size_t)file].get(), read_off, read_len, off - read_off + len,
+                              off - read_off, reinterpret_cast<uint8_t *>(dst), false});
+        add.back().payload = len;
+      } else {
+        throw std::runtime_error("expert store: mode must be 0 (direct) or 1 (bounce)");
+      }
+    }
+    pending_.insert(pending_.end(), add.begin(), add.end());
+  }
+
+  // One batched disk round for everything staged; signals even when nothing was.
+  void flush(uintptr_t signal_addr) {
+    flush_pending();
+    if (signal_addr) signal_flag(signal_addr);
+  }
+
+  std::string io_backend() const {
+    size_t direct = 0;
+    for (const auto &f : files_) direct += f->direct_io() ? 1 : 0;
+    std::string s = reader_->name();
+    if (direct == files_.size()) return s + ", O_DIRECT";
+    return s + ", buffered " + std::to_string(files_.size() - direct) + "/" +
+           std::to_string(files_.size()) + " files";
+  }
+
+ private:
+  static constexpr int64_t kBounceSpan = 32 * kPage;  // 128 KiB: the largest page-rounded span around one bounced row
+
+  struct Pending {
+    const TableFile *file;
+    int64_t read_off;
+    int64_t read_len;
+    int64_t need;     // bytes that must arrive (the whole chunk, or the payload end)
+    int64_t row_off;  // payload start inside the bounce (bounce mode)
+    uint8_t *dst;
+    bool direct;
+    int64_t payload = 0;  // bytes copied out of the bounce (bounce mode)
+  };
+
+  void flush_pending() {
+    if (pending_.empty()) return;
+    struct Cleanup {
+      ExpertStore *s;
+      ~Cleanup() { s->pending_.clear(); }
+    } cleanup{this};
+
+    const unsigned cap = reader_->capacity();
+    const size_t total = pending_.size();
+    std::vector<size_t> tag_pending(cap);
+    size_t next = 0;
+    auto submit_slot = [&](unsigned tag) {
+      const Pending &p = pending_[next];
+      tag_pending[tag] = next++;
+      uint8_t *buf = p.direct ? p.dst : bounce_ + (size_t)tag * kBounceSpan;
+      reader_->submit(tag, p.file->native_fd(), buf, p.read_len, p.need, p.read_off);
+    };
+    try {
+      for (unsigned tag = 0; tag < std::min((size_t)cap, total); tag++) submit_slot(tag);
+      for (size_t completed = 0; completed < total; completed++) {
+        const unsigned tag = reader_->wait_one();
+        const Pending &p = pending_[tag_pending[tag]];
+        if (!p.direct)
+          std::memcpy(p.dst, bounce_ + (size_t)tag * kBounceSpan + p.row_off, (size_t)p.payload);
+        p.file->discard_cache(p.read_off, p.read_len);
+        if (next < total) submit_slot(tag);
+      }
+    } catch (...) {
+      reader_->drain();
+      throw;
+    }
+  }
+
+  int64_t chunk_bytes_;
+  std::vector<std::unique_ptr<TableFile>> files_;
+  std::unique_ptr<BatchReader> reader_;
+  uint8_t *bounce_ = nullptr;
+  std::vector<Pending> pending_;
+};
+
 }  // namespace
 
 PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
@@ -780,10 +953,23 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m) {
            py::arg("use_io_uring") = true)
       .def("stage", &PleStore::stage, py::arg("tokens_addr"), py::arg("n"),
            py::arg("staging_addr"), py::call_guard<py::gil_scoped_release>());
+  py::class_<ExpertStore>(m, "ExpertStore")
+      .def(py::init<std::vector<std::string>, bool, int64_t>(), py::arg("paths"),
+           py::arg("use_io_uring") = true, py::arg("chunk_bytes") = 4 << 20)
+      .def("stage", &ExpertStore::stage, py::arg("reqs_addr"), py::arg("n"),
+           py::call_guard<py::gil_scoped_release>())
+      .def("flush", &ExpertStore::flush, py::arg("signal_addr") = 0,
+           py::call_guard<py::gil_scoped_release>())
+      .def("io_backend", &ExpertStore::io_backend)
+      .def_property_readonly("chunk_bytes", &ExpertStore::chunk_bytes);
   m.def("memop_write", &memop_write, py::arg("stream"), py::arg("addr"), py::arg("value"));
   m.def("memop_wait_geq", &memop_wait_geq, py::arg("stream"), py::arg("addr"), py::arg("value"));
   m.def("memop_wait_reset", &memop_wait_reset, py::arg("stream"), py::arg("flag_addr"));
   m.def("signal_flag", &signal_flag, py::arg("flag_addr"));
+  m.def("wait_flag", &spin_flag, py::arg("flag_addr"), py::arg("spin_us"), py::arg("timeout_us"),
+        py::call_guard<py::gil_scoped_release>());
+  m.def("wait_any_flag", &spin_any_flag, py::arg("flags_addr"), py::arg("n"), py::arg("spin_us"),
+        py::arg("timeout_us"), py::call_guard<py::gil_scoped_release>());
 #if defined(__HIP_PLATFORM_AMD__) || defined(USE_ROCM)
   m.def("alloc_signal_tensor", &alloc_signal_tensor);
   m.def("capture_memops_supported", &capture_memops_supported);

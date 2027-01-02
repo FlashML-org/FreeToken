@@ -19,6 +19,25 @@ batch size x miss rate.
 python benchmarks/bench_offload_cache_copy.py
 ```
 
+**`bench_slot_policy.py`** compares the flashlib LRU and FreeToken LRFU admission
+kernels under CUDA graph replay. It varies the cache size, query width and number
+of misses using synthetic inputs.
+
+```bash
+python benchmarks/bench_slot_policy.py
+```
+
+**`bench_expert_store.py`** measures NVMe read throughput of the expert row reader (io_uring
+and pread pool) against the whole-tensor FTW reader, on a synthetic file, so it needs no
+checkpoint.
+
+```bash
+python benchmarks/bench_expert_store.py --dir /mnt/nvme --gib 4 --row-mib 12.75
+```
+
+**`expert_forecaster/`** builds a prompt mix, captures routing traces and trains the
+checkpoint `--moe-forecaster` loads; see [its README](expert_forecaster/README.md).
+
 For host RAM vs PCIe bandwidth and the offload/hybrid backend pick, use `ft bench bw`
 instead — it writes the JSON profile the engine reads. For end-to-end prefill / decode
 speed of a served model, use [`ft bench serve`](../docs/cli.md#ft-bench-serve).

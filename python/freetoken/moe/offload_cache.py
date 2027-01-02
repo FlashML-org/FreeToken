@@ -8,6 +8,18 @@ from typing import TYPE_CHECKING, Iterator
 import torch
 from flashlib.kernels.slot_cache import N_STATS, Stat
 
+
+def device_ptr_of(t: torch.Tensor) -> int:
+    from freetoken.kernel.pinned import device_ptr
+
+    return device_ptr(t)
+
+
+def _canonical(name: str) -> str:
+    from freetoken.moe.legacy_format import canonical_role
+
+    return canonical_role(name)
+
 # Fuse the per-bank expert copies into a single multi-bank launch (one per copy_missing
 # instead of one per bank). Set FREETOKEN_FUSED_COPY=0 to force the legacy per-bank path
 # (kept for A/B profiling). Falls back to per-bank automatically if a bank's row bytes or
@@ -113,6 +125,10 @@ _BANK_BYTES_PER_EXPERT = {
 # dimension; moe_align_block_size requires round_up(experts, 32) < 1024, i.e. <= 992.
 MARLIN_MAX_CACHE_SIZE = 992
 
+# The lrfu admission kernel scans the whole cache in registers (flashlib's sequential
+# strategy); flashlib switches lru to a streaming scan past this size, lrfu has no such path.
+LRFU_MAX_CACHE_SIZE = 32768
+
 
 def placeholder_bank(num_experts: int) -> torch.Tensor:
     """The source of a bank whose role a layer's expert kernel does not read (experts of several formats): zero bytes per row."""
@@ -134,6 +150,10 @@ class OffloadMoeCache:
     cache_size: int
     device: torch.device
     cache_policy: str = "lru"
+    # lrfu only: calls per layer between halvings of expert_freq (bounds counters < 2^15)
+    age_period: int = 128
+    # lrfu only: recency steps one decayed activation count is worth in the victim key
+    freq_weight: int = 32
     prefill_overlap: bool = False
     # Prefill hit/miss split: experts already resident in the slot cache (slots
     # >= 2 * num_experts) are gathered device-side into the double buffer instead
@@ -188,7 +208,7 @@ class OffloadMoeCache:
             # the first call marks a new forward, so its layer runs once
             assert self.layer_order.count(self.layer_order[0]) == 1, self.layer_order
         self._prefill_step = 0
-        policy_ids = {"lru": 0}
+        policy_ids = {"lru": 0, "lrfu": 1}
         assert self.cache_policy in policy_ids
         assert self.decode_target in ("gpu", "cpu", "hybrid"), self.decode_target
         if self.layer_layouts is not None:
@@ -236,6 +256,17 @@ class OffloadMoeCache:
             "(raise moe_cache_size or disable moe_prefill_overlap)"
         )
         self.cache_policy_id = policy_ids[self.cache_policy]
+        if self.cache_policy == "lrfu":
+            if not 1 <= self.age_period <= 16384:
+                raise ValueError(f"lrfu age_period must be in [1, 16384], got {self.age_period}")
+            if not 0 <= self.freq_weight <= 65536:
+                raise ValueError(f"lrfu freq_weight must be in [0, 65536], got {self.freq_weight}")
+            # decayed per-expert activation counts in the flat id space, and the per-layer
+            # call clock that schedules their halving; both live for the cache's lifetime
+            self.expert_freq = torch.zeros(
+                (self.num_layers * self.num_experts,), dtype=torch.int32, device=self.device
+            )
+            self.layer_calls = torch.zeros((self.num_layers,), dtype=torch.int32, device=self.device)
         self.slot_for_id = torch.full(
             (self.num_layers, self.num_experts),
             -1,
@@ -283,6 +314,20 @@ class OffloadMoeCache:
             self.bank_schema = _BANK_SCHEMAS[self.quant_format]
         self.bank_sources: dict[str, list[torch.Tensor]] = {}
         self.bank_caches: dict[str, torch.Tensor] = {}
+        # NVMe tier (set_pool): the pinned host pool replaces the per-layer bank sources as the
+        # copy source, pool_state is what the admission kernel reads, disk_service rings the
+        # per-layer doorbell. All None under the per-layer RAM source.
+        self.pool = None
+        self.pool_state = None
+        self.disk_service = None
+        self.prefill_stager = None
+        self.prefetcher = None  # RouterPrefetcher under --moe-prefetch router
+        # int32 [num_layers * num_experts] recency bonus per expert from a routing forecaster
+        # (added to the lrfu victim key); None = no forecaster
+        self.forecast = None
+        self.forecaster = None  # ExpertForecaster under --moe-forecaster
+        self._copy_src_pool: torch.Tensor | None = None
+        # per-layer host residency: the GPU movement paths require "pinned"; LOCKED/PAGEABLE layers decode on the CPU executor and prefill via copy_missing's pageable branch
         # per-layer host residency: the GPU movement paths require "pinned"; LOCKED/PAGEABLE layers decode on the CPU executor (locked_hybrid ones also from their slots) and prefill via copy_missing's pageable branch
         # _unpinned_layers is the derived id set the hot paths test against
         self.layer_residency: list[str] = []
@@ -296,6 +341,7 @@ class OffloadMoeCache:
         # must be enabled before capture — see engine graph setup). The only graph artifact
         # is a one-off warm-up increment at capture time (<0.1% over a session).
         self.collect_stats = False
+        self._last_log_rows: list[list[int]] | None = None
         # [num_layers, N_STATS] -- ensure_experts passes lru_stats[layer_id] straight to
         # the kernel, which accumulates in the same launch. The stat_* tensors below are
         # the hybrid path's: views of one buffer its kernel accumulates into the same way.
@@ -368,6 +414,18 @@ class OffloadMoeCache:
         self._batch_memcpy = None
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        # --moe-expert-codec: CodedBanks whose rows replace the raw host bytes of the coded banks
+        # (their bank_sources entries are storage-free placeholders), None for plain copies
+        self.codec = None
+        self._coded_names: frozenset = frozenset()
+        self._codec_tables = None
+        # decode-copy grid caps for the copies that overlap compute: the router prefetch runs
+        # beside the current layer's expert GEMM and the prefill stream beside prefill GEMMs, so
+        # they take a slice of the SMs; the demand copy runs alone and takes them all (0). A
+        # decode block on every SM keeps the GEMM's blocks off them and serializes the two.
+        # set_bank_sources sizes both from the SM count when a codec is attached.
+        self.codec_prefetch_blocks = None
+        self.codec_prefill_blocks = None
         self._slice_pools()
 
     def _pool_layout(self, pool: int) -> int:
@@ -465,7 +523,7 @@ class OffloadMoeCache:
         assert views is not None, f"the slot cache is too small for staging buffer {buffer_id}"
         return views
 
-    def pool_state(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+    def slot_pool_state(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
         """``(id_of_slot, usage)`` views of the pool that serves ``layer_id``."""
         p = self.pool_of_layer[layer_id]
         return self._pool_id_of_slot[p], self._pool_usage[p]
@@ -485,6 +543,7 @@ class OffloadMoeCache:
         layer_tags: list | None = None,
         row_tail_bytes: dict[str, list[int]] | None = None,
         source_runs: dict | None = None,
+        codec=None,
     ) -> None:
         """Attach the host (CPU pinned) expert source banks and allocate a GPU slot
         cache per bank, following the format's bank schema.
@@ -506,6 +565,10 @@ class OffloadMoeCache:
         ``source_runs`` (one ``ByteRuns`` per bank) marks sources that hold a wider slice of each
         expert's intermediate dim than this GPU computes: the slot rows follow ``layout`` and every
         copy gathers the rows' byte runs out of the wide source rows (``kernel/triton/shard_copy.py``).
+
+        ``codec`` (a :class:`~freetoken.moe.expert_codec.CodedBanks`) holds the coded rows of some banks;
+        ``sources`` then carries placeholders of the raw shape for them, and every host-to-device copy
+        of those banks decodes on the GPU (:meth:`copy_rows`).
         """
         from freetoken.moe.legacy_format import canonical_role
         from freetoken.moe.host_banks import HostResidency
@@ -536,6 +599,18 @@ class OffloadMoeCache:
                 )
         self._unpinned_layers = unpinned
         self.layer_residency = list(residency)
+        self.codec = None
+        self._coded_names = frozenset()
+        self._codec_tables = None
+        if codec is not None:
+            if len(self.pool_sizes) != 1 or source_runs is not None or self.layer_layouts is not None or self.pool is not None:
+                raise ValueError("--moe-expert-codec needs one homogeneous slot pool of unsharded RAM banks")
+            self._coded_names = self._check_codec(codec, sources)
+            self.codec = codec
+            # 3/4 and 1/2 of the SMs were the tuned caps, 60 and 40 blocks on the 80-SM A10G
+            sms = torch.cuda.get_device_properties(self.device).multi_processor_count
+            self.codec_prefetch_blocks = max(1, sms * 3 // 4)
+            self.codec_prefill_blocks = max(1, sms // 2)
         self.source_runs = None
         if source_runs is not None:
             runs = {canonical_role(name): r for name, r in source_runs.items()}
@@ -589,6 +664,8 @@ class OffloadMoeCache:
                     self._pad_bytes[g][k] = max(self._pad_bytes[g][k], -(-tail // 16) * 16)
         self._raw_banks = len(set(self.layouts)) > 1 or any(map(any, self._pad_bytes))
         self._row_bytes = [[math.prod(shape) * dtype.itemsize for dtype, shape in layout] for layout in self.layouts]
+        if self._raw_banks and self.codec is not None:
+            raise ValueError("--moe-expert-codec cannot serve padded bank rows")
         if self._raw_banks:
             # every pool view and staging buffer starts on a row boundary of its own layout
             assert all(r % 16 == 0 for rows in self._row_bytes for r in rows), self._row_bytes
@@ -607,6 +684,137 @@ class OffloadMoeCache:
         if self.prefill_overlap:
             self._init_prefill_overlap_buffers()
 
+    def _check_codec(self, codec, sources: dict[str, list[torch.Tensor]]) -> frozenset:
+        """Refuse a codec this cache cannot serve; returns the schema names it codes."""
+        problems = []
+        if self.device.type != "cuda" or getattr(torch.version, "hip", None) is not None:
+            problems.append("a CUDA GPU (the decode-copy kernel is CUDA only)")
+        if self.decode_target != "gpu" or self.cpu_layer_ids:
+            problems.append("GPU offload decode (--moe-strategy offload without --moe-cpu-layers)")
+        if self._unpinned_layers:
+            problems.append("every layer's banks pinned")
+        if not _FUSED_COPY:
+            problems.append("the fused copy (unset FREETOKEN_FUSED_COPY=0)")
+        coded = {name for name in self.bank_schema if _canonical(name) in {_canonical(r) for r in codec.banks}}
+        if len(coded) != len(codec.banks):
+            problems.append(f"coded banks {sorted(codec.banks)} that the {self.quant_format!r} schema {self.bank_schema} names")
+        for name in sorted(coded):
+            per_layer = next(v for r, v in codec.banks.items() if _canonical(r) == _canonical(name))
+            head = sources[name][0]
+            if len(per_layer) != self.num_layers or any(
+                b.num_experts != self.num_experts or tuple(b.row_shape) != tuple(head.shape[1:]) or b.dtype != head.dtype
+                for b in per_layer
+            ):
+                problems.append(f"coded {name!r} rows matching its bank's {tuple(head.shape)} {head.dtype} per layer")
+        if problems:
+            raise ValueError("--moe-expert-codec needs " + "; ".join(problems))
+        return frozenset(coded)
+
+    def _coded(self, name: str) -> list:
+        return next(v for r, v in self.codec.banks.items() if _canonical(r) == _canonical(name))
+
+    def set_pool(self, pool, *, service: bool = True) -> None:
+        """Attach the NVMe tier: the pool's pinned banks are the copy source for every layer
+        (rows addressed by pool row, resolved through ``pool.state.host_slot``), a GPU slot cache
+        is allocated per role, and the fused gather gets one layer-invariant source base per
+        role. Requires lrfu (the admission kernel does the lookup; flashlib's cannot) and the
+        pinned residency for every layer. ``service=False`` skips the doorbell thread (tests)."""
+        from freetoken.moe.legacy_format import canonical_role
+        from freetoken.moe.host_banks import HostResidency
+
+        if self.codec is not None:
+            raise ValueError("the NVMe expert tier lands raw FTW rows; it cannot serve --moe-expert-codec")
+        if len(self.pool_sizes) != 1 or self.layer_layouts is not None or self.source_runs is not None:
+            raise ValueError("the NVMe expert tier needs one homogeneous slot pool of unsharded rows")
+        if self.cache_policy != "lrfu":
+            raise ValueError("the NVMe expert tier needs --moe-cache-policy lrfu")
+        if self.decode_target != "gpu" or self.cpu_layer_ids:
+            raise ValueError("the NVMe expert tier serves GPU offload decode only; drop --moe-cpu-layers and the cpu/hybrid strategies")
+        if not _FUSED_COPY and self.device.type == "cuda":
+            raise ValueError("the NVMe expert tier gathers through the fused copy; unset FREETOKEN_FUSED_COPY=0")
+        roles = {canonical_role(n) for n in self.bank_schema}
+        if set(pool.banks) != roles:
+            raise AssertionError(f"pool roles {sorted(pool.banks)} do not match the {self.quant_format!r} schema {sorted(roles)}")
+        if (pool.num_layers, pool.num_experts) != (self.num_layers, self.num_experts):
+            raise ValueError(f"pool covers {pool.num_layers} x {pool.num_experts} experts, the cache {self.num_layers} x {self.num_experts}")
+        self.layer_residency = [HostResidency.PINNED.value] * self.num_layers
+        self._unpinned_layers = frozenset()
+        self.pool = pool
+        # the report is plan-shaped (max(num_experts, cache_size)), which the pool cannot know
+        pool.resize_plan(self.src_indices.numel())
+        self.pool_state = pool.state
+        self.bank_sources = {}
+        for name in self.bank_schema:
+            head = pool.banks[canonical_role(name)].tensor
+            if self.layout is not None:
+                spec = self.layout[name]
+                if tuple(head.shape[1:]) != tuple(spec.shape) or head.dtype != spec.dtype:
+                    raise ValueError(f"pool bank {name!r} rows are {tuple(head.shape[1:])} {head.dtype} but the expert kernel wants {tuple(spec.shape)} {spec.dtype}")
+            self.bank_sources[name] = [head] * self.num_layers
+        self.layouts = [bank_layouts(self.bank_sources)[0][1]]
+        self.layer_layout = [0] * self.num_layers
+        self._pad_bytes = [[0] * len(self.bank_schema)]
+        self._row_bytes = [[math.prod(shape) * dtype.itemsize for dtype, shape in self.layouts[0]]]
+        self._stage_bytes = [self.num_experts * r for r in self._row_bytes[0]]
+        self._raw_banks = False
+        self._alloc_banks()
+        self._slice_pools()
+        self._build_pool_copy_plan()
+        if self.prefill_overlap:
+            self._init_prefill_overlap_buffers()
+        self.prefill_stager = None
+        if service and self.device.type == "cuda":
+            from freetoken.moe.expert_pool import DiskService, PrefillStager
+
+            self.disk_service = DiskService(pool, self, self.num_layers, self.src_indices.numel())
+            if self.prefill_overlap:
+                from freetoken.kernel.pinned import alloc_pinned_tensor
+
+                self.prefill_stager = PrefillStager(pool, self.device)
+                E = self.num_experts
+                # per double-buffer slot: pinned host indices the plan fills, device copies the
+                # gathers read, so the host never rewrites what a pending copy or gather reads
+                self._stage_host = [[alloc_pinned_tensor(E, dtype=torch.int32) for _ in range(4)] for _b in range(2)]
+                self._stage_dev = [[torch.empty((E,), dtype=torch.int32, device=self.device) for _ in range(4)] for _b in range(2)]
+                self._stage_num = [[torch.zeros((1,), dtype=torch.int64, device=self.device) for _ in range(2)] for _b in range(2)]
+                self._staging_src_ptrs = [
+                    torch.tensor([device_ptr_of(self.prefill_stager.staging[b][_canonical(n)].tensor) for n in self.bank_schema], dtype=torch.int64, device=self.device)
+                    for b in range(2)
+                ]
+
+    def _build_pool_copy_plan(self) -> None:
+        """The fused gather's descriptor for the pool: one source base per role, valid for every
+        layer, since ``src_indices`` already hold pool rows."""
+        from freetoken.kernel.pinned import device_ptr
+
+        self._copy_fused_ok = False
+        self._copy_src_pool = None
+        if not _FUSED_COPY or self.device.type != "cuda":
+            return
+        dst_ptrs, feats, src_ptrs = [], [], []
+        for name in self.bank_schema:
+            cache = self.bank_caches[name]
+            bank = self.pool.banks[name if name in self.pool.banks else _canonical(name)].tensor
+            feat = math.prod(bank.shape[1:]) * bank.element_size()
+            if feat % 16 or cache.data_ptr() % 16 or device_ptr(bank) % 16:
+                raise RuntimeError(f"pool bank {name!r}: the fused gather needs 16-byte aligned rows and bases")
+            dst_ptrs.append(cache.data_ptr())
+            feats.append(feat)
+            src_ptrs.append(device_ptr(bank))
+        self._copy_dst_ptrs = torch.tensor(dst_ptrs, dtype=torch.int64, device=self.device)
+        self._copy_feat_bytes = torch.tensor(feats, dtype=torch.int64, device=self.device)
+        self._copy_src_pool = torch.tensor(src_ptrs, dtype=torch.int64, device=self.device)
+        self._copy_dst_ptrs_host, self._copy_feat_bytes_host = dst_ptrs, feats
+        self._copy_src_ptrs = [self._copy_src_pool] * self.num_layers
+        self._copy_src_ptrs_host = [src_ptrs] * self.num_layers
+        self._gather_bank_ids = [i for i, f in enumerate(feats) if f >= _SMALL_BANK_FEAT_BYTES]
+        if len(self._gather_bank_ids) == len(feats):
+            self._gather_dst_ptrs, self._gather_feat_bytes = self._copy_dst_ptrs, self._copy_feat_bytes
+        elif self._gather_bank_ids:
+            self._gather_dst_ptrs = self._copy_dst_ptrs[self._gather_bank_ids].contiguous()
+            self._gather_feat_bytes = self._copy_feat_bytes[self._gather_bank_ids].contiguous()
+        self._copy_fused_ok = True
+
     def _alloc_banks(self) -> None:
         for k, name in enumerate(self.bank_schema):
             if self._raw_banks:
@@ -620,7 +828,14 @@ class OffloadMoeCache:
         if self.source_runs is not None:
             self._build_shard_copy_plan()
             return
+        if self.pool is not None:
+            self._build_pool_copy_plan()
+            return
         self._build_fused_copy_plan()
+        if self.codec is not None:
+            if not self._copy_fused_ok:
+                raise RuntimeError("--moe-expert-codec: the raw banks' copy plan could not be built (16-byte alignment)")
+            self._build_codec_plan()
         if self._copy_fused_ok or self.device.type != "cuda" or not self.banks:
             return
         for k, name in enumerate(self.bank_schema):
@@ -659,7 +874,11 @@ class OffloadMoeCache:
             return  # leave fused disabled; copy_missing uses the per-bank path
         dst_ptrs = [cache.data_ptr() for _, cache in self.banks]
         layer_src_ptrs = [[] for _ in range(self.num_layers)]
-        for per_layer, _ in self.banks:
+        for name, (per_layer, _) in zip(self.bank_schema, self.banks):
+            if name in self._coded_names:
+                for values in layer_src_ptrs:
+                    values.append(0)
+                continue
             for layer_id, source in enumerate(per_layer):
                 if layer_id in self._unpinned_layers:
                     # unregistered layer: no device alias exists, and the row is never consumed (CPU decode; pageable prefill)
@@ -693,7 +912,7 @@ class OffloadMoeCache:
         # hit-D2D gather serves only the big banks; small banks are whole-layer
         # H2D entries (see _SMALL_BANK_FEAT_BYTES), so their rows never need D2D.
         # The gather copies cache rows of the layer's pool into its staging buffer, row == expert id.
-        self._gather_bank_ids = [[k for k, r in enumerate(rows) if r >= _SMALL_BANK_FEAT_BYTES] for rows in self._row_bytes]
+        self._gather_bank_ids = [[k for k, r in enumerate(rows) if r >= _SMALL_BANK_FEAT_BYTES or self.bank_schema[k] in self._coded_names] for rows in self._row_bytes]
         for g, ids in enumerate(self._gather_bank_ids):
             self._gather_feat_bytes.append(ptrs([self._row_bytes[g][k] for k in ids]) if ids else None)
             self._gather_stage_ptrs.append(
@@ -704,6 +923,68 @@ class OffloadMoeCache:
             self._gather_pool_ptrs.append(ptrs([dst_ptrs[k] + self._pool_offsets[k][p] for k in ids]) if ids else None)
         self._copy_blocks_per_bank = default_blocks_per_bank(self.device)
         self._copy_fused_ok = True
+
+    def _build_codec_plan(self) -> None:
+        """Per-layer decode-copy descriptors (see :mod:`freetoken.kernel.expert_decode`): one row
+        per bank in schema order, coded banks pointing at their coded host rows, device chunk
+        tables and decode tables, raw banks at their host rows. The slot caches move on
+        :meth:`rebuild`, so the descriptors are rebuilt with the copy plan; the device tables
+        are built once per codec."""
+        from freetoken.kernel.expert_decode import KIND_CODED, KIND_RAW, desc_row
+        from freetoken.kernel.pinned import device_ptr
+
+        if self._codec_tables is None:
+            self._codec_tables = {
+                name: [
+                    (torch.from_numpy(b.offsets).to(self.device), torch.from_numpy(b.lut).to(self.device))
+                    for b in self._coded(name)
+                ]
+                for name in self._coded_names
+            }
+        rows_all = [[] for _ in range(self.num_layers)]
+        rows_coded = [[] for _ in range(self.num_layers)]
+        for name, (per_layer, cache) in zip(self.bank_schema, self.banks):
+            row = math.prod(cache.shape[1:]) * cache.element_size()
+            for layer in range(self.num_layers):
+                if name in self._coded_names:
+                    b = self._coded(name)[layer]
+                    offsets, lut = self._codec_tables[name][layer]
+                    desc = desc_row(dst=cache.data_ptr(), src=device_ptr(b.data), src_stride=b.stride, dst_row=row,
+                                    items=b.nchunks, offsets=offsets.data_ptr(), lut=lut.data_ptr(), kind=KIND_CODED)
+                    rows_coded[layer].append(desc)
+                else:
+                    desc = desc_row(dst=cache.data_ptr(), src=device_ptr(per_layer[layer]), src_stride=row, dst_row=row,
+                                    items=1, kind=KIND_RAW)
+                rows_all[layer].append(desc)
+        # host tensors: the launcher reads them on the CPU, so a captured graph bakes in the
+        # pointers of its layer and no descriptor lives on the device
+        self._codec_desc = [torch.tensor(r, dtype=torch.int64) for r in rows_all]
+        self._codec_desc_coded = [torch.tensor(r, dtype=torch.int64) for r in rows_coded]
+        E = self.num_experts
+        self._codec_full_src = torch.arange(E, dtype=torch.int32, device=self.device)
+        self._codec_full_dst = [torch.arange(b * E, (b + 1) * E, dtype=torch.int32, device=self.device) for b in range(2)]
+        self._codec_full_num = torch.tensor([E], dtype=torch.int64, device=self.device)
+
+    def copy_rows(self, layer_id: int, dst: torch.Tensor, src: torch.Tensor, num: torch.Tensor | None, *,
+                  blocks_per_bank: int = 8, max_blocks: int = 0, coded_only: bool = False) -> None:
+        """Copy host rows ``src[i]`` of layer ``layer_id`` into slots ``dst[i]`` for ``i < num``, every
+        bank, on the current stream: one decode-copy launch under a codec (``max_blocks`` caps its
+        grid, ``coded_only`` skips the raw banks), else the fused multi-bank copy. Graph capturable."""
+        if self.codec is not None:
+            from freetoken.kernel.expert_decode import expert_decode_copy_jit
+
+            desc = self._codec_desc_coded[layer_id] if coded_only else self._codec_desc[layer_id]
+            expert_decode_copy_jit(desc, dst, src, num, max_blocks=max_blocks)
+            return
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        fast_index_copy_multi_jit(
+            self._copy_dst_ptrs if self.pool is not None else self._copy_dst_ptrs_pool[self.pool_of_layer[layer_id]],
+            self._copy_src_ptrs[layer_id],
+            self._copy_feat_bytes if self.pool is not None else self._copy_feat_bytes[self.layer_layout[layer_id]],
+            dst, src, num,
+            blocks_per_bank=blocks_per_bank,
+        )
 
     def _build_shard_copy_plan(self) -> None:
         """Device descriptors of the narrow-from-wide copy: slot and staging bases, per-layer source bases, the byte runs."""
@@ -765,6 +1046,17 @@ class OffloadMoeCache:
         # decode kernels see one pool's slots, so the cap applies per pool
         largest = cache_size if pool_sizes is None else max(pool_sizes)
         what = f"moe_cache_size={cache_size}" if largest == cache_size else f"a MoE slot pool of {largest} slots"
+        if getattr(self, "pool", None) is not None and cache_size < 2 * self.num_experts:  # __post_init__ validates before set_pool
+            raise ValueError(
+                f"cache_size {cache_size} < 2 x num_experts {2 * self.num_experts}: under the NVMe expert tier "
+                "prefill runs through the overlap double buffer, which needs that many slots"
+            )
+        if self.cache_policy == "lrfu" and largest > LRFU_MAX_CACHE_SIZE:
+            raise ValueError(
+                f"{what} exceeds the lrfu policy's slot limit of "
+                f"{LRFU_MAX_CACHE_SIZE} (its admission kernel scans the cache in registers); "
+                "reduce moe_cache_size or use --moe-cache-policy lru"
+            )
         if self.max_slots is not None and largest > self.max_slots:
             raise ValueError(
                 f"{what} exceeds the expert kernel's slot limit of {self.max_slots}; "
@@ -790,7 +1082,7 @@ class OffloadMoeCache:
         cold-start after rebuild. Object identity is preserved so attached layers and
         ``Engine.moe_offload_cache`` stay valid.
         """
-        assert self.bank_sources, "set_bank_sources must run before rebuild"
+        assert self.bank_sources or self.pool is not None, "set_bank_sources or set_pool must run before rebuild"
         sizes = [cache_size] if pool_sizes is None else list(pool_sizes)
         assert len(sizes) == len(self.pool_sizes) and sum(sizes) == cache_size and min(sizes) > 0, (sizes, cache_size)
         self.validate_rebuild(cache_size, sizes)
@@ -815,6 +1107,16 @@ class OffloadMoeCache:
             torch.cuda.empty_cache()
         # 3. Reallocate the slot cache from the retained host sources.
         self._alloc_banks()
+        if self.pool is not None:
+            plan_slots = max(self.num_experts, cache_size)
+            # plan-shaped report and mailboxes follow the new slot count; the coordinator restarts
+            self.pool.resize_plan(plan_slots)
+            self.pool_state = self.pool.state
+            if self.disk_service is not None:
+                from freetoken.moe.expert_pool import DiskService
+
+                self.disk_service.quiesce()
+                self.disk_service = DiskService(self.pool, self, self.num_layers, plan_slots)
         # 4. Reallocate cache_size-shaped bookkeeping; reset the slot map (cold start).
         self.slot_for_id.fill_(-1)
         self.id_of_slot = torch.full((cache_size,), -1, dtype=torch.int32, device=self.device)
@@ -829,13 +1131,17 @@ class OffloadMoeCache:
         self.num_indices.zero_()
         self.num_missing_full.zero_()
         self.expert_recency.fill_(-1)
+        # lrfu counters (expert_freq, layer_calls) are workload knowledge, not slot state: kept
         self.stat_missing.zero_()
         self.stat_active.zero_()
         self.stat_calls.zero_()
         self.stat_fetched.zero_()
         self.stat_missing_layer.zero_()
         # a rebuild is a cold start for the cache; carrying pre-rebuild hit/miss counts over would skew every post-rebuild stats report
+        self._last_log_rows = None
         self.lru_stats.zero_()
+        if self.pool is not None:
+            self.pool.reset_stats()
         self.stat_active_layer.zero_()
         self.stat_fetched_layer.zero_()
         self.stat_steps_layer.zero_()
@@ -900,7 +1206,7 @@ class OffloadMoeCache:
         ``layer_id`` -- are ever read by the grouped GEMM."""
         if self.gate_up_alpha is None:
             return None
-        id_of_slot, _ = self.pool_state(layer_id)
+        id_of_slot, _ = self.slot_pool_state(layer_id)
         idx = layer_id * self.num_experts + (
             id_of_slot.clamp(min=0).long() % self.num_experts
         )
@@ -1016,6 +1322,11 @@ class OffloadMoeCache:
 
         def copy() -> None:
             self._invalidate_prefill_buffer(buffer_id, layer_id)
+            if self.codec is not None:
+                # decoded on SMs beside the prefill GEMMs, where the plain copy used the DMA engine
+                self.copy_rows(layer_id, self._codec_full_dst[buffer_id], self._codec_full_src,
+                               self._codec_full_num, max_blocks=self.codec_prefill_blocks)
+                return
             if self.source_runs is not None:
                 from freetoken.kernel.triton.shard_copy import memcpy2d
 
@@ -1024,7 +1335,9 @@ class OffloadMoeCache:
             for (per_layer, _), view in zip(self.banks, self.stage_views(layer_id, buffer_id)):
                 view.copy_(per_layer[layer_id], non_blocking=True)
 
-        if self._prefill_hit_d2d_active:
+        if self.pool is not None:
+            self._prefetch_from_pool(layer_id, buffer_id)
+        elif self._prefill_hit_d2d_active:
             self._prefetch_split(layer_id, buffer_id)
         elif self.prefill_copy_stream is None:
             copy()
@@ -1047,7 +1360,9 @@ class OffloadMoeCache:
         """
         from freetoken.kernel.fast_index_copy import _skip_fast_index_copy_enabled
 
-        if self._prefill_slot_snapshot is None or self.prefill_copy_stream is None:
+        if self.pool is not None:
+            reason = "the NVMe expert tier gathers prefill layers from the pool and staging"
+        elif self._prefill_slot_snapshot is None or self.prefill_copy_stream is None:
             reason = "prefill overlap buffers are not initialized for this device"
         elif _skip_fast_index_copy_enabled():
             reason = "FREETOKEN_SKIP_FAST_INDEX_COPY is set (the hit gather would be a no-op)"
@@ -1136,7 +1451,7 @@ class OffloadMoeCache:
             dst, src, nbytes = [], [], []
             for b, feat in enumerate(self._row_bytes[layout]):
                 stage = self._copy_dst_ptrs_host[b] + buffer_id * self._stage_bytes[b]
-                if feat == 0:
+                if feat == 0 or self.bank_schema[b] in self._coded_names:
                     continue
                 if feat < _SMALL_BANK_FEAT_BYTES:
                     # Whole layer as one entry, EVEN with zero misses: it keeps every
@@ -1156,7 +1471,63 @@ class OffloadMoeCache:
                     torch.tensor(nbytes, dtype=torch.int64),
                     torch.cuda.current_stream(self.device).cuda_stream,
                 )
+            if self.codec is not None and miss.size:
+                # the batch above carried the raw banks; the coded banks' misses decode here. The
+                # caching host allocator keeps each pinned index buffer until its copy has run.
+                idx = [torch.from_numpy(a).pin_memory().to(self.device, non_blocking=True) for a in (
+                    (buffer_id * E + miss).astype(np.int32), miss.astype(np.int32), np.array([miss.size], dtype=np.int64))]
+                self.copy_rows(layer_id, *idx, max_blocks=self.codec_prefill_blocks, coded_only=True)
             self.prefill_ready_events[buffer_id].record(self.prefill_copy_stream)
+
+    def _prefetch_from_pool(self, layer_id: int, buffer_id: int) -> None:
+        """NVMe tier prefill: the layer's pooled experts gather from their pool rows, the rest
+        from the staging bank the stager fills one layer ahead. Both are fused gathers from
+        pinned host memory on the copy stream; the staging gather waits on the stager's flag
+        with a stream memop first. Prefill is not captured, so the index tensors are built on
+        the host per layer."""
+        from freetoken.kernel import _row_store
+        from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
+        stager = self.prefill_stager
+        stager.check()
+        E = self.num_experts
+        prev = stager.free_events[buffer_id]
+        if prev is not None:
+            prev.synchronize()  # this slot's previous gather has read its indices and staging bank
+        pooled, pool_rows, disk = stager.plan(layer_id, buffer_id)
+        stager.submit(layer_id, buffer_id, disk, prev)
+        hdst, hsrc, hdst2, hsrc2 = self._stage_host[buffer_id]
+        ddst, dsrc, ddst2, dsrc2 = self._stage_dev[buffer_id]
+        dnum, dnum2 = self._stage_num[buffer_id]
+        with torch.cuda.stream(self.prefill_copy_stream):
+            if self._prefill_buffer_has_release_event[buffer_id]:
+                self.prefill_copy_stream.wait_event(self.prefill_release_events[buffer_id])
+            self._invalidate_prefill_buffer(buffer_id, layer_id)
+            stream = self.prefill_copy_stream.cuda_stream
+            if pooled:
+                n = len(pooled)
+                hdst[:n].copy_(torch.tensor([buffer_id * E + e for e in pooled], dtype=torch.int32))
+                hsrc[:n].copy_(torch.tensor(pool_rows, dtype=torch.int32))
+                ddst[:n].copy_(hdst[:n], non_blocking=True)
+                dsrc[:n].copy_(hsrc[:n], non_blocking=True)
+                dnum.fill_(n)
+                fast_index_copy_multi_jit(self._copy_dst_ptrs, self._copy_src_pool, self._copy_feat_bytes, ddst, dsrc, dnum)
+            # the stager lands disk rows at their expert positions in staging[buffer]
+            _row_store.memop_wait_reset(stream, stager.wait_addr(buffer_id))
+            if disk:
+                n = len(disk)
+                hdst2[:n].copy_(torch.tensor([buffer_id * E + e for e in disk], dtype=torch.int32))
+                hsrc2[:n].copy_(torch.tensor(disk, dtype=torch.int32))
+                ddst2[:n].copy_(hdst2[:n], non_blocking=True)
+                dsrc2[:n].copy_(hsrc2[:n], non_blocking=True)
+                dnum2.fill_(n)
+                fast_index_copy_multi_jit(self._copy_dst_ptrs, self._staging_src_ptrs[buffer_id], self._copy_feat_bytes, ddst2, dsrc2, dnum2)
+            ev = torch.cuda.Event()
+            ev.record(self.prefill_copy_stream)
+            stager.free_events[buffer_id] = ev  # the stager must not refill this bank before the gather read it
+            self.pool.prefill_gathered(buffer_id, ev)  # and the coordinator must not reuse its pool rows
+            self.prefill_ready_events[buffer_id].record(self.prefill_copy_stream)
+        self.prefill_total_rows += E
 
     def wait_prefill_layer(self, layer_id: int, step: int | None = None) -> tuple[torch.Tensor, ...]:
         """Full-layer ``[num_experts, ...]`` bank views for ``layer_id``, one per
@@ -1209,8 +1580,8 @@ class OffloadMoeCache:
         ensure_experts(self, layer_id, expert_ids)
 
     def ensure_experts_hybrid(
-        self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor, clamp: bool = False
-    ) -> HybridRoutes:
+        self, layer_id: int, expert_ids: torch.Tensor, weights: torch.Tensor | None = None, clamp: bool = False
+    ) -> HybridRoutes | None:
         """Capped-fetch LRU for the hybrid backend.
 
         Like :meth:`ensure_experts` but assigns slots to (and schedules copies for) at
@@ -1234,6 +1605,12 @@ class OffloadMoeCache:
             # a locked layer fetches through the staging, so at most its rows per step
             (max_fetch, fraction), cap = self.locked_fetch.plan[layer_id], self.locked_fetch.max_fetch
         self._pending_fetch_cap = cap
+        if weights is None and not expert_ids.is_cuda:
+            from freetoken.moe.offload_kernels import _ensure_experts_hybrid_cpu
+
+            _ensure_experts_hybrid_cpu(self, layer_id, expert_ids, max_fetch, round(fraction * (1 << 16)))
+            return None
+        assert weights is not None
         return ensure_experts_hybrid(self, layer_id, expert_ids, weights, max_fetch, fraction, clamp, cap)
 
     def materialize_layer(self, layer_id: int) -> None:
@@ -1247,14 +1624,24 @@ class OffloadMoeCache:
         from freetoken.moe.offload_kernels import reset_cache
 
         reset_cache(self)
+        if self.prefetcher is not None:
+            self.prefetcher.reset_stats()  # warm-up and capture forwards are not decode traffic
+        if self.forecaster is not None:
+            self.forecaster.reset()  # capture dummies and warm-up prompts are no request's history
         # Per-expert recency is not cache_size-shaped, so reset_cache leaves it alone; wipe
         # it here so a new sequence starts with cold hybrid fetch priorities.
         self.expert_recency.fill_(-1)
+        if self.cache_policy == "lrfu":
+            self.expert_freq.zero_()
+            self.layer_calls.zero_()
 
     def reset_stats(self) -> None:
         self.prefill_hit_rows = 0
         self.prefill_total_rows = 0
+        self._last_log_rows = None
         self.lru_stats.zero_()
+        if self.pool is not None:
+            self.pool.reset_stats()
         self.stat_missing.zero_()
         self.stat_active.zero_()
         self.stat_calls.zero_()
@@ -1271,13 +1658,40 @@ class OffloadMoeCache:
         was eight torch ops per layer per step, all captured into the decode graph.
         """
 
-    def decode_miss_stats(self) -> dict:
+    def record_decode_stats_hybrid(self, layer_id: int) -> None:
+        """Hybrid stats: full miss count (pre-cap), the PCIe-fetched count (capped), and
+        the active count. The CPU computes (missing - fetched) experts. Device-side;
+        accumulates both the scalar totals and the per-layer breakdown."""
+        assert 0 <= layer_id < self.num_layers, f"layer_id {layer_id} out of range [0, {self.num_layers})"
+        if self.device.type == "cuda":  # stats already fused into the GPU kernel
+            return
+        missing = self.num_missing_full.sum()
+        fetched = self.num_indices.sum()
+        active = self.active_mask.sum()
+        self.stat_missing += missing
+        self.stat_fetched += fetched
+        self.stat_active += active
+        self.stat_calls += 1
+        self.stat_missing_layer[layer_id] += missing
+        self.stat_fetched_layer[layer_id] += fetched
+        self.stat_active_layer[layer_id] += active
+        self.stat_steps_layer[layer_id] += 1
+
+    def decode_stat_totals(self) -> tuple[int, int, int]:
+        """Cumulative ``(calls, active, missing)`` since the last ``reset_stats``, as ints.
+
+        One device read, meant for the end of a request rather than the per-step loop. The
+        two decode targets keep their counters in different tensors: the GPU-target admission
+        kernel (flashlib's lru_ensure or the lrfu kernel) accumulates ``lru_stats``, the hybrid
+        kernel the ``stat_*`` scalars."""
         if self.decode_target == "hybrid":
-            active = int(self.stat_active.item())
-            missing = int(self.stat_missing.item())
-            calls = int(self.stat_calls.item())
-        else:
-            active, missing, calls = (int(x) for x in self.lru_stats.sum(0))
+            missing, _, active, calls = self.hybrid_stats[0].tolist()
+            return calls, active, missing
+        totals = self.lru_stats.sum(0).tolist()
+        return totals[Stat.CALLS], totals[Stat.ACTIVE], totals[Stat.MISS]
+
+    def decode_miss_stats(self) -> dict:
+        calls, active, missing = self.decode_stat_totals()
         fetched = int(self.stat_fetched.item())
         return {
             "layer_calls": calls,
@@ -1295,14 +1709,19 @@ class OffloadMoeCache:
         }
 
     def decode_stats_line(self) -> str | None:
-        """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line; zeroes the counters."""
+        """Decode stats since the last call by layer group (pinned, locked with slots, CPU-only), as one log line."""
         if self.decode_target == "hybrid":
             rows = torch.stack([self.stat_steps_layer, self.stat_active_layer, self.stat_missing_layer, self.stat_fetched_layer], 1).tolist()
         else:
             # offload copies every miss
             cols = self.lru_stats.t()
             rows = torch.stack([cols[Stat.CALLS], cols[Stat.ACTIVE], cols[Stat.MISS], cols[Stat.MISS]], 1).tolist()
-        self.reset_stats()
+        # Completion messages carry cumulative totals. Log only the new activity
+        # without resetting those totals or the independently sampled disk tier.
+        previous = self._last_log_rows
+        self._last_log_rows = rows
+        if previous is not None:
+            rows = [[value - old for value, old in zip(now, then)] for now, then in zip(rows, previous)]
         groups = (("pinned", [l for l in range(self.num_layers) if l not in self.cpu_layer_ids]), ("locked", sorted(self.locked_hybrid)))
         parts = []
         for name, layers in groups:
@@ -1409,12 +1828,15 @@ class OffloadMoeCache:
         # materialize stages rows of staging buffer 0; ensure stages slots local to the layer's pool
         whole = self._pending_whole_layer
         if self._copy_fused_ok:
-            from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
-
             # One launch copies the missing rows for every bank (instead of one launch per
             # bank). evict_slots/src_indices/num_indices are shared across banks;
             # src_indices holds layer-local expert rows, resolved against this layer's
             # source pointers (layer_id is a static int per captured graph node).
+            if self.codec is not None or self.pool is not None:
+                self.copy_rows(layer_id, self.evict_slots, self.src_indices, self.num_indices, blocks_per_bank=self._copy_blocks_per_bank)
+                return
+            from freetoken.kernel.fast_index_copy import fast_index_copy_multi_jit
+
             fast_index_copy_multi_jit(
                 self._copy_dst_ptrs if whole else self._copy_dst_ptrs_pool[self.pool_of_layer[layer_id]],
                 self._copy_src_ptrs[layer_id],

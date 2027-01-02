@@ -6,7 +6,7 @@ from typing import NamedTuple
 import torch
 import triton
 import triton.language as tl
-from flashlib.kernels.slot_cache import lru_ensure
+from flashlib.kernels.slot_cache import Stat, lru_ensure
 
 # Hybrid backend: which of a step's missing experts to fetch (when capped below the miss
 # count). "recency" (default) fetches the experts most-recently active before this step
@@ -27,6 +27,9 @@ _HYBRID_FETCH_SEED = 0
 # Phase 2 of the hybrid ensure kernel scans a pool wider than this in tiles of this width.
 _HYBRID_EVICT_CHUNK = 8192
 
+# lrfu victim key: last-touch step + freq_weight x decayed count, ties to the lower slot;
+# f < 2^15 and weight <= 2^16, so the int64 key cannot wrap
+
 
 def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     """Make this layer's routed experts resident; rewrite ``expert_ids`` to slot ids.
@@ -35,9 +38,16 @@ def ensure_experts(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
     flat ``layer * num_experts + expert`` space the cache indexes by, and maps
     ``src_indices`` back, so ``copy_missing`` still resolves against this layer's own host
     tensor. ``out_indices`` aliases the input, preserving the in-place rewrite every
-    downstream GEMM depends on.
+    downstream GEMM depends on. lrfu keeps that contract with its own kernel (or the CPU
+    mirror off-device).
     """
-    id_of_slot, usage = cache.pool_state(layer_id)
+    if cache.cache_policy == "lrfu":
+        if expert_ids.is_cuda:
+            _lrfu_ensure(cache, layer_id, expert_ids)
+        else:
+            _lrfu_ensure_cpu(cache, layer_id, expert_ids)
+        return
+    id_of_slot, usage = cache.slot_pool_state(layer_id)
     lru_ensure(
         expert_ids,
         cache.slot_for_id.view(-1),
@@ -148,7 +158,7 @@ def _ensure_experts_hybrid_gpu(
     frac_q16: int,
     fetch_cap: int,
 ) -> None:
-    id_of_slot, usage = cache.pool_state(layer_id)
+    id_of_slot, usage = cache.slot_pool_state(layer_id)
     num_slots = id_of_slot.numel()
     block_e = triton.next_power_of_2(cache.num_experts)
     block_a = triton.next_power_of_2(max(1, expert_ids.numel()))
@@ -190,6 +200,310 @@ def _ensure_experts_hybrid_gpu(
         num_warps=num_warps,
     )
 
+
+def _ensure_experts_hybrid_cpu(
+    cache, layer_id: int, expert_ids: torch.Tensor, max_fetch: int, frac_q16: int
+) -> None:
+    """CPU reference mirror of the hybrid kernel (eviction/fetch decisions bit-identical to
+    the GPU path; see tests/test_offload_lru_kernels.py). Fetches at most ``max_fetch`` (or
+    the bandwidth-matched ``~frac_q16/2^16 * misses`` when ``frac_q16`` > 0) of the missing
+    experts; overflow misses are rewritten to -1. With ``BY_RECENCY`` the fetch set is the
+    most-recently-active misses (ties -> lower id); else the lowest ids."""
+    slot_ids, slot_usage = cache.slot_pool_state(layer_id)
+    seen = []
+    for expert in expert_ids.view(-1).tolist():
+        if expert not in seen:
+            seen.append(expert)
+
+    cache.active_mask.zero_()
+    step = int(cache.step.item()) + 1
+    cache.step.fill_(step)
+    for expert in seen:
+        cache.active_mask[expert] = 1
+
+    for expert in seen:
+        slot = int(cache.slot_for_id[layer_id, expert].item())
+        if slot != -1:
+            slot_usage[slot] = step
+
+    missing = [e for e in seen if int(cache.slot_for_id[layer_id, e].item()) == -1]
+    if _HYBRID_FETCH_BY_RECENCY:
+        rec = cache.expert_recency[layer_id].tolist()
+        missing.sort(key=lambda e: (-rec[e], e))
+    else:
+        missing.sort()
+    if frac_q16 > 0:
+        m, q = len(missing), 1 << 16
+        lo = (m * frac_q16) >> 16
+        cost = lambda f: max(f * (q - frac_q16), (m - f) * frac_q16)  # noqa: E731
+        max_fetch = lo if cost(lo) <= cost(lo + 1) else lo + 1
+    num_fetch = min(len(missing), int(max_fetch))
+    cache.num_missing_full.fill_(len(missing))
+    cache.num_indices.fill_(num_fetch)
+
+    usage = slot_usage.tolist()
+    for idx in range(num_fetch):
+        expert = missing[idx]
+        victim = min(range(slot_ids.numel()), key=lambda s: (usage[s], s))
+        old_id = int(slot_ids[victim].item())
+        if old_id >= 0:
+            cache.slot_for_id.view(-1)[old_id] = -1
+        slot_ids[victim] = layer_id * cache.num_experts + expert
+        cache.slot_for_id[layer_id, expert] = victim
+        slot_usage[victim] = step
+        usage[victim] = step
+        cache.evict_slots[idx] = victim
+        cache.src_indices[idx] = expert  # layer-local row
+
+    if _HYBRID_FETCH_BY_RECENCY:
+        for expert in seen:
+            cache.expert_recency[layer_id, expert] = step
+
+    # Overflow misses keep slot_for_id == -1, so the rewrite below yields -1 for them.
+    flat = expert_ids.view(-1)
+    for i in range(flat.numel()):
+        flat[i] = int(cache.slot_for_id[layer_id, int(flat[i].item())].item())
+
+
+def _lrfu_ensure_cpu(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
+    """CPU reference mirror of the lrfu kernel: decisions bit-identical to the GPU path
+    (see tests/moe/test_lrfu_policy.py). Phase order matches the kernel: dedup and hit
+    bump, frequency bump then aging, victims by (usage + weight x freq, slot), id rewrite,
+    stats."""
+    slot_ids, slot_usage = cache.slot_pool_state(layer_id)
+    E = cache.num_experts
+    base = layer_id * E
+    flat = expert_ids.view(-1)
+    seen: list[int] = []
+    for e in flat.tolist():
+        if e not in seen:
+            seen.append(e)
+    step = int(cache.step.item()) + 1
+    cache.step.fill_(step)
+    slot_for_id = cache.slot_for_id.view(-1)
+
+    missing = sorted(e for e in seen if int(slot_for_id[base + e]) == -1)
+    for e in seen:
+        s = int(slot_for_id[base + e])
+        if s >= 0:
+            slot_usage[s] = step
+    cache.num_indices.fill_(len(missing))
+
+    for e in seen:
+        cache.expert_freq[base + e] += 1
+    calls = int(cache.layer_calls[layer_id]) + 1
+    cache.layer_calls[layer_id] = calls
+    if calls % cache.age_period == 0:
+        cache.expert_freq[base:base + E] >>= 1
+
+    freq = cache.expert_freq.tolist()
+    usage = slot_usage.tolist()
+    id_of_slot = slot_ids.tolist()
+    forecast = cache.forecast.tolist() if cache.forecast is not None else None
+
+    def key(s: int):
+        if usage[s] == step:  # routed this call: not evictable
+            return None
+        oid = id_of_slot[s]
+        f = freq[oid] if oid >= 0 else 0
+        bonus = int(forecast[oid]) if (forecast is not None and oid >= 0) else 0
+        return usage[s] + f * cache.freq_weight + bonus
+
+    keys = [key(s) for s in range(slot_ids.numel())]
+    pool = cache.pool_state
+    num_disk = 0
+    for i, e in enumerate(missing):  # ascending id, the kernel's rank order
+        victim = min(
+            (s for s in range(slot_ids.numel()) if keys[s] is not None),
+            key=lambda s: (keys[s], s),
+        )
+        old = id_of_slot[victim]
+        if old >= 0:
+            slot_for_id[old] = -1
+        id_of_slot[victim] = base + e
+        slot_ids[victim] = base + e
+        slot_for_id[base + e] = victim
+        slot_usage[victim] = step
+        usage[victim] = step
+        keys[victim] = None
+        cache.evict_slots[i] = victim
+        if pool is not None:
+            h = int(pool.host_slot[base + e])
+            cache.src_indices[i] = h  # pool row, or -1 until the host patches it
+            if h < 0:
+                pool.disk_ids[num_disk] = base + e
+                pool.disk_pos[num_disk] = i
+                num_disk += 1
+        else:
+            cache.src_indices[i] = e  # layer-local row
+    if pool is not None:
+        pool.num_disk.fill_(num_disk)
+
+    for i in range(flat.numel()):
+        flat[i] = int(slot_for_id[base + int(flat[i])])
+
+    if cache.collect_stats:
+        cache.lru_stats[layer_id, Stat.ACTIVE] += len(seen)
+        cache.lru_stats[layer_id, Stat.MISS] += len(missing)
+        cache.lru_stats[layer_id, Stat.CALLS] += 1
+
+
+
+# ---------------------------------------------------------------------------------------------
+# Prefetch admission (router-reuse prefetch, lrfu only)
+# ---------------------------------------------------------------------------------------------
+
+
+@triton.jit(do_not_specialize=["KP", "budget", "num_cached", "id_base", "target_offset", "freq_weight"])
+def _prefetch_admit_kernel(
+    pred_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr, freq_ptr,
+    dst_ptr, src_ptr, num_ptr, host_slot_ptr, count_ptr, forecast_ptr,
+    KP, budget, num_cached, id_base, target_offset, freq_weight,
+    BLOCK_KP: tl.constexpr, BLOCK_C: tl.constexpr,
+    USE_POOL: tl.constexpr, COUNT: tl.constexpr, USE_FORECAST: tl.constexpr,
+):
+    """Admit up to ``budget`` predicted experts of a later call into victim slots.
+
+    ``pred`` holds layer-local expert ids for the target layer, best first. A predicted
+    expert that is already resident is protected; the first ``budget`` non-resident ones
+    (with a pool row, under ``USE_POOL``) take victims chosen exactly like the lrfu kernel
+    (lowest usage + freq_weight x decayed count, then lowest slot). Protection is a usage
+    stamp of the target call's step: until then the slot's key is above every other, and on
+    the target call it equals ``step``, which the lrfu kernel never evicts. The copy plan
+    (``dst`` slots, ``src`` rows, ``num``) is fixed-shape for the side-stream gather."""
+    step = tl.load(step_ptr)
+    tgt = step + target_offset
+    j = tl.arange(0, BLOCK_KP)
+    jm = j < KP
+    e = tl.load(pred_ptr + j, mask=jm, other=-1)
+    # -1 pads; a repeated id counts once (its first position), so one expert never takes two slots
+    earlier = (e[:, None] == e[None, :]) & (j[None, :] < j[:, None]) & jm[None, :]
+    valid = jm & (e >= 0) & (tl.sum(earlier.to(tl.int32), axis=1) == 0)
+    fid = id_base + tl.where(valid, e, 0)
+    slot = tl.load(slot_of_id_ptr + fid, mask=valid, other=-1)
+    resident = valid & (slot >= 0)
+    u_old = tl.load(usage_ptr + slot, mask=resident, other=0)
+    tl.store(usage_ptr + slot, tl.maximum(u_old, tgt), mask=resident)
+    cand = valid & (slot < 0)
+    h = tl.zeros([BLOCK_KP], dtype=tl.int32)
+    if USE_POOL:
+        h = tl.load(host_slot_ptr + fid, mask=cand, other=-1)
+        cand = cand & (h >= 0)
+    rank = tl.cumsum(cand.to(tl.int32), axis=0) - 1
+    n = tl.minimum(tl.sum(cand.to(tl.int32)), budget)
+    # the protection stores must land before the key vector is loaded
+    tl.debug_barrier()
+    if n > 0:
+        c = tl.arange(0, BLOCK_C)
+        cmask = c < num_cached
+        u = tl.load(usage_ptr + c, mask=cmask, other=0).to(tl.int64)
+        oid = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
+        f = tl.load(freq_ptr + oid, mask=cmask & (oid >= 0), other=0).to(tl.int64)
+        key = u + f * freq_weight
+        if USE_FORECAST:
+            key += tl.load(forecast_ptr + oid, mask=cmask & (oid >= 0), other=0).to(tl.int64)
+        keymax = tl.full([BLOCK_C], 0x7FFFFFFFFFFFFFFF, tl.int64)
+        evictable = (u < step) & cmask
+        key = tl.where(evictable, key, keymax)
+        # never take a protected slot: admit at most as many experts as there are victims
+        n = tl.minimum(n, tl.sum(evictable.to(tl.int32)))
+        for i in tl.range(n):
+            victim = tl.argmin(key, axis=0).to(tl.int32)
+            old = tl.load(id_of_slot_ptr + victim)
+            if old >= 0:
+                tl.store(slot_of_id_ptr + old, -1)
+            sel = (rank == i) & cand
+            ee = tl.sum(tl.where(sel, fid, 0))
+            tl.store(id_of_slot_ptr + victim, ee)
+            tl.store(slot_of_id_ptr + ee, victim)
+            tl.store(usage_ptr + victim, tgt)
+            tl.store(dst_ptr + i, victim)
+            if USE_POOL:
+                tl.store(src_ptr + i, tl.sum(tl.where(sel, h, 0)))
+            else:
+                tl.store(src_ptr + i, ee - id_base)
+            key = tl.where(c == victim, keymax, key)
+    tl.store(num_ptr, n.to(tl.int64))
+    if COUNT:
+        tl.atomic_add(count_ptr, n.to(tl.int64))
+
+
+def prefetch_admit(cache, target_layer: int, pred: torch.Tensor, dst: torch.Tensor, src: torch.Tensor,
+                   num: torch.Tensor, budget: int, target_offset: int = 1, count: torch.Tensor | None = None) -> None:
+    """Admit up to ``budget`` of ``pred`` (int32 layer-local ids of ``target_layer``, best
+    first) into victim slots and write the gather plan; see ``_prefetch_admit_kernel``.
+    ``target_offset`` is how many ensure calls ahead the target is (1 = the next layer)."""
+    if cache.cache_policy != "lrfu":
+        raise ValueError("expert prefetch needs --moe-cache-policy lrfu (it shares the lrfu victim key)")
+    if not pred.is_cuda:
+        return _prefetch_admit_cpu(cache, target_layer, pred, dst, src, num, budget, target_offset, count)
+    slot_ids, slot_usage = cache.slot_pool_state(target_layer)
+    pool = cache.pool_state
+    block_c = triton.next_power_of_2(slot_ids.numel())
+    _prefetch_admit_kernel[(1,)](
+        pred, cache.slot_for_id.view(-1), slot_ids, slot_usage, cache.step, cache.expert_freq,
+        dst, src, num, pool.host_slot if pool else None, count, cache.forecast,
+        pred.numel(), budget, slot_ids.numel(), target_layer * cache.num_experts, target_offset, cache.freq_weight,
+        BLOCK_KP=triton.next_power_of_2(max(pred.numel(), 2)),
+        BLOCK_C=block_c,
+        USE_POOL=pool is not None,
+        COUNT=count is not None,
+        USE_FORECAST=cache.forecast is not None,
+        num_warps=_lrfu_num_warps(block_c),
+    )
+
+
+def _prefetch_admit_cpu(cache, target_layer, pred, dst, src, num, budget, target_offset=1, count=None) -> None:
+    """CPU reference of ``_prefetch_admit_kernel``: the same decisions, element by element."""
+    slot_ids, slot_usage = cache.slot_pool_state(target_layer)
+    E = cache.num_experts
+    base = target_layer * E
+    step = int(cache.step.item())
+    tgt = step + target_offset
+    slot_for_id = cache.slot_for_id.view(-1)
+    pool = cache.pool_state
+    cands = []
+    seen = set()
+    for e in pred.view(-1).tolist():
+        if e < 0 or e in seen:
+            continue  # -1 pads; a repeated id counts once
+        seen.add(e)
+        fid = base + int(e)
+        s = int(slot_for_id[fid])
+        if s >= 0:
+            slot_usage[s] = max(int(slot_usage[s]), tgt)
+        elif pool is None or int(pool.host_slot[fid]) >= 0:
+            cands.append(fid)
+    n = min(len(cands), budget)
+    if n:
+        usage = slot_usage.tolist()
+        freq = cache.expert_freq.tolist()
+        id_of_slot = slot_ids.tolist()
+        keys = []
+        for s in range(slot_ids.numel()):
+            if usage[s] >= step:
+                keys.append(None)
+            else:
+                oid = id_of_slot[s]
+                bonus = int(cache.forecast[oid]) if (cache.forecast is not None and oid >= 0) else 0
+                keys.append(usage[s] + (freq[oid] if oid >= 0 else 0) * cache.freq_weight + bonus)
+        n = min(n, sum(k is not None for k in keys))
+        for i in range(n):
+            victim = min((s for s in range(slot_ids.numel()) if keys[s] is not None), key=lambda s: (keys[s], s))
+            old = id_of_slot[victim]
+            if old >= 0:
+                slot_for_id[old] = -1
+            fid = cands[i]
+            id_of_slot[victim] = fid
+            slot_ids[victim] = fid
+            slot_for_id[fid] = victim
+            slot_usage[victim] = tgt
+            keys[victim] = None
+            dst[i] = victim
+            src[i] = int(pool.host_slot[fid]) if pool is not None else fid - base
+    num.fill_(n)
+    if count is not None:
+        count += n
 
 def _materialize_layer_gpu(cache, layer_id: int) -> None:
     block = triton.next_power_of_2(max(cache.num_experts, cache.cache_size))
@@ -490,3 +804,156 @@ def _prefill_hit_compact_kernel(
     tl.store(dst_ptr + pos, offs.to(tl.int32), mask=is_hit)
     tl.store(src_ptr + pos, slots, mask=is_hit)
     tl.store(num_ptr, tl.sum(is_hit.to(tl.int64)))
+
+
+@triton.jit
+def _lrfu_phase1(query_ptr, slot_of_id_ptr, usage_ptr, num_copy_ptr, step, K,
+                BLOCK_K: tl.constexpr, id_base):
+    """flashlib's lru_ensure phase 1, copied so the lrfu kernel needs no private import:
+    dedup the query, split hit/miss, rank the misses by id, bump hits to ``step``."""
+    k = tl.arange(0, BLOCK_K)
+    kmask = k < K
+    q = tl.load(query_ptr + k, mask=kmask, other=-1) + id_base
+    s = tl.load(slot_of_id_ptr + q, mask=kmask, other=-1)
+    hit = kmask & (s >= 0)
+    miss = kmask & (s == -1)
+    same = (
+        (q[:, None] == q[None, :])
+        & (k[:, None] > k[None, :])
+        & kmask[:, None]
+        & kmask[None, :]
+    )
+    first = kmask & (tl.sum(same.to(tl.int32), axis=1) == 0)
+    first_miss = miss & first
+    smaller = (q[None, :] < q[:, None]) & first_miss[None, :]
+    rank = tl.sum(smaller.to(tl.int32), axis=1)
+    num_missing = tl.sum(first_miss.to(tl.int32))
+    tl.store(num_copy_ptr, num_missing.to(tl.int64))
+    tl.store(usage_ptr + s, step, mask=hit)
+    return q, kmask, miss, first, first_miss, rank, num_missing, tl.where(hit, s, -1)
+
+
+@triton.jit(do_not_specialize=["K", "num_cached", "id_base", "layer_id", "age_period", "freq_weight"])
+def _lrfu_ensure_kernel(
+    query_ptr, slot_of_id_ptr, id_of_slot_ptr, usage_ptr, step_ptr,
+    freq_ptr, calls_ptr,
+    out_ptr, src_ptr, dst_ptr, num_copy_ptr, stats_ptr,
+    host_slot_ptr, disk_ids_ptr, disk_pos_ptr, num_disk_ptr, forecast_ptr,
+    K, num_cached, id_base, layer_id, age_period, freq_weight,
+    num_experts: tl.constexpr,
+    BLOCK_K: tl.constexpr, BLOCK_C: tl.constexpr, BLOCK_E: tl.constexpr,
+    COLLECT_STATS: tl.constexpr, USE_POOL: tl.constexpr,
+    USE_FORECAST: tl.constexpr,
+):
+    """lrfu admission: flashlib's sequential lru_ensure with victims ordered by
+    (last-touch step + freq_weight x decayed expert frequency, slot) instead of (step, slot).
+    One decayed activation count is worth ``freq_weight`` steps of recency; ``freq_weight``
+    0 reproduces lru_ensure bit for bit (the equivalence test).
+
+    Phase 1b bumps the counter of every distinct routed expert and halves the layer's
+    counters every ``age_period`` calls, in-kernel so the decision stays data-dependent
+    on device and CUDA-graph replays keep aging.
+
+    ``USE_POOL``: the copy source is a host pool addressed by pool row, not the layer's
+    bank addressed by expert id. Each miss looks up ``host_slot[id]``: a resident expert
+    writes its pool row into ``src_indices``; a disk-only one writes -1 and lands in the
+    fixed-shape report (``disk_ids`` flat ids, ``disk_pos`` plan positions, ``num_disk``)
+    for the host to fetch and patch before the copy runs."""
+    step = tl.load(step_ptr) + 1
+    tl.store(step_ptr, step)
+    q, kmask, miss, first, first_miss, rank, num_missing, out = _lrfu_phase1(
+        query_ptr, slot_of_id_ptr, usage_ptr, num_copy_ptr, step, K, BLOCK_K, id_base)
+
+    # phase 1b: distinct ids only, so the read-modify-write below never races itself
+    f_old = tl.load(freq_ptr + q, mask=first, other=0)
+    tl.store(freq_ptr + q, f_old + 1, mask=first)
+    calls = tl.load(calls_ptr + layer_id) + 1
+    tl.store(calls_ptr + layer_id, calls)
+    tl.debug_barrier()
+    if calls % age_period == 0:
+        e = tl.arange(0, BLOCK_E)
+        emask = e < num_experts
+        f = tl.load(freq_ptr + id_base + e, mask=emask, other=0)
+        tl.store(freq_ptr + id_base + e, f >> 1, mask=emask)
+    # the hit bump in phase 1 and the stores above must land before phase 2 reloads
+    tl.debug_barrier()
+
+    if num_missing > 0:
+        c = tl.arange(0, BLOCK_C)
+        cmask = c < num_cached
+        u = tl.load(usage_ptr + c, mask=cmask, other=0).to(tl.int64)
+        oid = tl.load(id_of_slot_ptr + c, mask=cmask, other=-1)
+        f = tl.load(freq_ptr + oid, mask=cmask & (oid >= 0), other=0).to(tl.int64)
+        key = u + f * freq_weight
+        if USE_FORECAST:
+            # a forecaster's bonus (steps of recency) for experts it expects soon
+            key += tl.load(forecast_ptr + oid, mask=cmask & (oid >= 0), other=0).to(tl.int64)
+        keymax = tl.full([BLOCK_C], 0x7FFFFFFFFFFFFFFF, tl.int64)
+        key = tl.where((u == step) | (~cmask), keymax, key)
+        num_disk = tl.zeros((), dtype=tl.int32)
+        for i in tl.range(num_missing):
+            victim = tl.argmin(key, axis=0).to(tl.int32)
+            old = tl.load(id_of_slot_ptr + victim)
+            if old >= 0:
+                tl.store(slot_of_id_ptr + old, -1)
+            e = tl.sum(tl.where((rank == i) & first_miss, q, 0))
+            tl.store(id_of_slot_ptr + victim, e)
+            tl.store(slot_of_id_ptr + e, victim)
+            tl.store(usage_ptr + victim, step)
+            tl.store(dst_ptr + i, victim)
+            if USE_POOL:
+                h = tl.load(host_slot_ptr + e)
+                tl.store(src_ptr + i, h)  # pool row, or -1 until the host patches it
+                if h < 0:
+                    tl.store(disk_ids_ptr + num_disk, e)
+                    tl.store(disk_pos_ptr + num_disk, i)
+                    num_disk += 1
+            else:
+                tl.store(src_ptr + i, e - id_base)  # back to the layer-local id space
+            out = tl.where((rank == i) & miss, victim, out)
+            key = tl.where(c == victim, keymax, key)
+        if USE_POOL:
+            tl.store(num_disk_ptr, num_disk.to(tl.int64))
+    else:
+        if USE_POOL:
+            tl.store(num_disk_ptr, 0)
+
+    tl.store(out_ptr + tl.arange(0, BLOCK_K), out, mask=kmask)
+    if COLLECT_STATS:
+        # one vectorised atomic over the three columns (ACTIVE, MISS, CALLS)
+        si = tl.arange(0, 4)
+        v = tl.where(si == 0, tl.sum(first.to(tl.int32)), tl.where(si == 1, num_missing, 1))
+        tl.atomic_add(stats_ptr + si, v.to(tl.int64), mask=si < 3)
+
+
+def _lrfu_num_warps(block_c: int) -> int:
+    # flashlib's rule for the register-resident scan: 4 warps, 8 from 2048 slots, more
+    # only once a block would exceed about 32 elements per thread
+    warps = 8 if block_c >= 2048 else 4
+    return max(warps, min(triton.next_power_of_2(max(block_c // 1024, 1)), 32))
+
+
+def _lrfu_ensure(cache, layer_id: int, expert_ids: torch.Tensor) -> None:
+    """Launch the lrfu admission kernel for one layer (``expert_ids`` rewritten in place)."""
+    k = expert_ids.numel()
+    slot_ids, slot_usage = cache.slot_pool_state(layer_id)
+    num_cached = slot_ids.numel()
+    block_c = triton.next_power_of_2(num_cached)
+    stats = cache.lru_stats[layer_id] if cache.collect_stats else None
+    pool = cache.pool_state  # None under the per-layer bank source
+    _lrfu_ensure_kernel[(1,)](
+        expert_ids, cache.slot_for_id.view(-1), slot_ids, slot_usage, cache.step,
+        cache.expert_freq, cache.layer_calls,
+        expert_ids, cache.src_indices, cache.evict_slots, cache.num_indices, stats,
+        pool.host_slot if pool else None, pool.disk_ids if pool else None,
+        pool.disk_pos if pool else None, pool.num_disk if pool else None, cache.forecast,
+        k, num_cached, layer_id * cache.num_experts, layer_id, cache.age_period, cache.freq_weight,
+        num_experts=cache.num_experts,
+        BLOCK_K=triton.next_power_of_2(k),
+        BLOCK_C=block_c,
+        BLOCK_E=triton.next_power_of_2(cache.num_experts),
+        COLLECT_STATS=stats is not None,
+        USE_POOL=pool is not None,
+        USE_FORECAST=cache.forecast is not None,
+        num_warps=_lrfu_num_warps(block_c),
+    )

@@ -88,6 +88,14 @@ def test_user_reply_token_deltas_round_trip():
         kv_used_pages=40,
         kv_total_pages=512,
         gpu_mem_bytes=64 * (1 << 30),
+        moe_calls=80,
+        moe_active=1920,
+        moe_missing=1536,
+        moe_disk_rows=96,
+        moe_staged_rows=1280,
+        moe_disk_bytes=3 << 30,
+        moe_promotions=40,
+        moe_prefetched=120,
     )
 
     decoded = BaseFrontendMsg.decoder(BaseFrontendMsg.encoder(msg))
@@ -102,6 +110,12 @@ def test_user_reply_token_deltas_round_trip():
     assert decoded.kv_used_pages == 40
     assert decoded.kv_total_pages == 512
     assert decoded.gpu_mem_bytes == 64 * (1 << 30)
+    assert decoded.moe_calls == 80
+    assert decoded.moe_active == 1920
+    assert decoded.moe_missing == 1536
+    assert (decoded.moe_disk_rows, decoded.moe_staged_rows) == (96, 1280)
+    assert (decoded.moe_disk_bytes, decoded.moe_promotions) == (3 << 30, 40)
+    assert decoded.moe_prefetched == 120
 
 
 def test_detokenize_msg_carries_kv_usage_round_trip():
@@ -110,12 +124,19 @@ def test_detokenize_msg_carries_kv_usage_round_trip():
         kv_used_pages=10, kv_total_pages=256, gpu_mem_bytes=1 << 30,
         mamba_used_slots=7, mamba_total_slots=64,
         swa_used_tokens=8448, swa_total_tokens=76800,
+        moe_calls=80, moe_active=1920, moe_missing=1536,
+        moe_disk_rows=96, moe_staged_rows=1280, moe_disk_bytes=3 << 30, moe_promotions=40,
+        moe_prefetched=120,
     )
     decoded = BaseTokenizerMsg.decoder(BaseTokenizerMsg.encoder(msg))
     assert isinstance(decoded, DetokenizeMsg)
     assert (decoded.kv_used_pages, decoded.kv_total_pages, decoded.gpu_mem_bytes) == (10, 256, 1 << 30)
     assert (decoded.mamba_used_slots, decoded.mamba_total_slots) == (7, 64)
     assert (decoded.swa_used_tokens, decoded.swa_total_tokens) == (8448, 76800)
+    assert (decoded.moe_calls, decoded.moe_active, decoded.moe_missing) == (80, 1920, 1536)
+    assert (decoded.moe_disk_rows, decoded.moe_staged_rows) == (96, 1280)
+    assert (decoded.moe_disk_bytes, decoded.moe_promotions) == (3 << 30, 40)
+    assert decoded.moe_prefetched == 120
 
 
 def test_terminal_replies_carry_scheduler_timings_over_the_wire():

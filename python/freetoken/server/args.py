@@ -914,8 +914,114 @@ def parse_args(
     parser.add_argument(
         "--moe-cache-policy",
         default=ServerArgs.moe_cache_policy,
-        choices=["lru"],
-        help="The unified MoE cache eviction policy.",
+        choices=["lru", "lrfu"],
+        help=(
+            "Eviction policy of the unified MoE slot cache. lru: least recently used. "
+            "lrfu: recency plus --moe-cache-freq-weight calls per decayed activation count; "
+            "GPU offload decode only (--moe-strategy offload)."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-cache-age-period",
+        type=int,
+        default=ServerArgs.moe_cache_age_period,
+        help=(
+            "With --moe-cache-policy lrfu: calls per MoE layer between halvings of the "
+            "expert frequency counters (1..16384). Smaller adapts faster, larger remembers longer."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-cache-freq-weight",
+        type=int,
+        default=ServerArgs.moe_cache_freq_weight,
+        help=(
+            "With --moe-cache-policy lrfu: how many admission calls of recency one decayed "
+            "activation count is worth when picking a victim (0..65536); one decode token is one "
+            "call per MoE layer. 0 orders victims exactly like lru."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-expert-source",
+        default=ServerArgs.moe_expert_source,
+        choices=["auto", "ram", "disk"],
+        help=(
+            "Where routed experts live. ram: pinned host banks (the default path). disk: the "
+            "FTW checkpoint on NVMe behind a pinned host pool, for models whose experts exceed "
+            "host RAM (needs an FTW checkpoint, --moe-cache-policy lrfu, --moe-strategy offload). "
+            "auto: disk when the banks do not fit available host RAM with a 5 percent margin (capped "
+            "by the pin budget), else ram; --moe-disk-pool sizes only a chosen tier."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-disk-pool",
+        type=str,
+        default=ServerArgs.moe_disk_pool,
+        help=(
+            "NVMe tier: pinned host pool size, as bytes with a K/M/G suffix (64G) or a fraction "
+            "of the expert set at or below 1.0 (0.5). Default: available host RAM minus staging "
+            "and headroom, capped by the pin budget."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-prefetch",
+        default=ServerArgs.moe_prefetch,
+        choices=["off", "router"],
+        help=(
+            "Expert prefetch for offload decode. router: run each next layer's router on the "
+            "current layer's input and copy the likely missing experts on a side stream behind "
+            "the current expert GEMM (needs --moe-cache-policy lrfu). Outputs are unchanged."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-prefetch-candidates",
+        type=int,
+        default=ServerArgs.moe_prefetch_candidates,
+        help="With --moe-prefetch router: how many of the predicted router's top experts to consider per layer.",
+    )
+
+    parser.add_argument(
+        "--moe-prefetch-budget",
+        type=int,
+        default=ServerArgs.moe_prefetch_budget,
+        help=(
+            "With --moe-prefetch router: most experts copied ahead per layer; about the number of "
+            "expert copies that fit behind one layer's compute on the link."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-expert-codec",
+        default=ServerArgs.moe_expert_codec,
+        choices=["none", "exp-huffman"],
+        help=(
+            "Lossless coding of the fp8 expert banks in host RAM. exp-huffman: Huffman-code each "
+            "weight's exponent at load and decode on the GPU inside every expert copy, so each miss "
+            "moves about 0.85 of the fp8 bytes over PCIe; outputs are bit-identical. "
+            "Needs an fp8_block FTW checkpoint and GPU offload decode on one CUDA GPU with resident banks."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-forecaster",
+        default=ServerArgs.moe_forecaster,
+        help=(
+            "Routing forecaster checkpoint for eviction (a window draft trained on this model's "
+            "routing traces; needs --moe-cache-policy lrfu, batch 1 GPU offload decode without "
+            "--moe-cpu-layers, one GPU). Outputs are unchanged."
+        ),
+    )
+
+    parser.add_argument(
+        "--moe-forecast-beta",
+        type=float,
+        default=ServerArgs.moe_forecast_beta,
+        help="With --moe-forecaster: tokens of recency one unit of forecast probability is worth in the victim key.",
     )
 
     parser.add_argument(
@@ -1030,7 +1136,7 @@ def parse_args(
             "With the offload-family strategies: after each decode log line, log the decode MoE stats since the "
             "previous one (hit rate, and per layer-step the misses, experts fetched to the GPU and experts computed "
             "on the CPU) for pinned layers, locked layers with GPU slots and CPU-only layers. Adds counter updates "
-            "to every decode step."
+            "to every decode step. GET /v1/stats also reports cumulative counters under moe_cache."
         ),
     )
 
@@ -1109,6 +1215,12 @@ def parse_args(
             f"--gpu has {len(kwargs['gpu'])} entries but --tensor-parallel-size is "
             f"{kwargs['tensor_parallel_size']}; give one entry per TP rank"
         )
+
+    # the engine checks these too, but only after the dense weights have loaded
+    if not 1 <= kwargs["moe_cache_age_period"] <= 16384:
+        parser.error(f"--moe-cache-age-period must be in 1..16384, got {kwargs['moe_cache_age_period']}")
+    if not 0 <= kwargs["moe_cache_freq_weight"] <= 65536:
+        parser.error(f"--moe-cache-freq-weight must be in 0..65536, got {kwargs['moe_cache_freq_weight']}")
 
     # resolve some arguments
     run_shell |= kwargs.pop("shell_mode")

@@ -31,7 +31,7 @@ class GptOssOffloadMoELayer(OffloadMoELayer):
     def forward(self, hidden_states: torch.Tensor, router_logits: torch.Tensor | None = None):
         assert router_logits is not None
         topk_weights, topk_ids = _route(router_logits, self.top_k)
-        return self.routed_forward(hidden_states, topk_weights, topk_ids)
+        return self.routed_forward(hidden_states, topk_weights, topk_ids, router_logits=router_logits)
 
 
 class GptOssMLP(BaseOP):

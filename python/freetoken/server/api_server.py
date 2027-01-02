@@ -900,9 +900,25 @@ def cache_geometry(state: Any) -> dict:
         "num_mamba_slots": num_mamba_slots,
         "num_experts": num_experts,
         "num_moe_layers": num_moe_layers,
-        # Eviction policy of the MoE slot cache ("lru"). Reported so a client can label the
+        # Eviction policy of the MoE slot cache ("lru" or "lrfu"). Reported so a client can label the
         # pool without having to know how the server was started.
         "moe_cache_policy": getattr(config, "moe_cache_policy", None),
+        # lrfu knobs (counter halving cadence, recency steps per count); None under lru
+        "moe_cache_age_period": (
+            getattr(config, "moe_cache_age_period", None)
+            if getattr(config, "moe_cache_policy", None) == "lrfu" else None
+        ),
+        "moe_cache_freq_weight": (
+            getattr(config, "moe_cache_freq_weight", None)
+            if getattr(config, "moe_cache_policy", None) == "lrfu" else None
+        ),
+        # NVMe expert tier: the source as the engine resolved it (from the meta ack; the flag
+        # as configured before the ack), the pool request as configured, and the pool as
+        # allocated (0 without the tier)
+        "moe_expert_source": pools.get("moe_expert_source") or getattr(config, "moe_expert_source", None),
+        "moe_disk_pool": getattr(config, "moe_disk_pool", None),
+        "moe_host_pool_slots": int(pools.get("moe_host_pool_slots", 0) or 0),
+        "moe_host_pool_bytes": int(pools.get("moe_host_pool_bytes", 0) or 0),
         "unit_bytes": unit_bytes,
         "swa_full_tokens_ratio": swa_full_tokens_ratio,
         # The pool's window page unit; 0 for models without a resizable window pool.
