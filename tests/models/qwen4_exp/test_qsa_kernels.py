@@ -1,6 +1,6 @@
 """The modified and original QSA Triton kernels against pure-torch references.
 
-Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the fused prepare (against a torch transcription of the unfused ops it replaced), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against a torch reference with the fallback path's tie rule). attend.py is vendored from vLLM and is covered by the backend and e2e tests.
+Only kernels FreeToken changed or wrote get unit tests: the block scoring (strided grid, checked through the expansion chain against the vLLM reference semantics), the fused prepare (against a torch transcription of the unfused ops it replaced), the index-write plan (against the torch plan it replaced) and the block selection (radix top-k fused with the expansion, checked against a torch reference with the fallback path's tie rule). attend.py is vendored from vLLM and is covered by the backend and e2e tests. attend_union.py (prefill rows sharing their K/V loads) is checked against a torch reference of per-row attention.
 ``_qsa_mqa_paged_reference`` / ``_qsa_relative_topk_reference`` / ``_expand_qsa_indices_reference``
 are transcribed from ``vllm/tests/test_qsa_reference.py`` (Apache-2.0).
 """
@@ -792,4 +792,75 @@ def test_sparse_attention_reads_quantized_kv(fmt_name: str):
             keys = k_ref[live, head // group]
             logits = (q[row, head].float() @ keys.T) * dim**-0.5
             expected[row, head] = logits.softmax(-1) @ v_ref[live, head // group]
+    torch.testing.assert_close(out.float(), expected, atol=2e-2 * expected.abs().max().item(), rtol=2e-2)
+
+
+@requires_cuda
+@pytest.mark.parametrize("fmt_name", ["none", "fp8_per_token_head", "int8_per_token_head"])
+def test_union_attention_matches_per_row_reference(fmt_name: str):
+    """Rows of a group must attend to their own tokens only: selections overlap but differ, one request ends inside a group, and open-block tails leave unselected tokens in the union."""
+    from freetoken.kernel.triton.kv_rows import store_kv_rows
+    from freetoken.kernel.triton.qsa import qsa_sparse_paged_attention_union
+    from freetoken.kvcache.format import KV_FORMATS
+
+    torch.manual_seed(17)
+    device = torch.device("cuda")
+    fmt = KV_FORMATS[fmt_name]
+    pages_per_req, kv_heads, q_heads, dim, block_budget = 8, 2, 16, 64, 24
+    lengths = [301, 450]  # 301 is not a multiple of the group size, so the last group of request 0 also holds rows of request 1
+    pages = pages_per_req * len(lengths)
+    slots = pages * PAGE_SIZE
+    # rows of different magnitude, so reading a neighbour's token or a wrong scale changes the result
+    gain = torch.logspace(-1, 1, slots, device=device)[:, None]
+    k = (torch.randn(slots, kv_heads * dim, device=device) * gain).to(torch.bfloat16)
+    v = (torch.randn(slots, kv_heads * dim, device=device) * gain.flip(0)).to(torch.bfloat16)
+    if fmt.quantized:
+        k_cache = torch.zeros(slots, kv_heads, dim, device=device, dtype=fmt.elem_store_dtype)
+        v_cache = torch.zeros_like(k_cache)
+        k_scale = torch.zeros(slots, kv_heads, 1, device=device, dtype=fmt.scale_store_dtype)
+        v_scale = torch.zeros_like(k_scale)
+        store_kv_rows(fmt, k, v, torch.arange(slots, device=device, dtype=torch.int32), k_cache, v_cache, k_scale, v_scale)
+        if fmt_name == "fp8_per_token_head":
+            k_ref = k_cache.cpu().view(torch.float8_e4m3fn).float().to(device) * k_scale
+            v_ref = v_cache.cpu().view(torch.float8_e4m3fn).float().to(device) * v_scale
+        else:
+            k_ref, v_ref = k_cache.float() * k_scale, v_cache.float() * v_scale
+    else:
+        k_cache, v_cache, k_scale, v_scale = k.view(slots, kv_heads, dim), v.view(slots, kv_heads, dim), None, None
+        k_ref, v_ref = k_cache.float(), v_cache.float()
+
+    block_table = torch.randperm(pages, device=device).to(torch.int32).view(len(lengths), pages_per_req)
+    width = block_budget * RATIO + RATIO - 1
+    rows = sum(lengths)
+    indices = torch.full((rows, width), -1, dtype=torch.int32)
+    token_to_req = torch.empty(rows, dtype=torch.int32)
+    row = 0
+    for req, length in enumerate(lengths):
+        affinity = torch.rand(length // RATIO + 1)  # shared by the request's rows, so neighbours pick mostly the same blocks
+        for position in range(length):
+            complete = (position + 1) // RATIO
+            scores = affinity[:complete] + 0.2 * torch.rand(complete)
+            blocks = scores.topk(min(block_budget, complete)).indices.sort().values
+            tokens = (blocks[:, None] * RATIO + torch.arange(RATIO)).flatten()
+            tokens = torch.cat([tokens, torch.arange(complete * RATIO, position + 1)])
+            indices[row, : tokens.numel()] = tokens.to(torch.int32)
+            token_to_req[row] = req
+            row += 1
+    indices, token_to_req = indices.to(device), token_to_req.to(device)
+    q = torch.randn(rows, q_heads, dim, device=device, dtype=torch.bfloat16)
+
+    out = qsa_sparse_paged_attention_union(
+        q, k_cache.view(pages, PAGE_SIZE, kv_heads, dim), v_cache.view(pages, PAGE_SIZE, kv_heads, dim),
+        indices, block_table, token_to_req, max(lengths), RATIO, kv_format=fmt, k_scale=k_scale, v_scale=v_scale,
+    )
+
+    group = q_heads // kv_heads
+    expected = torch.empty(rows, q_heads, dim, device=device, dtype=torch.float32)
+    for row in range(rows):
+        live = indices[row][indices[row] >= 0].long()
+        physical = block_table[token_to_req[row], live // PAGE_SIZE].long() * PAGE_SIZE + live % PAGE_SIZE
+        for kv_head in range(kv_heads):
+            heads = slice(kv_head * group, (kv_head + 1) * group)
+            logits = (q[row, heads].float() @ k_ref[physical, kv_head].T) * dim**-0.5
+            expected[row, heads] = logits.softmax(-1) @ v_ref[physical, kv_head]
     torch.testing.assert_close(out.float(), expected, atol=2e-2 * expected.abs().max().item(), rtol=2e-2)
