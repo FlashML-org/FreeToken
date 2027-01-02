@@ -7,7 +7,7 @@ import torch
 
 from freetoken.core import Batch, Context, Req, SamplingParams
 from freetoken.layers.linear_attn import GatedDeltaNet
-from freetoken.layers.linear_attn.gdn_reference import GatedDeltaNetReference
+from freetoken.layers.linear_attn.gdn_reference import GatedDeltaNetReference, recurrent_gated_delta_rule
 from freetoken.models.config import LinearGatedDeltaGroupConfig
 from freetoken.utils import torch_dtype
 
@@ -150,3 +150,25 @@ def test_prefill_decode_and_verify_match_reference(monkeypatch, ratio, output_ga
     for i, h in enumerate(seqs):
         want = _ref_out(ref, torch.cat([h, last[i:i + 1]]))[-1]
         torch.testing.assert_close(dec[i].float(), want, rtol=RTOL, atol=ATOL)
+
+
+def test_chunk_prefill_keeps_zero_decay_terms():
+    """Tokens with a zero log-decay must keep their full weight in the output and the state, also where the cumsum rounds their difference above 0."""
+    from freetoken.kernel.fla import chunk_gated_delta_rule
+
+    T, H = 256, 16
+    torch.manual_seed(0)
+    q, k, v = (torch.randn(1, T, H, HEAD_DIM, device=DEV, dtype=torch.bfloat16) for _ in range(3))
+    beta = torch.rand(1, T, H, device=DEV)
+    g = -torch.rand(1, T, H, device=DEV)
+    g[:, torch.arange(T, device=DEV) % 3 != 0] = 0.0
+    want, want_state = recurrent_gated_delta_rule(q.float(), k.float(), v.float(), g, beta)
+
+    state = torch.zeros(1, H, HEAD_DIM, HEAD_DIM, device=DEV)
+    out = chunk_gated_delta_rule(
+        q=q, k=k, v=v, g=g, beta=beta, initial_state=state,
+        initial_state_indices=torch.zeros(1, device=DEV, dtype=torch.int32),
+        cu_seqlens=torch.tensor([0, T], device=DEV), use_qk_l2norm_in_kernel=True,
+    )[0]
+    torch.testing.assert_close(out.float(), want, rtol=RTOL, atol=ATOL)
+    torch.testing.assert_close(state.transpose(-1, -2), want_state, rtol=RTOL, atol=ATOL)

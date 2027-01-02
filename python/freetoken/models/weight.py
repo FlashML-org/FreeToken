@@ -127,6 +127,7 @@ def iter_expert_tensors_parallel(
 
     q: queue.Queue = queue.Queue(maxsize=max(1, prefetch))
     _DONE = object()
+    cancelled = threading.Event()
     err: list[BaseException] = []
 
     def _reader():
@@ -134,6 +135,8 @@ def iter_expert_tensors_parallel(
             for shard, (hdr, base, runs) in plans.items():
                 path = os.path.join(model_path, shard)
                 for start, end, names in runs:
+                    if cancelled.is_set():
+                        return
                     if start == 0 and end == os.path.getsize(path):
                         if drop_cache:
                             try:
@@ -155,8 +158,9 @@ def iter_expert_tensors_parallel(
     from freetoken.utils.progress import byte_bar
 
     th = threading.Thread(target=_reader, name="expert-prefetch", daemon=True)
-    th.start()
     bar = byte_bar(sum(end - start for _, _, runs in plans.values() for start, end, _ in runs), "Loading experts (parallel)")
+    item = None
+    th.start()
     try:
         while True:
             item = q.get()
@@ -172,6 +176,11 @@ def iter_expert_tensors_parallel(
             bar.update(nbytes)
             del mv, buf  # freed once the consumer drops the last yielded tensor of this read
     finally:
+        if item is not _DONE:
+            # On early exit, let a blocked reader enqueue its last buffer and the sentinel.
+            cancelled.set()
+            while q.get() is not _DONE:
+                pass
         bar.close()
         th.join()
     if err:
