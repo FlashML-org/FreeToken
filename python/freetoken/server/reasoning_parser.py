@@ -775,11 +775,17 @@ def atem_hold_len(text: str) -> int:
     return best
 
 
+# Recipients whose body is prose, not an ``<atem:function_calls>`` block. 1.5 adds ``commentary``
+# for updates it sends the user while the turn goes on, 1.0 has no such channel.
+ATEM_PROSE_RECIPIENTS = ("user", "commentary", "self")
+
+
 class MuseGlimmerReasoningParser(BaseReasoningParser):
     """Reasoning parser for Muse Glimmer's ATEM channel output.
 
-    Routes ``to=self`` segments to ``reasoning_text`` and ``to=user`` (or
-    recipient-less) segments, unwrapped, to ``normal_text``. A tool-recipient
+    Routes ``to=self`` segments to ``reasoning_text`` and ``to=user``,
+    ``to=commentary`` (1.5's channel for updates sent while the turn goes on) or
+    recipient-less segments, unwrapped, to ``normal_text``. A tool-recipient
     segment (``to=<tool>``, carrying an ``<atem:function_calls>`` block) is
     preserved verbatim (header included) in ``normal_text`` for the downstream
     ``MuseGlimmerDetector`` -- when the channel ends without its own terminator
@@ -889,7 +895,7 @@ class MuseGlimmerReasoningParser(BaseReasoningParser):
         def begin_body(recipient: str, header_text: str) -> None:
             self._recipient = recipient
             self._mode = "body"
-            if recipient not in ("self", "user"):
+            if recipient not in ATEM_PROSE_RECIPIENTS:
                 emit(recipient, header_text)  # tool slices keep their header
 
         def emit_seek(piece: str) -> None:
@@ -1001,7 +1007,7 @@ class MuseGlimmerReasoningParser(BaseReasoningParser):
                 self._buffer = buf[len(piece):]
                 break
             body = buf[:end]
-            if recipient not in ("self", "user"):
+            if recipient not in ATEM_PROSE_RECIPIENTS:
                 # A closing terminator belongs to the preserved block; a channel
                 # left without one (abutting header / headerless switch) gets a
                 # synthetic <|eom|> so the detector still sees a delimited block.

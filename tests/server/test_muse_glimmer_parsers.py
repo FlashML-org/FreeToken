@@ -714,6 +714,34 @@ def test_flush_delivers_header_lookalike_reply():
         assert (r.normal_text + det.finish_streaming()) == reply
 
 
+def test_commentary_between_tool_calls_reaches_the_user(caplog):
+    """The commentary update is content, and the call that follows it still runs."""
+    import logging
+
+    text = (
+        " to=self<|message|>Plan it.<|eom|>"
+        "<|start|>assistant to=commentary<|message|>Looking that up now.<|eom|>"
+        + _tool_channel("weather.get", {"city": "Paris"})
+    )
+    with caplog.at_level(logging.WARNING):
+        reasoning, normal, calls = _pipe(text, _tools())
+    assert reasoning == "Plan it."
+    assert normal == "Looking that up now."
+    assert _assemble(calls) == [("weather.get", {"city": "Paris"})]
+    assert not [r for r in caplog.records if "inside a tool channel" in r.message]
+
+
+def test_detector_alone_keeps_commentary_as_text():
+    """Without the reasoning parser in front, the detector classifies the channel itself."""
+    text = (
+        "<|start|>assistant to=commentary<|message|>Looking that up now.<|eom|>"
+        + _tool_channel("weather.get", {"city": "Paris"})
+    )
+    normal, calls = _stream_detect(MuseGlimmerDetector(), text, _tools())
+    assert normal == "Looking that up now."
+    assert _assemble(calls) == [("weather.get", {"city": "Paris"})]
+
+
 def test_channel_prose_drop_warns(caplog):
     """R2 small: discarded tool-channel prose leaves a log line."""
     import logging
@@ -1141,6 +1169,10 @@ _CORPUS_REPLY = "All good."
 _WIRE_CORPUS = [
     # clean turn
     " to=self<|message|>think<|eom|><|start|>assistant to=user<|message|>All good.<|eot|>",
+    # 1.5's commentary channel before a tool call, then the reply
+    " to=self<|message|>t<|eom|><|start|>assistant to=commentary<|message|>Looking it up.<|eom|>"
+    + _tool_channel("weather.get", {"city": "P"}, closer="<|eom|>")
+    + "<|start|>assistant to=user<|message|>All good.<|eot|>",
     # tool channel then reply
     " to=self<|message|>t<|eom|>" + _tool_channel("weather.get", {"city": "P"}, closer="<|eom|>")
     + "<|start|>assistant to=user<|message|>All good.<|eot|>",
