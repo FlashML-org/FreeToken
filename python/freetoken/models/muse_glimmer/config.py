@@ -36,6 +36,8 @@ class VisionConfig:
     projector_hidden_size: int
     text_hidden_size: int
     text_rms_norm_eps: float
+    # 1.5 and later read the learned position table row-major; 1.0 reads it transposed
+    use_ij_pos_encoding: bool
 
     @property
     def patch_dim(self) -> int:
@@ -76,6 +78,7 @@ def parse_vision_config(hf_config: Any) -> VisionConfig | None:
         projector_hidden_size=hf_config.projector_hidden_size,
         text_hidden_size=text.hidden_size,
         text_rms_norm_eps=text.rms_norm_eps,
+        use_ij_pos_encoding=bool(getattr(vc, "use_ij_pos_encoding", False)),
     )
     assert hf_config.out_hidden_size == config.out_hidden_size, (
         f"adapter input {hf_config.out_hidden_size} != pixel-shuffled tower width {config.out_hidden_size}"

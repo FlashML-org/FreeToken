@@ -27,16 +27,20 @@ class MuseGlimmerVisionPatchEmbedder(BaseOP):
         self.patch_embedding = LinearReplicated(vc.patch_dim, vc.hidden_size, has_bias=False)
         self.position_embedding_table = _Table(vc.pos_emb_side**2, vc.hidden_size)
         self._side = vc.pos_emb_side
+        self._ij_pos = vc.use_ij_pos_encoding
 
     def forward(self, pixel_values: torch.Tensor, grid: torch.Tensor) -> torch.Tensor:
         from transformers.vision_utils import get_vision_interpolation_indices_and_weights
 
         x = self.patch_embedding.forward(pixel_values.to(self.patch_embedding.weight.dtype))
+        # 1.0 resamples the table with the grid's height and width swapped, the way its release code
+        # does (meshgrid indexing="xy"); 1.5 sets use_ij_pos_encoding. A square grid is the same either way.
+        pos_grid = grid if self._ij_pos else grid[:, [0, 2, 1]]
         # the reference resamples the table with grid_sample(align_corners=False, padding_mode="zeros")
         taps, weights = (
             t.to(x.device)
             for t in get_vision_interpolation_indices_and_weights(
-                grid, self._side, mode="bilinear", align_corners=False, spatial_merge_size=1, padding="zeros"
+                pos_grid, self._side, mode="bilinear", align_corners=False, spatial_merge_size=1, padding="zeros"
             )
         )
         # one tap at a time: fp32 like the reference's weighted sum, without the [S, 4, hidden] gather

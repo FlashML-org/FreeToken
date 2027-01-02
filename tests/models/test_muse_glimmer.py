@@ -150,6 +150,11 @@ def test_parse_vision_config():
     assert vc.patch_dim == 2 * 3 * 2 * 2 and vc.out_hidden_size == 64
     assert (vc.projector_hidden_size, vc.text_hidden_size, vc.text_rms_norm_eps) == (24, 6656, 1e-5)
     assert vc.layer_norm_eps == 1e-5 and vc.rope_theta == 10000.0
+    # 1.0 carries no use_ij_pos_encoding and reads the position table transposed; 1.5 sets it
+    assert vc.use_ij_pos_encoding is False
+    hf = _hf_config(vision=True)
+    hf.vision_config.use_ij_pos_encoding = True
+    assert parse_vision_config(hf).use_ij_pos_encoding is True
 
     hf = _hf_config(vision=True)
     hf.vision_config.hidden_act = "silu"
