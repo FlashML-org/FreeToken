@@ -103,7 +103,9 @@ def indexer_logits(
         return out
 
     BLOCK_H = triton.next_power_of_2(H)
-    BLOCK_T = 128
+    # consumer Blackwell caps dynamic smem at 100 KB; a 128-wide K tile with
+    # two stages exceeds it for D=128, so halve the tile and single-stage it.
+    BLOCK_T = 64
     grid = (S, B, triton.cdiv(T, BLOCK_T))
     _indexer_logits_kernel[grid](
         q, k, weights, out,
@@ -114,9 +116,65 @@ def indexer_logits(
         out.stride(0), out.stride(1), out.stride(2),
         H=H, D=D,
         BLOCK_H=BLOCK_H, BLOCK_T=BLOCK_T,
-        num_warps=4, num_stages=2,
+        num_warps=4, num_stages=1,
     )
     return out
+
+
+def indexer_topk_streaming(
+    q: torch.Tensor,        # [B, S, H, D] bf16
+    k: torch.Tensor,        # [B, T, D]    bf16
+    weights: torch.Tensor,  # [B, S, H]
+    *,
+    start_pos: int,
+    seqlen: int,
+    topk: int,
+    s_block: int = 256,
+    t_block: int = 8192,
+) -> torch.Tensor:
+    """Streaming causal top-k over ``indexer_logits`` scores: [B, S, topk] int64.
+
+    Same picks as masking ``indexer_logits(q, k, weights)`` to keys <= each
+    query's absolute position (queries at ``start_pos .. start_pos + seqlen - 1``)
+    and taking top-k, but the [B, S, T] fp32 score matrix is never materialized:
+    scores are computed in bounded [B, s_block, t_block] tiles and merged
+    top-k style, so memory stays flat on long-context prefill. Unoccupied
+    picks are -1 (fewer visible keys than topk, or T == 0).
+    """
+    B, S, _, _ = q.shape
+    T = k.shape[1]
+    picks = torch.full((B, S, topk), -1, dtype=torch.int64, device=q.device)
+    if T == 0 or seqlen == 0:
+        return picks
+    for s0 in range(0, S, s_block):
+        s1 = min(s0 + s_block, S)
+        m = s1 - s0
+        # keys j < live[i] are visible to query row i of this block
+        live = (start_pos + s0 + torch.arange(1, m + 1, device=q.device)).view(1, m, 1)
+        best_val: torch.Tensor | None = None
+        best_idx: torch.Tensor | None = None
+        for t0 in range(0, T, t_block):
+            t1 = min(t0 + t_block, T)
+            out = torch.empty((B, m, t1 - t0), dtype=torch.float32, device=q.device)
+            indexer_logits(q[:, s0:s1], k[:, t0:t1], weights[:, s0:s1], out=out)
+            out.masked_fill_(
+                torch.arange(t0, t1, device=q.device).view(1, 1, -1) >= live,
+                float("-inf"),
+            )
+            vals, idx = out.topk(min(topk, t1 - t0), dim=-1)
+            idx = idx + t0
+            if best_val is None:
+                best_val, best_idx = vals, idx
+            else:
+                merged_val = torch.cat([best_val, vals], dim=-1)
+                merged_idx = torch.cat([best_idx, idx], dim=-1)
+                best_val, sel = merged_val.topk(min(topk, merged_val.shape[-1]), dim=-1)
+                best_idx = merged_idx.gather(-1, sel)
+        assert best_idx is not None
+        if best_idx.shape[-1] < topk:
+            best_idx = torch.nn.functional.pad(best_idx, (0, topk - best_idx.shape[-1]), value=-1)
+        picks[:, s0:s1] = torch.where(best_idx >= live, -1, best_idx)
+    return picks
 
 
 @triton.jit
@@ -227,4 +285,4 @@ def indexer_decode_logits(
     return out
 
 
-__all__ = ["indexer_logits", "indexer_decode_logits"]
+__all__ = ["indexer_logits", "indexer_topk_streaming", "indexer_decode_logits"]

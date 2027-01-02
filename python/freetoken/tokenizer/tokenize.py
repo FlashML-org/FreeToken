@@ -16,6 +16,7 @@ if TYPE_CHECKING:
 from .effort import (
     EffortProfile,
     ThinkingProfile,
+    budget_to_effort,
     probe_effort_profile,
     probe_thinking_profile,
     quantize_effort,
@@ -56,6 +57,7 @@ class TokenizeManager:
             else:
                 ids = self.tokenizer.encode(msg.text)
             input_ids = torch.tensor(ids, dtype=torch.int32)
+            grammar = self._grammar_for(msg) if isinstance(msg.text, list) else None
             if images:
                 if self.mm_processor is None:
                     raise ValueError("image input is not supported for this model")
@@ -65,6 +67,7 @@ class TokenizeManager:
                         uid=msg.uid,
                         input_ids=mm.input_ids,
                         sampling_params=msg.sampling_params,
+                        grammar=grammar,
                         mm_items=mm.mm_items,
                         mrope_positions=mm.mrope_positions,
                         mrope_delta=mm.mrope_delta,
@@ -72,9 +75,32 @@ class TokenizeManager:
                 )
             else:
                 results.append(
-                    UserMsg(uid=msg.uid, input_ids=input_ids, sampling_params=msg.sampling_params)
+                    UserMsg(
+                        uid=msg.uid,
+                        input_ids=input_ids,
+                        sampling_params=msg.sampling_params,
+                        grammar=grammar,
+                    )
                 )
         return results
+
+    def _grammar_for(self, msg: TokenizeMsg) -> str | None:
+        """Rendered Lark grammar for a chat request, or None when unconstrained.
+
+        Only tekken tokenizers produce a grammar; any failure degrades to
+        unconstrained generation instead of failing the request.
+        """
+        if not (msg.tools or msg.tool_choice is not None or msg.response_format):
+            return None
+        from freetoken.engine.grammar import build_grammar
+
+        return build_grammar(
+            self.tokenizer,
+            tools=msg.tools,
+            tool_choice=msg.tool_choice,
+            response_format=msg.response_format,
+            parallel_tool_calls=msg.parallel_tool_calls,
+        )
 
     def render_prompt(self, msg: TokenizeMsg) -> str:
         """The template/encoder half of ``tokenize``, exposed so the frontend can
@@ -89,13 +115,28 @@ class TokenizeManager:
 
     def _chat_inputs(self, msg: TokenizeMsg) -> tuple[list[dict[str, Any]], dict[str, Any], list[bytes] | None]:
         images = msg.images
+        base_kwargs = dict(msg.chat_template_kwargs or {})
+        # Anthropic budget_tokens: a frontend-only concept, mapped onto the
+        # checkpoint's gear here (the profile is known only worker-side).
+        # Injected before either branch so resolves_effort renderers (DSV4,
+        # Qwen4) validate the gear instead of silently losing the budget.
+        budget = base_kwargs.pop("thinking_budget_tokens", None)
+        if budget is not None and "reasoning_effort" not in base_kwargs:
+            gear = budget_to_effort(budget, self.effort_profile())
+            if gear is not None:
+                base_kwargs["reasoning_effort"] = gear
         if self.renderer.resolves_effort:
-            messages, kwargs = self.renderer.prepare_request(msg.text, msg.chat_template_kwargs)
+            messages, kwargs = self.renderer.prepare_request(msg.text, base_kwargs)
         else:
             messages = msg.text
-            kwargs = self._sanitize_effort(msg.chat_template_kwargs or {})
+            kwargs = self._sanitize_effort(base_kwargs)
             if kwargs.get("enable_thinking") is False:
                 kwargs = thinking_off_kwargs(kwargs, self.thinking_profile())
+        # Templates that read response_format (Mistral's tekken template
+        # renders it into [MODEL_SETTINGS]) get the validated wire value;
+        # Jinja templates ignore undeclared kwargs, so this is safe elsewhere.
+        if msg.response_format is not None:
+            kwargs = {**(kwargs or {}), "response_format": msg.response_format}
         if msg.inline_system_policy is not None:
             if msg.inline_system_policy not in ("auto", "preserve", "fold"):
                 raise ValueError(f"invalid inline system policy: {msg.inline_system_policy}")

@@ -229,26 +229,46 @@ def tokenize_worker(
             )
             sampled_replies: List[UserReply] = []
             if len(detokenize_msg) > 0:
-                replies = detokenize_manager.detokenize(detokenize_msg)
-                sampled_replies = [
-                    UserReply(
-                        uid=msg.uid,
-                        incremental_output=reply,
-                        finished=msg.finished,
-                        finish_reason=msg.finish_reason,
-                        matched_stop=msg.matched_stop,
-                        completion_tokens_delta=len(msg.next_tokens),
-                        kv_used_pages=msg.kv_used_pages,
-                        kv_total_pages=msg.kv_total_pages,
-                        mamba_used_slots=msg.mamba_used_slots,
-                        mamba_total_slots=msg.mamba_total_slots,
-                        swa_used_tokens=msg.swa_used_tokens,
-                        swa_total_tokens=msg.swa_total_tokens,
-                        gpu_mem_bytes=msg.gpu_mem_bytes,
-                        timings=msg.timings,
-                    )
-                    for msg, reply in zip(detokenize_msg, replies, strict=True)
-                ]
+                try:
+                    replies = detokenize_manager.detokenize(detokenize_msg)
+                except Exception as exc:  # noqa: BLE001 - isolate a bad decode batch
+                    # One un-decodable batch must not kill the worker: every in-flight
+                    # stream would then close without a terminal chunk and clients
+                    # report a truncated response. Drop the decode state and answer
+                    # each uid with a terminal error reply instead.
+                    logger.warning(f"detokenization failed for a batch: {exc!r}")
+                    for msg in detokenize_msg:
+                        detokenize_manager.discard(msg.uid)
+                    sampled_replies = [
+                        UserReply(
+                            uid=msg.uid,
+                            incremental_output="",
+                            finished=True,
+                            error=f"could not decode response: {exc}",
+                        )
+                        for msg in detokenize_msg
+                    ]
+                else:
+                    sampled_replies = [
+                        UserReply(
+                            uid=msg.uid,
+                            incremental_output=reply,
+                            finished=msg.finished,
+                            finish_reason=msg.finish_reason,
+                            matched_stop=msg.matched_stop,
+                            completion_tokens_delta=len(msg.next_tokens),
+                            kv_used_pages=msg.kv_used_pages,
+                            kv_total_pages=msg.kv_total_pages,
+                            mamba_used_slots=msg.mamba_used_slots,
+                            mamba_total_slots=msg.mamba_total_slots,
+                            swa_used_tokens=msg.swa_used_tokens,
+                            swa_total_tokens=msg.swa_total_tokens,
+                            gpu_mem_bytes=msg.gpu_mem_bytes,
+                            timings=msg.timings,
+                            logprobs=msg.logprobs,
+                        )
+                        for msg, reply in zip(detokenize_msg, replies, strict=True)
+                    ]
 
             # An error reply and a client abort are both terminal for their uid, and neither
             # produces the finished DetokenizeMsg that would release the decode state.

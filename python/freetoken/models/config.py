@@ -5,7 +5,7 @@ from typing import Any, ClassVar, Dict, List, Literal, Protocol, Tuple, TypeAlia
 from freetoken.attention.base import AttnType
 
 # State-dict key prefixes of the vision stack; load_weight drops them when the engine serves text-only.
-VISION_KEY_PREFIXES = ("vision_tower.", "embed_vision.", "vision_embedder.", "visual.")
+VISION_KEY_PREFIXES = ("vision_tower.", "embed_vision.", "vision_embedder.", "visual.", "vision.")
 
 
 def detect_expert_quant(hf_config: Any) -> str:
@@ -198,6 +198,9 @@ class LinearGatedDeltaGroupConfig(BaseAttentionGroupConfig):
     conv_kernel_dim: int
     # Output-gate activation name ("silu", "sigmoid"), forwarded to rms_norm_gated.
     output_gate: str
+    # Householder steps per token (Gated Delta Product); 1 = plain GDN. Each token runs
+    # this many delta-rule updates, and k/v carry the step axis.
+    num_householder: int = 1
     # "gdn" and "kda" share the same state geometry (one LinearStatePool serves
     # both); the variant selects the kernels.
     variant: Literal["gdn", "kda"] = "gdn"
@@ -397,6 +400,10 @@ class ModelConfig:
     # layers. Opaque to model-agnostic engine code; None for every other model.
     gemma4_e_args: Any | None = None
     inkling2_args: Any | None = None
+    # Mistral Large 5 (mistral_large5) payload (MistralLarge5Args): hybrid-pattern block table,
+    # GDP/DSA geometry and wide-residual scalars. Opaque to model-agnostic engine code; None
+    # for every other model.
+    ml5_args: Any | None = None
     # KV layers the attention groups index, when looped decoder layers attend once per visit
     # with their own KV (Inkling 2 Mini: 48 over 24 decoder layers); 0 means num_layers.
     num_kv_layers: int = 0

@@ -89,6 +89,8 @@ class AnthropicTool(BaseModel):
 class AnthropicToolChoice(BaseModel):
     type: Literal["auto", "any", "tool", "none"]
     name: str | None = None
+    # Anthropic: when True, at most one tool call per response.
+    disable_parallel_tool_use: bool = False
 
 
 class AnthropicMessagesRequest(BaseModel):
@@ -109,6 +111,7 @@ class AnthropicMessagesRequest(BaseModel):
     tools: list[AnthropicTool] | None = None
     top_k: int | None = None
     top_p: float | None = None
+    min_p: float | None = None
 
     @field_validator("max_tokens")
     @classmethod

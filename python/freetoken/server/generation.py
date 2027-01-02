@@ -15,9 +15,11 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
+import re
 import time
 from collections.abc import AsyncIterator
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from . import request_ring
@@ -44,6 +46,8 @@ from .reasoning_parser import (
     strip_special_tokens,
 )
 
+
+logger = logging.getLogger(__name__)
 
 #: ``UserReply.error_code`` of the replies that end in-flight requests after a backend worker death.
 BACKEND_FAILED = "backend_failed"
@@ -78,11 +82,17 @@ class GenerationError(ValueError):
 @dataclass
 class ReasoningDelta:
     text: str
+    # logprobs of the tokens this reasoning delta decodes (think models emit their
+    # first tokens here; dropping them would lose the stream's logprobs entirely)
+    logprobs: list | None = None
 
 
 @dataclass
 class ContentDelta:
     text: str
+    # per-token entries [sampled_logprob, [top ids], [top logprobs]] for the tokens this
+    # delta carries; None unless the request asked for logprobs
+    logprobs: list | None = None
 
 
 @dataclass
@@ -125,6 +135,9 @@ class GenDone:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # completion tokens consumed before the first non-reasoning delta (the
+    # closing think marker's ack included); 0 when no reasoning was parsed
+    reasoning_tokens: int = 0
 
 
 GenEvent = ReasoningDelta | ContentDelta | ToolCallStart | ToolCallArgsDelta | ToolCallsDelta | GenDone
@@ -138,6 +151,7 @@ class GenUsage:
     completion_tokens: int = 0
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    reasoning_tokens: int = 0
 
 
 @dataclass
@@ -151,6 +165,10 @@ class GenResult:
     matched_stop: str | None = None
     cached_tokens: int = 0
     timings: dict[str, Any] | None = None
+    # completion tokens consumed before the first non-reasoning text
+    reasoning_tokens: int = 0
+    # per-token logprob dicts for content tokens (vLLM shape), None unless requested
+    logprob_entries: list | None = None
 
 
 def timings_block(state: Any, timings: dict[str, Any] | None) -> dict[str, Any] | None:
@@ -205,6 +223,11 @@ class GenSpec:
     template_tools: list[dict[str, Any]] | None = None   # tools the model sees (TokenizeMsg.tools)
     parser_tools: list[dict[str, Any]] | None = None     # tools for FunctionCallParser; None disables parsing
     inline_system_policy: str | None = None
+    # grammar-guided decoding inputs (tekken models only; ignored elsewhere): the
+    # raw tool_choice / response_format the grammar is rendered from
+    tool_choice: Any = None
+    response_format: dict[str, Any] | None = None
+    parallel_tool_calls: bool = True
 
     @property
     def parse_tools(self) -> bool:
@@ -225,6 +248,7 @@ def resolve_sampling(
     temperature: float | None,
     top_k: int | None,
     top_p: float | None,
+    min_p: float | None,
     max_tokens: int | None,
     ignore_eos: bool,
     model_sampling: dict[str, Any],
@@ -233,6 +257,8 @@ def resolve_sampling(
     presence_penalty: float = 0.0,
     frequency_penalty: float = 0.0,
     timings_per_token: bool = False,
+    logprobs: bool = False,
+    top_logprobs: int = 0,
 ) -> SamplingParams:
     """Map a protocol's sampling fields onto the engine's neutral SamplingParams,
     filling unspecified fields from the checkpoint's recommended defaults."""
@@ -253,10 +279,13 @@ def resolve_sampling(
         temperature=pick(temperature, "temperature", 0.0),
         top_k=pick(top_k, "top_k", -1),
         top_p=pick(top_p, "top_p", 1.0),
+        min_p=pick(min_p, "min_p", 0.0),
         stop_strs=[s for s in stop_list if s],  # drop empty strings (would match everything)
         presence_penalty=presence_penalty,
         frequency_penalty=frequency_penalty,
         timings_per_token=timings_per_token,
+        logprobs=logprobs,
+        top_logprobs=top_logprobs,
     )
 
 
@@ -384,6 +413,9 @@ async def submit_generation(spec: GenSpec, state: Any) -> int:
             tools=spec.template_tools,
             images=images,
             inline_system_policy=spec.inline_system_policy,
+            tool_choice=spec.tool_choice,
+            response_format=spec.response_format,
+            parallel_tool_calls=spec.parallel_tool_calls,
         )
     )
     return uid
@@ -452,10 +484,15 @@ async def prerender_error(spec: GenSpec, state: Any) -> GenerationError | None:
         chat_template_kwargs=spec.chat_template_kwargs,
         tools=spec.template_tools,
         inline_system_policy=spec.inline_system_policy,
+        response_format=spec.response_format,
     )
     try:
         manager = await asyncio.to_thread(build)
     except Exception:  # noqa: BLE001 -- server fault, not this request's problem
+        return None
+    if manager is None or not hasattr(manager, "render_prompt"):
+        # A state whose tokenizer is not built yet (tests, pre-warmup):
+        # skip validation rather than turning a healthy request into a 400.
         return None
     try:
         await asyncio.to_thread(manager.render_prompt, msg)
@@ -494,6 +531,12 @@ def _make_reasoning_parser(spec: GenSpec, state: Any) -> ReasoningParser | None:
         )
     elif parser_name in ("flint", "ricursive"):
         # These families open their own optional think block, including when tools are present.
+        force_reasoning = False
+    elif parser_name == "mistral":
+        # The ML5 template never pre-opens [THINK] in the generation prompt
+        # (verified: no-kw / reasoning_effort / enable_thinking all render
+        # without it); the model emits the opener itself. Force nothing, or
+        # plain leading text is mislabeled as reasoning.
         force_reasoning = False
     elif parser_name == "minimax_m3":
         # M3's template pre-opens <mm:think> only in thinking_mode "enabled" (the
@@ -545,8 +588,10 @@ def _parse_tool_response(
         return None
     parser = _make_tool_parser(spec, state)
     result = parser.parse_non_stream(text)
-    if not result.calls:
-        return None
+    # A tool tag was present, so the parser owns the text even when no call
+    # completed: parse_non_stream already drops truncated wire fragments
+    # from normal_text, and returning None here would make callers fall back
+    # to the raw text and leak them into content.
     return result.normal_text, result.calls
 
 
@@ -624,6 +669,41 @@ def _record_generation(
     )
 
 
+# Tool-call guard (opt-in, --tool-call-guard): some preview weights on long agentic
+# contexts end a tools turn with a promise monologue and </s> instead of a tool call.
+# The retry forces tool_choice=required, which the tekken grammar renders as a hard
+# "fcalls only" constraint, so the retry cannot answer in prose again. Detection is
+# deliberately narrow -- tools present, stop, no calls, promise-like content -- so a
+# genuine final answer (and any request that forbade tools) is never rewritten.
+_PROMISE_RE = re.compile(
+    r"我会继续|我会接着|接着推进|继续推进|不能宣称|不能宣布|不宣称|不宣布|暂不宣布|"
+    r"i(?:'ll| will) continue|will continue|not claim|not declare|keep advancing",
+    re.IGNORECASE,
+)
+
+
+def _guard_retry_spec(spec: GenSpec) -> GenSpec | None:
+    """The required-tool retry of `spec`, or None when the guard may not rewrite it."""
+    if not spec.parse_tools or spec.tool_choice == "none" or isinstance(spec.tool_choice, dict):
+        return None  # no tools, tools forbidden, or a named tool already forced
+    if spec.response_format is not None and spec.response_format.get("type") not in (None, "text"):
+        return None  # json_object/json_schema cannot combine with tool_choice=required
+    return replace(spec, tool_choice="required")
+
+
+def _guard_triggered(spec: GenSpec, finish_reason: str, tool_calls: Any, content: str) -> bool:
+    return (
+        finish_reason == "stop"
+        and not tool_calls
+        and _guard_retry_spec(spec) is not None
+        and bool(_PROMISE_RE.search(content or ""))
+    )
+
+
+def _guard_enabled(state: Any) -> bool:
+    return bool(getattr(getattr(state, "config", None), "tool_call_guard", False))
+
+
 async def generate_events(
     uid: int, spec: GenSpec, state: Any, *, source: str | None = None, usage: GenUsage | None = None
 ) -> AsyncIterator[GenEvent]:
@@ -636,14 +716,49 @@ async def generate_events(
     first_token_at: float | None = None
     error: str | None = None
     try:
-        async for ev in _generate_events_impl(
-            uid, spec, state, usage if usage is not None else GenUsage()
-        ):
+        usage = usage if usage is not None else GenUsage()
+        guard = _guard_enabled(state) and _guard_retry_spec(spec) is not None
+        content = ""
+        saw_calls = False
+        async for ev in _generate_events_impl(uid, spec, state, usage):
             if isinstance(ev, GenDone):
+                if guard and _guard_triggered(spec, ev.finish_reason, saw_calls, content):
+                    # Streamed content cannot be retracted, so keep it and append
+                    # the forced retry's tool calls; only the first GenDone is
+                    # withheld. The retry accumulates into its own usage so the
+                    # discarded attempt is not billed twice.
+                    retry = _guard_retry_spec(spec)
+                    assert retry is not None
+                    logger.warning("tool-call guard triggered (uid=%s); retrying with tool_choice=required", uid)
+                    retry_usage = GenUsage()
+                    async for rev in _generate_events_impl(
+                        await submit_generation(retry, state), retry, state, retry_usage
+                    ):
+                        if isinstance(rev, GenDone):
+                            prompt_tokens = rev.prompt_tokens
+                            completion_tokens = rev.completion_tokens
+                            usage.prompt_tokens = retry_usage.prompt_tokens
+                            usage.completion_tokens = retry_usage.completion_tokens
+                            usage.cached_tokens = retry_usage.cached_tokens
+                            usage.reasoning_tokens = retry_usage.reasoning_tokens
+                            usage.timings = retry_usage.timings
+                            logger.warning(
+                                "tool-call guard retry finished (uid=%s): finish_reason=%s", uid, rev.finish_reason
+                            )
+                            yield rev
+                        elif isinstance(rev, (ToolCallStart, ToolCallArgsDelta, ToolCallsDelta)):
+                            yield rev
+                    return
                 prompt_tokens = ev.prompt_tokens
                 completion_tokens = ev.completion_tokens
-            elif first_token_at is None:
-                first_token_at = time.monotonic()
+            else:
+                if guard:
+                    if isinstance(ev, ContentDelta):
+                        content += ev.text
+                    elif isinstance(ev, (ToolCallStart, ToolCallsDelta)):
+                        saw_calls = True
+                if first_token_at is None:
+                    first_token_at = time.monotonic()
             yield ev
     except GenerationError as exc:
         error = str(exc)
@@ -666,6 +781,18 @@ async def generate_full(
     error: str | None = None
     try:
         result = await _generate_full_impl(uid, spec, state)
+        if (
+            _guard_enabled(state)
+            and _guard_triggered(spec, result.finish_reason, result.tool_calls, result.content)
+        ):
+            retry = _guard_retry_spec(spec)
+            assert retry is not None
+            logger.warning("tool-call guard triggered (uid=%s); retrying with tool_choice=required", uid)
+            result = await _generate_full_impl(await submit_generation(retry, state), retry, state)
+            logger.warning(
+                "tool-call guard retry finished (uid=%s): finish_reason=%s tool_calls=%d",
+                uid, result.finish_reason, len(result.tool_calls),
+            )
         return result
     except GenerationError as exc:
         error = str(exc)
@@ -751,7 +878,7 @@ async def _generate_events_impl(
                     out.append(done)
                 stripped = strip_special_tokens(payload, specials)
                 if stripped and not (stripped.strip() == "" and suppress_ws):
-                    out.append(ContentDelta(stripped))
+                    out.append(ContentDelta(stripped, _take_lp()))
                     if stripped.strip():
                         suppress_ws = False
                 continue
@@ -783,6 +910,19 @@ async def _generate_events_impl(
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
     timings: dict[str, Any] | None = None
+    # Snapshot the cumulative completion count when the first non-reasoning
+    # text appears, once reasoning has actually been seen: every token up to
+    # that ack was reasoning (the closing marker rides the same ack). 0
+    # until then; stays 0 without a parser or without any reasoning.
+    seen_reasoning = False
+    # logprob entries of the current ack, attached to the first content delta it yields
+    pending_lp: list | None = None
+
+    def _take_lp() -> list | None:
+        nonlocal pending_lp
+        lp, pending_lp = pending_lp, None
+        return lp
+
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -793,12 +933,23 @@ async def _generate_events_impl(
             timings = ack.timings
             usage.timings = timings
         content_delta = ack.incremental_output
+        # accumulate across acks: an ack whose text strips to nothing (special-only,
+        # e.g. the [THINK] opener) must not drop or overwrite its entries
+        ack_lp = getattr(ack, "logprobs", None)
+        if ack_lp:
+            if pending_lp:
+                pending_lp.extend(ack_lp)
+            else:
+                pending_lp = list(ack_lp)
         if reasoning_parser is not None and content_delta:
             reasoning_delta, content_delta = reasoning_parser.parse_stream_chunk(content_delta)
             if reasoning_delta:
+                seen_reasoning = True
                 stripped_reasoning = strip_special_tokens(reasoning_delta, specials)
                 if stripped_reasoning:  # a bare special token must not open a thinking block
-                    yield ReasoningDelta(stripped_reasoning)
+                    yield ReasoningDelta(stripped_reasoning, _take_lp())
+            if content_delta and seen_reasoning and not usage.reasoning_tokens:
+                usage.reasoning_tokens = usage.completion_tokens
         if content_delta:
             if tool_parser is not None:
                 for ev in _route_tool_text(content_delta):
@@ -806,7 +957,7 @@ async def _generate_events_impl(
             elif parse_tools:
                 pending += content_delta
             else:
-                yield ContentDelta(strip_special_tokens(content_delta, specials))
+                yield ContentDelta(strip_special_tokens(content_delta, specials), _take_lp())
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
@@ -865,16 +1016,17 @@ async def _generate_events_impl(
             normal_text = strip_special_tokens(normal_text, specials)
             if normal_text:
                 yield ContentDelta(normal_text)
-            yield ToolCallsDelta(tool_calls)
-            if finish_reason != "length":
-                finish_reason = "tool_calls"
+            if tool_calls:
+                yield ToolCallsDelta(tool_calls)
+                if finish_reason != "length":
+                    finish_reason = "tool_calls"
         elif parse_tools and pending:
             yield ContentDelta(strip_special_tokens(pending, specials))
 
     yield GenDone(
         finish_reason, usage.prompt_tokens, usage.completion_tokens,
         matched_stop=engine_matched_stop, cached_tokens=usage.cached_tokens,
-        timings=timings,
+        timings=timings, reasoning_tokens=usage.reasoning_tokens,
     )
 
 
@@ -888,6 +1040,14 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
     timings: dict[str, Any] | None = None
     engine_finish_reason: str | None = None
     engine_matched_stop: str | None = None
+    # Count reasoning tokens the same way the streaming path does: feed each
+    # ack through an incremental parser and snapshot the cumulative
+    # completion count at the first non-reasoning delta (only once reasoning
+    # has actually been seen). Counting must never break generation.
+    count_parser = _make_reasoning_parser(spec, state)
+    seen_reasoning = False
+    reasoning_tokens = 0
+    logprob_entries: list | None = None
     async for ack in state.wait_for_ack(uid):
         if getattr(ack, "error", None):
             raise GenerationError(ack.error, getattr(ack, "error_code", None))
@@ -896,20 +1056,37 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         cached_tokens += ack.cached_tokens
         if getattr(ack, "timings", None) is not None:
             timings = ack.timings
+        ack_lp = getattr(ack, "logprobs", None)
+        if ack_lp is not None:
+            if logprob_entries is None:
+                logprob_entries = []
+            logprob_entries.extend(ack_lp)
         full_content += ack.incremental_output
+        if count_parser is not None and ack.incremental_output:
+            try:
+                r_delta, c_delta = count_parser.parse_stream_chunk(ack.incremental_output)
+            except Exception:  # noqa: BLE001 -- counting is best-effort
+                r_delta, c_delta = "", ""
+            if r_delta:
+                seen_reasoning = True
+            if c_delta and seen_reasoning and not reasoning_tokens:
+                reasoning_tokens = completion_tokens
         if ack.finished:
             engine_finish_reason = getattr(ack, "finish_reason", None)
             engine_matched_stop = getattr(ack, "matched_stop", None)
             break
 
     reasoning_text, content_text = _split_reasoning(full_content, spec, state)
+    if reasoning_tokens == 0 and reasoning_text.strip() and not content_text.strip():
+        # Reasoning-only generation: no non-reasoning delta ever arrived.
+        reasoning_tokens = completion_tokens
     # Engine reason ("stop"/"length"); a tool call overrides it, but a truncation (length) wins.
     finish_reason = engine_finish_reason or "stop"
     tool_calls: list[ToolCallItem] = []
     parsed = _parse_tool_response(content_text, spec, state)
     if parsed is not None:
         content_text, tool_calls = parsed
-        if finish_reason != "length":
+        if tool_calls and finish_reason != "length":
             finish_reason = "tool_calls"
 
     specials = _leaked_special_tokens(state)
@@ -923,4 +1100,6 @@ async def _generate_full_impl(uid: int, spec: GenSpec, state: Any) -> GenResult:
         matched_stop=engine_matched_stop,
         cached_tokens=cached_tokens,
         timings=timings,
+        reasoning_tokens=reasoning_tokens,
+        logprob_entries=logprob_entries,
     )

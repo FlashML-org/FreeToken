@@ -67,6 +67,42 @@ class ForwardInput(NamedTuple):
 ForwardData: TypeAlias = "Tuple[ForwardInput, ForwardOutput]"
 
 
+def _logprob_entries(rows: torch.Tensor | None, tokenizer, tokens: list) -> list | None:
+    """pack rows [n, 1+2N] -> per-token dicts {token, logprob, top_logprobs:[{token,logprob}]}
+    (vLLM shape); None rows where the engine had no distribution (e.g. grammar-masked).
+    id->text via a per-call cache: hot ids dominate, misses pay one decode each."""
+    if rows is None:
+        return None
+    cache: dict = {}
+
+    def text(tid: int) -> str:
+        t = cache.get(tid)
+        if t is None:
+            t = tokenizer.decode([tid], skip_special_tokens=False) if tokenizer is not None else ""
+            cache[tid] = t
+        return t
+
+    entries = []
+    for j, tid in enumerate(tokens):
+        row = rows[j].tolist()
+        lp = row[0]
+        n = (len(row) - 1) // 2
+        tops = [
+            {"token": text(int(t)), "logprob": v}
+            for t, v in zip(row[1:1 + n], row[1 + n:], strict=True)
+            if v == v and v != float("-inf")
+        ]
+        if (lp is None or lp != lp or lp == float("-inf")) and not tops:
+            entries.append(None)
+            continue
+        entries.append({
+            "token": text(int(tid)),
+            "logprob": None if lp is None or lp != lp or lp == float("-inf") else float(lp),
+            "top_logprobs": tops,
+        })
+    return entries
+
+
 class Scheduler(SchedulerIOMixin):
     def __init__(self, config: SchedulerConfig):
         from freetoken.engine import Engine
@@ -132,6 +168,9 @@ class Scheduler(SchedulerIOMixin):
         # A /v1/cache/flush waiting for the idle safe point, with its time.monotonic() deadline.
         self._pending_flush: Tuple[FlushCacheBackendMsg, float] | None = None
         self.tokenizer = load_tokenizer(config.model_path)
+        from freetoken.engine.grammar import GrammarRuntime
+
+        self.grammar = GrammarRuntime(self.tokenizer)
         self.eos_token_ids = load_eos_token_ids(config.model_path, self.tokenizer)
         self.toolcall_anchor_id = None
         if config.special_token_ckpt and (
@@ -147,7 +186,7 @@ class Scheduler(SchedulerIOMixin):
         # Floor the prefill chunk by the cache manager's cap (DSV4: ~half the window pool) so a
         # sliding-window cache chunks long prompts and frees out-of-window pages between chunks
         # instead of OOMing _alloc_window on a prompt longer than the window pool.
-        _chunk_cap = self.cache_manager.prefill_chunk_budget
+        _chunk_cap = self._prefill_chunk_cap()
         self.prefill_budget = (
             min(config.max_extend_tokens, _chunk_cap) if _chunk_cap else config.max_extend_tokens
         )
@@ -216,13 +255,27 @@ class Scheduler(SchedulerIOMixin):
         # The prefill chunk cap tracks the CURRENT window-pool size (DSV4); a rebuild that
         # shrank the pool must shrink the cap too, or the next long prompt is chunked against
         # the stale budget and crashes _alloc_window.
-        _chunk_cap = self.cache_manager.prefill_chunk_budget
+        _chunk_cap = self._prefill_chunk_cap()
         self.prefill_budget = (
             min(self.config.max_extend_tokens, _chunk_cap)
             if _chunk_cap else self.config.max_extend_tokens
         )
         if self.config.tp_info.size > 1:
             self.sync_all_ranks()
+
+    def _prefill_chunk_cap(self) -> int | None:
+        """Smallest prefill-chunk cap from any source: the cache manager's window-pool
+        cap (DSV4) and the model's own transient-memory cap (ml5 GDP householder
+        expansion). None when neither source caps."""
+        caps = [
+            c
+            for c in (
+                self.cache_manager.prefill_chunk_budget,
+                getattr(getattr(self.engine, "model", None), "max_prefill_chunk", None),
+            )
+            if c
+        ]
+        return min(caps) if caps else None
 
     def overlap_loop(self, last_data: ForwardData | None) -> ForwardData | None:
         """
@@ -260,6 +313,18 @@ class Scheduler(SchedulerIOMixin):
         # table_idx can have its freshly copied prompt clobbered by the prior occupant's
         # still-pending output write -- corrupting tokens (e.g. dropping an image
         # placeholder, which the multimodal merge then rejects).
+        # Grammar masks are filled in _prepare_batch from the persistent
+        # matcher, which only advances in _commit_tokens (drain time). With
+        # a grammar batch in flight, scheduling first would mask the next
+        # batch against matcher state one committed token stale; drain it
+        # before scheduling instead (grammar batches are the minority, plain
+        # batches keep full overlap).
+        if last_data is not None and getattr(self, "grammar", None) is not None \
+                and self.grammar.enabled \
+                and any(req.grammar for req in last_data[0].batch.reqs):
+            self._process_last_data(last_data)
+            self._flush_abort_acks()
+            last_data = None
         self.stream.wait_stream(self.engine.stream)
         forward_input = self._schedule_next_batch()
         ongoing_data = None
@@ -339,6 +404,7 @@ class Scheduler(SchedulerIOMixin):
 
         batch, output = last_data[0].batch, last_data[1]
         _, next_tokens_cpu, copy_done = output[:3]
+        logprobs_cpu = output[3] if len(output) > 3 else None
         copy_done.synchronize()
         # tokens are on the host from here: the per-request timings' token stamps
         now = time.perf_counter()
@@ -375,7 +441,10 @@ class Scheduler(SchedulerIOMixin):
                         # are freed below/already; shipping this token would append past the
                         # client's terminal reply.
                         continue
-                    msg, _ = self._commit_tokens(req, next_tokens_cpu[i : i + 1])
+                    msg, _ = self._commit_tokens(
+                        req, next_tokens_cpu[i : i + 1],
+                        None if logprobs_cpu is None else logprobs_cpu[i : i + 1],
+                    )
                     req.stats.stamp_token(now)
                     reply.append(msg)
                     # a timings_per_token request gets the snapshot on every reply, growing
@@ -442,7 +511,10 @@ class Scheduler(SchedulerIOMixin):
             assert not req.aborted, "a verify batch drained an aborted request"
             cached = req.cached_len
             emitted = int(output.emitted_cpu[i])
-            msg, n = self._commit_tokens(req, output.next_tokens_cpu[i, : emitted + 1])
+            msg, n = self._commit_tokens(
+                req, output.next_tokens_cpu[i, : emitted + 1],
+                None if output.logprobs_cpu is None else output.logprobs_cpu[i, : emitted + 1],
+            )
             # k drafts were proposed; the step hands _commit_tokens the emitted accepted
             # drafts plus the target's own token, so when a stop lands on a draft every
             # committed token is an accepted draft: count min(n, emitted), with n already
@@ -474,7 +546,7 @@ class Scheduler(SchedulerIOMixin):
             new_finished_reqs.add(req)
         return sum(counts)
 
-    def _commit_tokens(self, req: Req, tokens: torch.Tensor) -> Tuple[DetokenizeMsg, int]:
+    def _commit_tokens(self, req: Req, tokens: torch.Tensor, lp_rows: torch.Tensor | None = None) -> Tuple[DetokenizeMsg, int]:
         """Append sampled tokens in order until one finishes the request; returns the reply and how many tokens were committed."""
         params = req.sampling_params
         committed: List[int] = []
@@ -483,6 +555,9 @@ class Scheduler(SchedulerIOMixin):
             req.append_host(tokens[j : j + 1])
             token = int(tokens[j].item())
             committed.append(token)
+            # getattr: scheduler unit tests build a bare namespace without one
+            if getattr(self, "grammar", None) is not None:
+                self.grammar.accept(req, token)
             # EOS / stop-string -> "stop", output budget exhausted -> "length";
             # EOS and stop strings win over length.
             # Overlap can advance device_len one token ahead of this host reply.
@@ -502,6 +577,7 @@ class Scheduler(SchedulerIOMixin):
             finish_reason=finish_reason,
             matched_stop=matched_stop,
             stop_strs=params.stop_strs or None,
+            logprobs=(None if lp_rows is None else _logprob_entries(lp_rows, self.tokenizer, committed)),
         )
         return msg, len(committed)
 
@@ -949,6 +1025,15 @@ class Scheduler(SchedulerIOMixin):
             # a captured replay (DSV4) read them in prepare_metadata / prepare_for_replay.
             batch.active_table_idx = input_mapping[0][:: batch.rows_per_req].view(-1)
         self.engine.attn_backend.prepare_metadata(batch)
+        if self.grammar.enabled and any(req.grammar for req in batch.reqs):
+            drafts_by_req: list[torch.Tensor | None] = []
+            for req in batch.reqs:
+                if batch.phase == "verify":
+                    row = self.token_pool[req.table_idx, req.cached_len + 1 : req.cached_len + batch.rows_per_req]
+                    drafts_by_req.append(row.to(torch.int64))
+                else:
+                    drafts_by_req.append(None)
+            batch.grammar_masks = self.grammar.fill_batch_masks(batch, drafts_by_req)
         return ForwardInput(
             batch=batch,
             sample_args=sample_args,

@@ -66,8 +66,15 @@ class ServerArgs(SchedulerConfig):
     enable_cache_report: bool = False
     # Attach llama.cpp's per-request `timings` object to OpenAI chat/completions and
     # Responses responses (plus queue_ms and, under speculative decoding, draft_n /
-    # draft_n_accepted). Opt-in like vLLM's --enable-per-request-metrics.
-    enable_timings_report: bool = False
+    # draft_n_accepted). On by default: the scheduler already measures these spans,
+    # so the only cost is one small object per response. Disable with
+    # --no-enable-timings-report.
+    enable_timings_report: bool = True
+    # Tool-call guard for models that end a tools turn with a promise monologue and
+    # </s> instead of calling a tool (NemoChonk preview on long agentic contexts):
+    # a finish=stop with no tool calls and promise-like content is retried once with
+    # tool_choice=required. Off by default; enable only on instances serving such a model.
+    tool_call_guard: bool = False
     anthropic_inline_system: str = "auto"
     # Comma-separated hostname allowlist for client-supplied image URLs; empty admits any domain.
     allowed_media_domains: str = ""
@@ -263,6 +270,8 @@ def parse_args(
             return "deepseekv32"
         if "glm" in marker:
             return "glm47"
+        if "nemochonk" in marker or "mistral_large5" in marker or "mistral-large5" in marker or "mistrallarge5" in marker:
+            return "mistral_large5"
         if "mistral" in marker:
             return "mistral"
         return "llama3"
@@ -317,6 +326,10 @@ def parse_args(
             return "inkling2"
         if "gemma4" in marker:
             return "gemma4"
+        # nemochonk only: plain "mistral" would flip M2/M3 users who currently
+        # get raw [THINK] tags onto tag-splitting without asking for it.
+        if "nemochonk" in marker or "mistral_large5" in marker or "mistral-large5" in marker or "mistrallarge5" in marker:
+            return "mistral"
         return None
 
     parser = argparse.ArgumentParser(prog=prog, description="FreeToken Server Arguments")
@@ -653,13 +666,26 @@ def parse_args(
 
     parser.add_argument(
         "--enable-timings-report",
-        action="store_true",
+        action=argparse.BooleanOptionalAction,
         default=ServerArgs.enable_timings_report,
         help=(
             "Attach a llama.cpp-shaped per-request timings object to every chat completion, "
             "completion and Responses response (and to the final stream chunk), so frontends "
             "like llama-swap and Open Web UI can show prefill/decode rates and cache hits. "
-            "Spans are measured in the scheduler; queue_ms is a FreeToken extension."
+            "Spans are measured in the scheduler; queue_ms is a FreeToken extension. "
+            "On by default; pass --no-enable-timings-report to omit it."
+        ),
+    )
+
+    parser.add_argument(
+        "--tool-call-guard",
+        action="store_true",
+        default=ServerArgs.tool_call_guard,
+        help=(
+            "Retry once with tool_choice=required when a tools request finishes with "
+            "stop, no tool calls, and promise-like content (\"I will continue...\"). "
+            "Off by default; enable only on instances serving a model known to end "
+            "agentic turns with a promise instead of a tool call."
         ),
     )
 
@@ -715,6 +741,7 @@ def parse_args(
             "qwen4",
             "ricursive",
             "mistral",
+            "mistral_large5",
             "deepseekv32",
             "deepseekv41",
             "gemma4",
@@ -735,7 +762,7 @@ def parse_args(
         default="auto",
         choices=[
             "auto", "off", "deepseekv32", "gpt_oss", "qwen3", "qwen4", "glm",
-            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2",
+            "minimax", "minimax_m3", "muse_glimmer", "gemma4", "flint", "ricursive", "inkling2", "mistral",
         ],
         help=(
             "Reasoning parser that splits chain-of-thought into reasoning_content "

@@ -75,6 +75,8 @@ class UserMsg(BaseBackendMsg):
     input_ids: torch.Tensor  # CPU 1D int32 tensor
     sampling_params: SamplingParams
     # per-image processor outputs, in prompt order
+    # rendered Lark grammar (None = unconstrained)
+    grammar: str | None = None
     mm_items: List[MMItem] | None = None
     # precomputed [3, len(input_ids)] mrope positions and decode delta; None for text-only requests and 1-D rope models
     mrope_positions: torch.Tensor | None = None

@@ -167,6 +167,23 @@ class MHAKVCache(BaseKVCachePool):
         )
 
     @property
+    def num_rows(self) -> int:
+        """Physical row count of the paged KV (row index == token slot == out_loc value)."""
+        return int(self._kv_buffer.shape[2]) * int(self._kv_buffer.shape[3])
+
+    def kv_rows(self, layer_id: int) -> tuple[torch.Tensor, torch.Tensor]:
+        """Flat [num_rows, kv_heads * head_dim] views of one layer's KV for row-gathered
+        attention (DSA-style). Fetch per forward: rebuild() reallocates the buffer."""
+        if self.kv_format.quantized:
+            raise NotImplementedError("sparse row attention supports unquantized KV only")
+        dense = self._dense(layer_id)
+        rows = self._storage_shape[0]
+        return (
+            self._k_buffer[dense].view(rows, -1),
+            self._v_buffer[dense].view(rows, -1),
+        )
+
+    @property
     def device(self) -> torch.device:
         return self._device
 

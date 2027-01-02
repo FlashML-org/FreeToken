@@ -471,11 +471,12 @@ def test_multi_prompt_completion_reports_the_first_prompts_own_timings():
     assert response["timings"]["predicted_n"] == 3
 
 
-def test_completion_and_chat_omit_timings_without_the_flag():
+def test_completion_and_chat_omit_timings_when_explicitly_disabled():
     state = FakeState([UserReply(uid=42, incremental_output="hi", finished=True,
                                  prompt_tokens_delta=5, completion_tokens_delta=1,
                                  timings=_sched_timings(prompt_n=5, prompt_ms=100.0,
                                                         predicted_n=1, predicted_ms=0.001))])
+    state.config.enable_timings_report = False
     response = run(handle_completion(
         CompletionRequest(model="client-model", prompt="say hi"),
         request=None, state=state, model_sampling={},
@@ -485,6 +486,26 @@ def test_completion_and_chat_omit_timings_without_the_flag():
         chat_request(tools=None), request=None, state=state, model_sampling={},
     ))
     assert "timings" not in chat
+
+
+def test_completion_and_chat_report_timings_by_default():
+    # The flag defaults to True (ServerArgs), so a config without the attribute
+    # set by the test still reports timings; getattr fallbacks in the handlers
+    # must not swallow them.
+    state = FakeState([UserReply(uid=42, incremental_output="hi", finished=True,
+                                 prompt_tokens_delta=5, completion_tokens_delta=1,
+                                 timings=_sched_timings(prompt_n=5, prompt_ms=100.0,
+                                                        predicted_n=1, predicted_ms=0.001))])
+    state.config.enable_timings_report = True
+    response = run(handle_completion(
+        CompletionRequest(model="client-model", prompt="say hi"),
+        request=None, state=state, model_sampling={},
+    ))
+    assert response["timings"]["prompt_n"] == 5
+    chat = run(handle_chat_completion(
+        chat_request(tools=None), request=None, state=state, model_sampling={},
+    ))
+    assert chat["timings"]["prompt_n"] == 5
 
 
 def test_omitted_max_tokens_honors_server_default():

@@ -115,20 +115,24 @@ class SpecRunner:
         drafts = batch.input_ids[: bs * width].view(bs, width)[:, 1:].to(torch.int64)
         batch.features = self.feature_sink(batch)
         logits = engine.forward_logits(batch)[: bs * width]
+        if batch.grammar_masks is not None:
+            from freetoken.engine.grammar import apply_grammar_masks
+
+            apply_grammar_masks(logits, batch.grammar_masks, vocab_size=engine.sampler.vocab_size)
         proposal, self._proposal = self._proposal, None
         if proposal.draft_support_probs is not None:
-            out, emitted = reject_with_draft_probs(
+            out, emitted, logprobs = reject_with_draft_probs(
                 logits, drafts, proposal.draft_support_ids, proposal.draft_support_probs, sample_args, engine.sampler,
             )
         else:
-            out, emitted = reject(logits, drafts, sample_args, engine.sampler)
+            out, emitted, logprobs = reject(logits, drafts, sample_args, engine.sampler)
         host = self._host[:bs]
         host.copy_(torch.cat([out, emitted.unsqueeze(1)], dim=1), non_blocking=True)
         copy_done = torch.cuda.Event()
         copy_done.record(engine.stream)
         # after the D2H is queued: the drain waits for the copy only, while the draft's work overlaps it
         self.proposer.post_verify(batch, out, emitted)
-        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width])
+        return SpecForwardOutput(out, host[:, :width], copy_done, host[:, width], logprobs)
 
     def release(self, req: Req) -> None:
         self.proposer.release(req)

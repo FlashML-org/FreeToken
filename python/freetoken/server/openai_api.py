@@ -59,6 +59,9 @@ def _thinking_type(req: Any) -> str | None:
 
 
 
+MAX_TOP_LOGPROBS = 20
+
+
 def chat_request_to_genspec(
     req: ChatCompletionRequest,
     model_sampling: dict[str, Any],
@@ -78,6 +81,7 @@ def chat_request_to_genspec(
             temperature=req.temperature,
             top_k=req.top_k,
             top_p=req.top_p,
+            min_p=req.min_p,
             max_tokens=req.max_tokens,
             ignore_eos=req.ignore_eos,
             model_sampling=model_sampling,
@@ -86,11 +90,23 @@ def chat_request_to_genspec(
             presence_penalty=req.presence_penalty,
             frequency_penalty=req.frequency_penalty,
             timings_per_token=timings_per_token,
+            logprobs=bool(req.logprobs),
+            top_logprobs=req.top_logprobs or 0,
         ),
-        chat_template_kwargs=ctk,
+            chat_template_kwargs=ctk,
         template_tools=_tools_for_template(req),
         parser_tools=(_all_tool_dicts(req.tools) if _should_parse_tools(req) else None),
+        tool_choice=_tool_choice_value(req.tool_choice),
+        response_format=req.response_format,
+        parallel_tool_calls=req.parallel_tool_calls if req.parallel_tool_calls is not None else True,
     )
+
+
+def _tool_choice_value(tool_choice: Any) -> Any:
+    """tool_choice as the grammar builder reads it: a string, a named-tool dict, or None."""
+    if isinstance(tool_choice, ToolChoiceObject):
+        return {"type": "function", "function": {"name": tool_choice.function.name}}
+    return tool_choice
 
 
 def _all_tool_dicts(tools) -> list[dict[str, Any]]:
@@ -164,11 +180,12 @@ async def handle_chat_completion(
         return create_error_response("function_call is not supported; use tools/tool_choice instead")
     if req.logit_bias is not None:
         return create_error_response("logit_bias is not supported")
-    if _response_format_unsupported(req.response_format):
-        return create_error_response(
-            "response_format json_object/json_schema is not supported (no constrained decoding)",
-            param="response_format",
-        )
+    if req.top_logprobs is not None and not 0 <= req.top_logprobs <= MAX_TOP_LOGPROBS:
+        return create_error_response(f"top_logprobs must be between 0 and {MAX_TOP_LOGPROBS}", param="top_logprobs")
+    if req.top_logprobs and not req.logprobs:
+        return create_error_response("top_logprobs requires logprobs to be true", param="top_logprobs")
+    if (rf_error := _response_format_error(req.response_format, req.tool_choice, req.tools)) is not None:
+        return create_error_response(rf_error, param="response_format")
     if req.n != 1:
         return create_error_response("Only n=1 is supported", param="n")
     # Case/whitespace and the "off" disable synonym stay accepted here because
@@ -235,18 +252,20 @@ async def handle_chat_completion(
     if result.tool_calls:
         message["tool_calls"] = _tool_calls_to_openai(result.tool_calls)
 
+    choice: dict[str, Any] = {
+        "index": 0,
+        "message": message,
+        "finish_reason": result.finish_reason,
+    }
+    if result.logprob_entries is not None:
+        choice["logprobs"] = {"content": result.logprob_entries}
+
     response: dict[str, Any] = {
         "id": f"chatcmpl-{uid}",
         "object": "chat.completion",
         "created": int(time.time()),
         "model": req.model,
-        "choices": [
-            {
-                "index": 0,
-                "message": message,
-                "finish_reason": result.finish_reason,
-            }
-        ],
+        "choices": [choice],
         "usage": _usage(
             result.prompt_tokens,
             result.completion_tokens,
@@ -308,19 +327,29 @@ async def stream_chat_completion_chunks(
             )
             break
         if isinstance(ev, ReasoningDelta):
+            rc_choice: dict[str, Any] = {
+                "delta": {"reasoning_content": ev.text},
+                "index": 0,
+                "finish_reason": None,
+            }
+            if ev.logprobs is not None:
+                rc_choice["logprobs"] = {"content": ev.logprobs}
             yield emit(
                 _chat_chunk(
                     req,
                     uid,
-                    [{"delta": {"reasoning_content": ev.text}, "index": 0, "finish_reason": None}],
+                    [rc_choice],
                 )
             )
         elif isinstance(ev, ContentDelta):
+            chunk_choice: dict[str, Any] = {"delta": {"content": ev.text}, "index": 0, "finish_reason": None}
+            if ev.logprobs is not None:
+                chunk_choice["logprobs"] = {"content": ev.logprobs}
             yield emit(
                 _chat_chunk(
                     req,
                     uid,
-                    [{"delta": {"content": ev.text}, "index": 0, "finish_reason": None}],
+                    [chunk_choice],
                 )
             )
         elif isinstance(ev, ToolCallStart):
@@ -487,6 +516,7 @@ async def handle_completion(
         )
         text = ""
         finish_reason = "stop"
+        lp_entries: list | None = None
         async for ack in state.wait_for_ack(uid):
             if getattr(ack, "error", None):
                 return _reply_error_response(ack.error, getattr(ack, "error_code", None))
@@ -494,12 +524,20 @@ async def handle_completion(
             completion_tokens += ack.completion_tokens_delta
             cached_tokens += ack.cached_tokens
             text += ack.incremental_output
+            ack_lp = getattr(ack, "logprobs", None)
+            if ack_lp is not None:
+                if lp_entries is None:
+                    lp_entries = []
+                lp_entries.extend(ack_lp)
             if ack.finished:
                 if index == 0:
                     first_timings = getattr(ack, "timings", None)
                 finish_reason = getattr(ack, "finish_reason", None) or "stop"
                 break
-        choices.append({"index": index, "text": text, "finish_reason": finish_reason, "logprobs": None})
+        choices.append({
+            "index": index, "text": text, "finish_reason": finish_reason,
+            "logprobs": {"content": lp_entries} if lp_entries is not None else None,
+        })
 
     response: dict[str, Any] = {
         "id": f"cmpl-{uuid.uuid4().hex}",
@@ -543,6 +581,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
             timings = ack.timings
             usage.timings = timings
         if ack.incremental_output:
+            ack_lp = getattr(ack, "logprobs", None)
             yield emit(
                 {
                     "id": f"cmpl-{uid}",
@@ -554,7 +593,7 @@ async def stream_completion_chunks(uid: int, req: CompletionRequest, state: Any)
                             "text": ack.incremental_output,
                             "index": 0,
                             "finish_reason": None,
-                            "logprobs": None,
+                            "logprobs": {"content": ack_lp} if ack_lp is not None else None,
                         }
                     ],
                 }
@@ -630,6 +669,7 @@ def _resolve_sampling(
         temperature=req.temperature,
         top_k=req.top_k,
         top_p=req.top_p,
+        min_p=req.min_p,
         max_tokens=req.max_tokens,
         ignore_eos=req.ignore_eos,
         model_sampling=model_sampling,
@@ -638,6 +678,8 @@ def _resolve_sampling(
         presence_penalty=req.presence_penalty,
         frequency_penalty=req.frequency_penalty,
         timings_per_token=timings_per_token,
+        logprobs=req.logprobs is not None,
+        top_logprobs=req.logprobs or 0,
     )
 
 
@@ -735,25 +777,38 @@ def _usage(prompt_tokens: int, completion_tokens: int, cached_tokens: int = 0) -
     return usage
 
 
-def _response_format_unsupported(response_format: dict[str, Any] | None) -> bool:
-    # We have no constrained/guided decoding; only plain text ('text' or unset) is honored.
-    return response_format is not None and response_format.get("type") not in (None, "text")
+def _response_format_error(response_format: dict[str, Any] | None, tool_choice: Any = None, tools: Any = None) -> str | None:
+    # json_object / json_schema are honored by grammar-guided decoding on tekken
+    # models and degrade to unconstrained generation elsewhere.
+    if response_format is None:
+        return None
+    kind = response_format.get("type")
+    if kind in (None, "text", "json_object"):
+        if kind == "json_object" and tools and tool_choice not in (None, "auto", "none"):
+            return "response_format json_object cannot be combined with tool_choice other than auto/none"
+        return None
+    if kind == "json_schema":
+        schema = (response_format.get("json_schema") or {}).get("schema")
+        if not isinstance(schema, dict):
+            return "response_format json_schema requires a 'json_schema.schema' object"
+        if tools and tool_choice not in (None, "auto", "none"):
+            return "response_format json_schema cannot be combined with tool_choice other than auto/none"
+        return None
+    return f"response_format type {kind!r} is not supported"
 
 
 def _completion_unsupported_reason(req: CompletionRequest) -> str | None:
     if _is_token_prompt(req.prompt):
         return "OpenAI token-id prompt inputs are not supported; pass text prompt strings instead"
-    if req.logprobs is not None:
-        return "logprobs is not supported"
+    if req.logprobs is not None and not 0 <= req.logprobs <= MAX_TOP_LOGPROBS:
+        return f"logprobs must be between 0 and {MAX_TOP_LOGPROBS}"
     if req.echo:
         return "echo is not supported"
     if req.suffix is not None:
         return "suffix is not supported"
     if req.logit_bias is not None:
         return "logit_bias is not supported"
-    if _response_format_unsupported(req.response_format):
-        return "response_format json_object/json_schema is not supported (no constrained decoding)"
-    return None
+    return _response_format_error(req.response_format, getattr(req, "tool_choice", None), getattr(req, "tools", None))
 
 
 def _is_token_prompt(prompt: Any) -> bool:

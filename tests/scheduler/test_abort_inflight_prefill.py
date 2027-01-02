@@ -73,7 +73,7 @@ def _setup():
         _last_data=None,
     )
     stub._free_req_resources = lambda req: Scheduler._free_req_resources(stub, req)
-    stub._commit_tokens = lambda req, tokens: Scheduler._commit_tokens(stub, req, tokens)
+    stub._commit_tokens = lambda req, tokens, lp=None: Scheduler._commit_tokens(stub, req, tokens, lp)
     return pool, cm, tm, dm, pm, sent, stub
 
 

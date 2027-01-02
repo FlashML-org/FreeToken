@@ -16,7 +16,12 @@ def _linear_local_dims(
     source of the sharding math shared by the pool allocation and the byte estimate."""
     local_k_heads = div_even(group.num_key_heads, tp_size, allow_replicate=True)
     local_v_heads = div_even(group.num_value_heads, tp_size, allow_replicate=True)
-    local_conv_dim = 2 * local_k_heads * group.key_head_dim + local_v_heads * group.value_head_dim
+    # conv input = q (one row per k-head) + k and v with one row per Householder step
+    nh = group.num_householder
+    local_conv_dim = (
+        local_k_heads * group.key_head_dim
+        + nh * (local_k_heads * group.key_head_dim + local_v_heads * group.value_head_dim)
+    )
     return len(group.layer_ids), local_conv_dim, local_v_heads, local_k_heads
 
 
@@ -59,8 +64,11 @@ class LinearStatePool:
             dtype=dtype,
             device=device,
         )
+        # SSM recurrent state, one [value_head_dim, key_head_dim] matrix per value head in the
+        # fla (V, K) layout the chunk/recurrent kernels read and write. fp32 by default
+        # (matches HF mamba_ssm_dtype); the dtype is overridable via FREETOKEN_MAMBA_SSM_DTYPE.
         self.recurrent_states = torch.zeros(
-            (n_layers, num_slots, local_v_heads, group.key_head_dim, group.value_head_dim),
+            (n_layers, num_slots, local_v_heads, group.value_head_dim, group.key_head_dim),
             dtype=ssm_dtype,
             device=device,
         )

@@ -47,6 +47,7 @@ from .generation import (
     count_prompt_tokens,
     generate_events,
     generate_full,
+    prerender_error,
     render_messages,
     resolve_sampling,
     split_tool_lists,
@@ -122,6 +123,12 @@ async def handle_anthropic_messages(
             ),
             inline_system_policy=getattr(state.config, "anthropic_inline_system", "auto"),
         )
+        if req.stream:
+            # Surface a template rejection as HTTP 400 before committing SSE
+            # headers, like the OpenAI chat path does.
+            err = await prerender_error(spec, state)
+            if err is not None:
+                return _anthropic_error_response(400, "invalid_request_error", str(err))
         uid = await submit_generation(spec, state)
     except ValueError as exc:
         return _anthropic_error_response(400, "invalid_request_error", str(exc))
@@ -220,16 +227,26 @@ def convert_anthropic_prompt(
         content_parts: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         thinking_parts: list[str] = []
+        # Images from tool_results ride on the user turn AFTER the whole run
+        # of tool messages: flushing them as their own user message between
+        # two tool messages makes templates reject "tool after user".
+        deferred_images: list[dict[str, Any]] = []
         for block in msg.content:
             if block.type == "text" and block.text:
+                content_parts.extend(deferred_images)
+                deferred_images = []
                 content_parts.append({"type": "text", "text": block.text})
             elif block.type == "thinking" and block.thinking:
                 # -> reasoning_content; redacted_thinking stays skipped (opaque payload).
                 thinking_parts.append(block.thinking)
             elif block.type == "image":
+                content_parts.extend(deferred_images)
+                deferred_images = []
                 content_parts.append(_image_part(block.source))
                 continue
             elif block.type == "tool_use":
+                content_parts.extend(deferred_images)
+                deferred_images = []
                 tool_calls.append(
                     {
                         "id": block.id or f"call_{uuid.uuid4().hex[:8]}",
@@ -243,6 +260,15 @@ def convert_anthropic_prompt(
             elif block.type == "tool_result":
                 text, images = _tool_result_parts(block.content)
                 if msg.role == "user":
+                    # Flush pending text/image parts first: appending the
+                    # tool message immediately would move text that
+                    # preceded it behind it.
+                    if content_parts:
+                        if len(content_parts) == 1 and content_parts[0]["type"] == "text":
+                            other.append({"role": "user", "content": content_parts[0]["text"]})
+                        else:
+                            other.append({"role": "user", "content": content_parts})
+                        content_parts = []
                     other.append(
                         {
                             "role": "tool",
@@ -251,12 +277,13 @@ def convert_anthropic_prompt(
                         }
                     )
                     # Chat templates render tool messages as text, so the images ride on the user turn that follows the tool messages (vLLM does the same).
-                    content_parts.extend(images)
+                    deferred_images.extend(images)
                 else:
                     if images:
                         raise ValueError("images inside a tool_result are only accepted in a user message")
                     content_parts.append({"type": "text", "text": f"Tool result: {text}"})
 
+        content_parts.extend(deferred_images)
         openai_msg: dict[str, Any] = {"role": msg.role}
         if thinking_parts:
             openai_msg["reasoning_content"] = "\n\n".join(thinking_parts)
@@ -306,6 +333,11 @@ def convert_anthropic_prompt(
     if req.thinking:
         if req.thinking.get("type") == "enabled":
             ctk = thinking_toggle_kwargs(True)
+            budget = req.thinking.get("budget_tokens")
+            if isinstance(budget, int) and not isinstance(budget, bool):
+                # Mapped onto the checkpoint's effort gear worker-side (the
+                # frontend does not know the template's vocabulary).
+                ctk["thinking_budget_tokens"] = budget
         elif req.thinking.get("type") == "disabled":
             ctk = thinking_toggle_kwargs(False)
 
@@ -322,12 +354,26 @@ def convert_anthropic_to_genspec(
     messages, template_tools, parser_tools, ctk = convert_anthropic_prompt(
         req, reasoning_parser=reasoning_parser
     )
+    # grammar view of the Anthropic choice, in the OpenAI shape the builder reads
+    grammar_tool_choice: Any | None = None
+    if req.tool_choice is not None:
+        grammar_tool_choice = {
+            "auto": "auto",
+            "any": "required",
+            "none": "none",
+        }.get(req.tool_choice.type)
+        if req.tool_choice.type == "tool" and req.tool_choice.name:
+            grammar_tool_choice = {
+                "type": "function",
+                "function": {"name": req.tool_choice.name},
+            }
     return GenSpec(
         messages=messages,
         sampling_params=resolve_sampling(
             temperature=req.temperature,
             top_k=req.top_k,
             top_p=req.top_p,
+            min_p=req.min_p,
             max_tokens=req.max_tokens,
             ignore_eos=False,
             model_sampling=model_sampling,
@@ -338,6 +384,10 @@ def convert_anthropic_to_genspec(
         template_tools=template_tools,
         parser_tools=parser_tools,
         inline_system_policy=inline_system_policy,
+        tool_choice=grammar_tool_choice,
+        parallel_tool_calls=not bool(
+            req.tool_choice and req.tool_choice.disable_parallel_tool_use
+        ),
     )
 
 

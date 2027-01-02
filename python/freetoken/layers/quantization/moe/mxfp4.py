@@ -33,7 +33,8 @@ class TritonMxfp4MoEKernel(MoEKernel):
         return self._common_reject(cfg, tp_ok=False, cpu_ok=True, plain_silu_only=False)
 
     def cpu_options(self, cfg: MoEConfig) -> dict[str, int]:
-        return {"act_block": int(cfg.act_block)}
+        assert cfg.act_block is not None  # unusable_reason rejects None before this
+        return {"act_block": cfg.act_block}
 
     def shard_alignment(self, cfg: MoEConfig) -> int:
         from freetoken.moe.fused_ds_fp4 import DECODE_BLOCK_KB
@@ -117,7 +118,11 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         return {}
 
     def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
-        from freetoken.moe.fused_mxfp4 import MXFP4_DECODE_MAX_TOKENS, run_mxfp4_prefill_experts_t, run_mxfp4_splitk_decode_experts
+        from freetoken.moe.fused_mxfp4 import (
+            MXFP4_DECODE_MAX_TOKENS,
+            run_mxfp4_prefill_experts_t,
+            run_mxfp4_splitk_decode_experts,
+        )
 
         t = view.tensors
         # the resident layer picks the split-K decode kernel by token count, not by phase
@@ -130,6 +135,45 @@ class TritonGptossMxfp4MoEKernel(MoEKernel):
         )
 
 
+class ClampedRelu2Mxfp4MoEKernel(MoEKernel):
+    """Mistral Large 5 latent experts: the ds_fp4 banks (e2m1 pairs + e8m0 scales, no bias)
+    under the clamped relu^2 activation, so neither gated kernel can run them."""
+    name = "crelu2"
+    cpu_format = None
+
+    def unusable_reason(self, cfg: MoEConfig) -> str | None:
+        if cfg.activation != "clamped_relu2_no_mul":
+            return f"crelu2 kernel only runs the clamped relu^2 experts (got {cfg.activation!r})"
+        if cfg.interleaved or (cfg.alpha, cfg.beta) != (1.0, 0.0):
+            return "crelu2 kernel has no gate, alpha or beta"
+        return self._common_reject(cfg, tp_ok=False, cpu_ok=False, plain_silu_only=False)
+
+    def layout(self, cfg: MoEConfig) -> dict[str, BankSpec]:
+        i, h = cfg.intermediate, cfg.hidden
+        return {
+            "gate_up": BankSpec((i, h // 2), torch.uint8),
+            "gate_up_scale": BankSpec((i, h // GROUP), E8M0),
+            "down": BankSpec((h, i // 2), torch.uint8),
+            "down_scale": BankSpec((h, i // GROUP), E8M0),
+        }
+
+    def pack(self, pieces, cfg: MoEConfig, out):
+        out["gate_up"].copy_(fused_piece(pieces, "gate_up").view(torch.uint8))
+        out["gate_up_scale"].copy_(fused_piece(pieces, "gate_up_scale").view(E8M0))
+        out["down"].copy_(pieces["down"].view(torch.uint8))
+        out["down_scale"].copy_(pieces["down_scale"].view(E8M0))
+        return {}
+
+    def apply(self, layer, x, topk_weights, topk_ids, view: ExpertView, *, is_prefill: bool):
+        from freetoken.moe.fused_crelu2 import routed_experts_crelu2
+        t = view.tensors
+        return routed_experts_crelu2(
+            x, topk_ids, topk_weights,
+            t["gate_up"], t["gate_up_scale"], t["down"], t["down_scale"],
+            limit_or_inf(layer),
+        )
+
+
 @register_method(QuantKind.MXFP4, LayerKind.MOE)
 class Mxfp4MoEMethod(MoEMethod):
-    candidates = (TritonMxfp4MoEKernel, TritonGptossMxfp4MoEKernel)
+    candidates = (ClampedRelu2Mxfp4MoEKernel, TritonMxfp4MoEKernel, TritonGptossMxfp4MoEKernel)

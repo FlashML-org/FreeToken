@@ -1,0 +1,149 @@
+"""Tekken tokenizer for Mistral native releases (tekken.json, no HF tokenizer files).
+
+``MistralCommonBackend`` wraps ``mistral_common``'s TekkenTokenizer and satisfies
+the engine's PreTrainedTokenizerBase duck contract (apply_chat_template, encode,
+decode, eos/pad ids). The v15 tekken format (model_settings builder, reasoning
+effort) needs mistral_common >= 1.13.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import OrderedDict
+from typing import Any
+
+from freetoken.utils.hf import optional_hf_file
+
+TEKKEN_NAME = "tekken.json"
+# valid 1x1 RGB PNG: lets the native template place a closed [IMG][IMG_END]
+# block without carrying the real image through tokenization
+_PLACEHOLDER_IMAGE_B64 = (
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR42mNgYGAAAAAEAAHI6uv5AAAAAElFTkSuQmCC"
+)
+
+
+class _TekkenChatTokenizer:
+    """MistralCommonBackend whose chat template accepts the server's bare
+    ``{"type": "image"}`` parts.
+
+    The server renders with ``tokenize=False`` and then re-encodes the text, but
+    tekken ``encode`` is plain BPE with no special-token handling: every control
+    token (``[INST]``, ``[IMG]``) would shatter back into text fragments. So the
+    render path inserts a tiny valid placeholder image, computes ids once through
+    the tokenized-template path (where specials stay atomic), and pairs them with
+    the rendered text; the matching ``encode`` returns the stored ids.
+    """
+
+    def __init__(self, tokenizer: Any, image_token_id: int) -> None:
+        object.__setattr__(self, "_tk", tokenizer)
+        self._image_token_id = image_token_id
+        self._pair: OrderedDict[str, list[int]] = OrderedDict()
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._tk, name)
+
+    def _render_image_parts(self, messages: list[dict]) -> list[dict]:
+        rendered = []
+        for message in messages:
+            content = message.get("content")
+            if isinstance(content, list) and any(
+                isinstance(p, dict) and p.get("type") == "image" for p in content
+            ):
+                content = [
+                    {"type": "image", "base64": _PLACEHOLDER_IMAGE_B64}
+                    if isinstance(p, dict) and p.get("type") == "image"
+                    else p
+                    for p in content
+                ]
+                message = {**message, "content": content}
+            rendered.append(message)
+        return rendered
+
+    def _ids(self, rendered: list[dict], add_generation_prompt: bool, **kwargs: Any) -> list[int]:
+        ids = self._tk.apply_chat_template(
+            rendered,
+            tokenize=True,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        if not isinstance(ids, list):
+            ids = list(ids["input_ids"])  # BatchEncoding is not a dict subclass
+        return ids
+
+    def apply_chat_template(
+        self,
+        messages: list[dict],
+        tokenize: bool = True,
+        add_generation_prompt: bool = True,
+        **kwargs: Any,
+    ) -> Any:
+        rendered = self._render_image_parts(messages)
+        # The ML5 template grades thinking only via reasoning_effort (low/high/max,
+        # default high) and ignores enable_thinking/thinking_mode, so a generic
+        # thinking-off request would render at full effort. Translate the toggle
+        # onto the template's own vocabulary: off -> the lowest gear.
+        if "reasoning_effort" not in kwargs and (
+            kwargs.get("enable_thinking") is False or kwargs.get("thinking_mode") == "disabled"
+        ):
+            kwargs = {**kwargs, "reasoning_effort": "low"}
+        ids = self._ids(rendered, add_generation_prompt, **kwargs)
+        if tokenize:
+            return ids
+        text = self._tk.apply_chat_template(
+            rendered,
+            tokenize=False,
+            add_generation_prompt=add_generation_prompt,
+            **kwargs,
+        )
+        if len(self._pair) >= 16:
+            self._pair.popitem(last=False)
+        self._pair[text] = ids
+        return text
+
+    def encode(self, text: str, **kwargs: Any) -> Any:
+        ids = self._pair.get(text)
+        if ids is None:
+            return self._tk.encode(text, **kwargs)
+        if kwargs.get("return_tensors") == "pt":
+            import torch
+
+            return torch.tensor([ids], dtype=torch.int64)
+        return list(ids)
+
+
+def load_tekken_tokenizer(model_path: str) -> Any:
+    tekken = optional_hf_file(model_path, TEKKEN_NAME)
+    if tekken is None:
+        raise ValueError(
+            f"{model_path}: no {TEKKEN_NAME} found for the tekken tokenizer"
+        )
+    try:
+        from transformers.tokenization_mistral_common import MistralCommonBackend
+    except ImportError as exc:
+        raise ImportError(
+            f"serving {model_path} needs the Mistral tekken tokenizer: "
+            "pip install 'mistral_common>=1.13' (v15 tekken format)"
+        ) from exc
+    # MistralCommonBackend takes the file path, not a MistralTokenizer object.
+    tokenizer = MistralCommonBackend(str(tekken))
+    if tokenizer.eos_token_id is None:
+        raise ValueError(f"{tekken}: tekken tokenizer has no eos token")
+    image_token_id = _image_token_id(model_path)
+    if image_token_id is not None:
+        tokenizer = _TekkenChatTokenizer(tokenizer, image_token_id)
+    return tokenizer
+
+
+def _image_token_id(model_path: str) -> int | None:
+    params = optional_hf_file(model_path, "params.json")
+    if params is None:
+        return None
+    try:
+        with open(params, encoding="utf-8") as f:
+            ve = json.load(f).get("vision_encoder") or {}
+        return int(ve["image_token_id"])
+    except (OSError, ValueError, KeyError):
+        return None
+
+
+__all__ = ["TEKKEN_NAME", "load_tekken_tokenizer"]

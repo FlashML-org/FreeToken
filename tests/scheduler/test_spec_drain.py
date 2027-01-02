@@ -51,7 +51,7 @@ def _setup():
         Scheduler._free_req_resources(stub, req)
 
     stub._free_req_resources = free
-    stub._commit_tokens = lambda req, tokens: Scheduler._commit_tokens(stub, req, tokens)
+    stub._commit_tokens = lambda req, tokens, lp=None: Scheduler._commit_tokens(stub, req, tokens, lp)
     return pool, cm, tm, dm, stub, events
 
 
@@ -84,7 +84,7 @@ def test_drain_commits_the_accepted_tokens_and_returns_the_rejected_slots():
     cm.allocate_paged(reqs)
     free_before = cm.available_size
     out = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24], [31, 32, 33, 34]])
-    output = SimpleNamespace(next_tokens_gpu=out, next_tokens_cpu=out, emitted_cpu=torch.tensor([1, 3, 3]))
+    output = SimpleNamespace(next_tokens_gpu=out, next_tokens_cpu=out, emitted_cpu=torch.tensor([1, 3, 3]), logprobs_cpu=None)
     batch = Batch(reqs=reqs, phase="verify", rows_per_req=K + 1)
     reply, finished = [], set()
     tables = [r.table_idx for r in reqs]
@@ -129,7 +129,7 @@ def test_drain_counts_drafts_and_attaches_timings():
         req.stats.first_token_at = 3.0
         req.stats.prompt_n = PROMPT
     out = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24]])
-    output = SimpleNamespace(next_tokens_gpu=out, next_tokens_cpu=out, emitted_cpu=torch.tensor([3, 3]))
+    output = SimpleNamespace(next_tokens_gpu=out, next_tokens_cpu=out, emitted_cpu=torch.tensor([3, 3]), logprobs_cpu=None)
     batch = Batch(reqs=reqs, phase="verify", rows_per_req=K + 1)
     reply, finished = [], set()
 
@@ -168,7 +168,7 @@ def test_drain_stamps_intermediate_timings_when_requested():
         req.stats.first_token_at = 3.0
         req.stats.prompt_n = PROMPT
     out = torch.tensor([[11, 12, 13, 14], [21, 22, 23, 24]])
-    output = SimpleNamespace(next_tokens_gpu=out, next_tokens_cpu=out, emitted_cpu=torch.tensor([3, 3]))
+    output = SimpleNamespace(next_tokens_gpu=out, next_tokens_cpu=out, emitted_cpu=torch.tensor([3, 3]), logprobs_cpu=None)
     batch = Batch(reqs=reqs, phase="verify", rows_per_req=K + 1)
     reply, finished = [], set()
 

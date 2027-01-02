@@ -174,7 +174,9 @@ def test_convert_thinking_toggle_broadcasts_every_spelling():
             }
         )
 
-    on = {"enable_thinking": True, "thinking_mode": "enabled"}
+    # budget_tokens threads through as thinking_budget_tokens (mapped onto the
+    # checkpoint's effort gear worker-side); disabled requests carry no budget.
+    on = {"enable_thinking": True, "thinking_mode": "enabled", "thinking_budget_tokens": 1024}
     off = {"enable_thinking": False, "thinking_mode": "disabled"}
     for parser in ("minimax_m3", "qwen3", "minimax", None):
         spec = A.convert_anthropic_to_genspec(_req("enabled"), {}, reasoning_parser=parser)
@@ -653,7 +655,7 @@ def test_convert_native_thinking_toggle():
     on = A.convert_anthropic_to_genspec(
         AnthropicMessagesRequest.model_validate({**base, "thinking": {"type": "enabled", "budget_tokens": 1024}}), {}
     )
-    assert on.chat_template_kwargs == {"enable_thinking": True, "thinking_mode": "enabled"}
+    assert on.chat_template_kwargs == {"enable_thinking": True, "thinking_mode": "enabled", "thinking_budget_tokens": 1024}
     off = A.convert_anthropic_to_genspec(
         AnthropicMessagesRequest.model_validate({**base, "thinking": {"type": "disabled"}}), {}
     )
@@ -903,9 +905,14 @@ def test_frontend_tokenizer_concurrent_first_build_dedupes():
         _time.sleep(0.05)
         return _SlowTok()
 
-    orig_load, orig_tm = _utils.load_tokenizer, _tok.TokenizeManager
+    # Patch every lazy import frontend_tokenizer() does: get_mm_processor
+    # would otherwise hit the hub for the fake model_path and hang.
+    import freetoken.mm.processor as _mm
+
+    orig_load, orig_tm, orig_mm = _utils.load_tokenizer, _tok.TokenizeManager, _mm.get_mm_processor
     _utils.load_tokenizer = _slow_load
     _tok.TokenizeManager = lambda tok, mm=None, tokenizer_mode="auto": tok
+    _mm.get_mm_processor = lambda path, mm=None: None
     try:
         fm = FrontendManager(
             config=SimpleNamespace(model_path="dedupe-test", mm=None, tokenizer_mode="auto"),
@@ -924,6 +931,7 @@ def test_frontend_tokenizer_concurrent_first_build_dedupes():
     finally:
         _utils.load_tokenizer = orig_load
         _tok.TokenizeManager = orig_tm
+        _mm.get_mm_processor = orig_mm
     assert len(calls) == 1
     assert len(set(id(r) for r in results)) == 1
 
@@ -1017,6 +1025,48 @@ def test_tool_result_image_moves_to_the_following_user_turn():
     r = _client(FakeState([])).post("/v1/messages", json=body)
     assert r.status_code == 400, r.text
     assert "vision" in r.json()["error"]["message"]
+
+
+def test_two_tool_results_first_with_image_keep_tool_run_adjacent():
+    # Images from the first tool_result must not split the run of tool
+    # messages: templates reject a user message between two tool messages.
+    body = {
+        "model": "claude-x",
+        "max_tokens": 16,
+        "messages": [
+            {"role": "user", "content": "look and tell"},
+            {
+                "role": "assistant",
+                "content": [
+                    {"type": "tool_use", "id": "toolu_1", "name": "shot", "input": {}},
+                    {"type": "tool_use", "id": "toolu_2", "name": "clock", "input": {}},
+                ],
+            },
+            {
+                "role": "user",
+                "content": [
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_1",
+                        "content": [
+                            {"type": "text", "text": "shot taken"},
+                            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "aGk="}},
+                        ],
+                    },
+                    {
+                        "type": "tool_result",
+                        "tool_use_id": "toolu_2",
+                        "content": [{"type": "text", "text": "12:00"}],
+                    },
+                ],
+            },
+        ],
+    }
+    messages, _, _, _ = A.convert_anthropic_prompt(AnthropicMessagesRequest.model_validate(body))
+    assert [m["role"] for m in messages] == ["user", "assistant", "tool", "tool", "user"]
+    assert messages[-1]["content"] == [
+        {"type": "image", "freetoken_ref": {"kind": "b64", "data": "aGk="}}
+    ]
 
 
 def test_tool_result_image_outside_a_user_message_is_rejected():

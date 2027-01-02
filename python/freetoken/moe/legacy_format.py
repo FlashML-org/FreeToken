@@ -36,6 +36,8 @@ LEGACY_FORMAT = {
     (QuantKind.NVFP4, "b12x"): "nvfp4_b12x",
     (QuantKind.MXFP4, "triton_gptoss"): "mxfp4_triton",
     (QuantKind.MXFP4, "triton"): "ds_fp4",
+    # clamped-relu-squared latent experts: same four banks as ds_fp4, its own activation kernel
+    (QuantKind.MXFP4, "crelu2"): "mxfp4_crelu2",
     (QuantKind.MXFP8, "triton"): "mxfp8",
 }
 _KIND_KERNEL: dict[str, tuple[QuantKind, str]] = {}

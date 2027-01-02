@@ -479,6 +479,20 @@ class Qwen4ReasoningParser(BaseReasoningParser):
         return ReasoningParseResult(reasoning_text=buf) if self._in_reasoning else ReasoningParseResult(normal_text=buf)
 
 
+class MistralReasoningParser(BaseReasoningParser):
+    """Mistral native reasoning with ``[THINK]…[/THINK]`` square-bracket tags
+    (Nemotron/Mistral 5 family, tekken tokenizers). Tool blocks may follow an
+    omitted ``[/THINK]``; keep them for the Mistral tool-call parser."""
+
+    def __init__(self, force_reasoning: bool = False, stream_reasoning: bool = True) -> None:
+        super().__init__(
+            think_start_token="[THINK]",
+            think_end_token="[/THINK]",
+            force_reasoning=force_reasoning,
+            stream_reasoning=stream_reasoning,
+            tool_start_token="[TOOL_CALLS]",
+        )
+
 def _drop_newline(text: str, *, lead: bool) -> str:
     if lead:
         return text[1:] if text.startswith("\n") else text
@@ -1163,6 +1177,7 @@ class ReasoningParser:
         "gpt_oss": GptOssHarmonyReasoningParser,
         "qwen3": Qwen3ReasoningParser,
         "qwen4": Qwen4ReasoningParser,
+        "mistral": MistralReasoningParser,
         "glm": ThinkReasoningParser,
         "minimax": ThinkReasoningParser,
         "minimax_m3": MiniMaxM3ReasoningParser,

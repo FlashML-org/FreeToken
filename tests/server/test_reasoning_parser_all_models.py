@@ -36,6 +36,27 @@ def test_streaming_opens_reasoning_only_on_a_think_tag(kwargs, tools, family):
     assert _make_reasoning_parser(spec, state).parse_non_stream("A direct answer.") == ("", "A direct answer.")
 
 
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"enable_thinking": True},
+        {"thinking_mode": "enabled"},
+        {"enable_thinking": False},
+        {"thinking_mode": "disabled"},
+    ],
+)
+@pytest.mark.parametrize("tools", [None, [{"type": "function", "function": {"name": "read"}}]])
+def test_mistral_never_forces_reasoning(kwargs, tools):
+    # The ML5 template renders no pre-opened [THINK] for any thinking kwarg (verified
+    # against tekken.json), and tools must not force either (the generic fallback did).
+    spec = GenSpec(messages=[], sampling_params=SimpleNamespace(), chat_template_kwargs=kwargs, template_tools=tools)
+    state = SimpleNamespace(config=SimpleNamespace(reasoning_parser="mistral"))
+    parser = _make_reasoning_parser(spec, state)
+    assert parser.parse_non_stream("[THINK]plan[/THINK]Answer") == ("plan", "Answer")
+    assert parser.parse_non_stream("Answer") == ("", "Answer")
+
+
 # --------------------------------------------------------------- gpt-oss harmony
 ANALYSIS_FINAL = (
     "<|channel|>analysis<|message|>The user says hi. Greet back.<|end|>"

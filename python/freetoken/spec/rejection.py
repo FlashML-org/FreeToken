@@ -15,17 +15,34 @@ if TYPE_CHECKING:
     from freetoken.engine.sample import BatchSamplingArgs, Sampler
 
 
+def _committed_logprobs(logits: torch.Tensor, out: torch.Tensor, args: BatchSamplingArgs) -> torch.Tensor | None:
+    """[bs, k+1, 1+2n] CPU pack: committed token out[i, j] scored on verify row j;
+    the first rejected slot scores its recovered token on that row's distribution."""
+    if not args.logprobs_n:
+        return None
+    from freetoken.engine.sample import token_logprobs
+
+    bs, k = out.shape
+    width = k + 1
+    rows = (
+        torch.arange(bs, device=logits.device).view(-1, 1) * width
+        + torch.arange(width, device=logits.device)
+    ).reshape(-1)
+    pack = token_logprobs(logits[rows], out.reshape(-1), args.logprobs_n)
+    return pack.to("cpu", non_blocking=True)
+
+
 def reject(
     logits: torch.Tensor,   # [bs*(k+1), V], k+1 rows per request
     drafts: torch.Tensor,   # [bs, k] int64
     args: BatchSamplingArgs,
     sampler: Sampler,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """(out [bs, k+1], emitted [bs]): emitted counts the accepted drafts (0..k); a request commits ``out[i, : emitted[i] + 1]``."""
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """(out [bs, k+1], emitted [bs], committed logprobs [bs, k+1, 1+2n] or None): emitted counts the accepted drafts (0..k); a request commits ``out[i, : emitted[i] + 1]``."""
     bs, k = drafts.shape
     target = sampler.sample_verify(logits, args, drafts).view(bs, k + 1).to(torch.int64)
     emitted = (drafts == target[:, :k]).to(torch.int64).cumprod(dim=1).sum(dim=1)
-    return target, emitted
+    return target, emitted, _committed_logprobs(logits, target, args)
 
 
 def reject_with_draft_probs(
@@ -35,8 +52,8 @@ def reject_with_draft_probs(
     q: torch.Tensor,        # [bs, k, K] q over support
     args: BatchSamplingArgs,
     sampler: Sampler,
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    """``reject`` for drafts sampled from q: slot j accepts d with probability min(1, p(d)/q(d)) and on a reject samples max(0, p - q); greedy rows and rows whose q is not a distribution take the one-hot result."""
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """``reject`` for drafts sampled from q: slot j accepts d with probability min(1, p(d)/q(d)) and on a reject samples max(0, p - q); greedy rows and rows whose q is not a distribution take the one-hot result. The third element is ``reject``'s committed-logprobs pack when ``args.logprobs_n`` is set."""
     from freetoken.engine.sample import sampling_module
 
     p = sampler.probs(logits, args, drafts)
@@ -68,4 +85,4 @@ def reject_with_draft_probs(
     recovered = sampling_module().sampling_from_probs(pick).to(torch.int64)
     out = torch.cat([drafts, drafts[:, -1:]], dim=1)
     out.scatter_(1, emitted.view(-1, 1), recovered.view(-1, 1))
-    return out, emitted
+    return out, emitted, _committed_logprobs(logits, out, args)

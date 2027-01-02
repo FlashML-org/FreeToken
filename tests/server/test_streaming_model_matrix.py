@@ -98,6 +98,7 @@ CALL_BLOCKS = {
         "]<]minimax[>[</tool_call>"
     ),
     "mistral": '[TOOL_CALLS] [{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}]',
+    "mistral_large5": '[TOOL_CALLS]read[ARGS]{"filePath": "/tmp/test_calc.py"}',
     "llama3": '<|python_tag|>{"name": "read", "arguments": {"filePath": "/tmp/test_calc.py"}}',
     "gpt_oss": (
         "<|start|>assistant<|channel|>commentary to=functions.read "
@@ -126,6 +127,7 @@ MARKUP_MARKERS = {
     "minimax": ["<minimax:tool_call>", "<invoke"],
     "minimax_m3": ["]<]minimax[>[", "<invoke"],
     "mistral": ["[TOOL_CALLS]"],
+    "mistral_large5": ["[TOOL_CALLS]", "[ARGS]"],
     "llama3": ["<|python_tag|>"],
     "gpt_oss": ["<|channel|>", "to=functions."],
     "muse_glimmer": ["<atem:", "<|message|>", "<|eot|>"],
