@@ -24,7 +24,8 @@ else:
 
 @triton.jit
 def safe_exp(x):
-    return exp(tl.where(x <= 0, x, float("-inf")))
+    # a parallel cumsum can leave a zero difference slightly above 0, so clamp it instead of dropping the term
+    return exp(tl.minimum(x, 0.0))
 
 
 if not is_gather_supported:
